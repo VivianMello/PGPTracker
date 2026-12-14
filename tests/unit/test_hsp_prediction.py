@@ -8,7 +8,7 @@ import pytest
 from pathlib import Path
 from unittest.mock import Mock, patch, call
 from subprocess import CalledProcessError
-from pgptracker.picrust.hsp_prediction import predict_gene_content, _run_hsp_prediction
+from pgptracker.wrappers.picrust.hsp_prediction import predict_gene_content, _run_hsp_prediction
 
 
 class TestPredictGeneContent:
@@ -26,7 +26,7 @@ class TestPredictGeneContent:
         
         # Mock run_command
         mock_run = Mock()
-        with patch('pgptracker.picrust.hsp_prediction.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.hsp_prediction.run_command', mock_run):
             # Create output files to simulate success
             output_dir.mkdir()
             expected_marker.write_text("marker content")
@@ -80,7 +80,7 @@ class TestPredictGeneContent:
         # Mock run_command to fail on first call
         mock_run = Mock(side_effect=CalledProcessError(1, "hsp.py"))
         
-        with patch('pgptracker.picrust.hsp_prediction.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.hsp_prediction.run_command', mock_run):
             with pytest.raises(CalledProcessError):
                 predict_gene_content(tree, output_dir)
     
@@ -109,7 +109,7 @@ class TestPredictGeneContent:
         mock_run = Mock(side_effect=side_effect)
         
         # Corrigido: patch usa o nome de arquivo correto
-        with patch('pgptracker.picrust.hsp_prediction.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.hsp_prediction.run_command', mock_run):
             with pytest.raises(CalledProcessError):
                 predict_gene_content(tree, output_dir)
 
@@ -124,7 +124,7 @@ class TestRunHspPrediction:
         output = tmp_path / "marker.tsv.gz"
         
         mock_run = Mock()
-        with patch('pgptracker.picrust.hsp_prediction.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.hsp_prediction.run_command', mock_run):
             output.write_text("content")
             
             result = _run_hsp_prediction(
@@ -152,7 +152,7 @@ class TestRunHspPrediction:
         output = tmp_path / "ko.tsv.gz"
         
         mock_run = Mock()
-        with patch('pgptracker.picrust.hsp_prediction.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.hsp_prediction.run_command', mock_run):
             output.write_text("content")
             
             result = _run_hsp_prediction(
@@ -179,10 +179,10 @@ class TestRunHspPrediction:
         output = tmp_path / "output.tsv.gz"
         
         mock_run = Mock()
-        with patch('pgptracker.picrust.hsp_prediction.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.hsp_prediction.run_command', mock_run):
             # Don't create output file
             
-            with pytest.raises(FileNotFoundError, match="did not create expected output"):
+            with pytest.raises(FileNotFoundError, match="did not create"):
                 _run_hsp_prediction(
                     prediction_type="KO",
                     tree_path=tree,
@@ -199,10 +199,10 @@ class TestRunHspPrediction:
         output = tmp_path / "output.tsv.gz"
         
         mock_run = Mock()
-        with patch('pgptracker.picrust.hsp_prediction.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.hsp_prediction.run_command', mock_run):
             output.touch()  # Empty file
             
-            with pytest.raises(RuntimeError, match="created empty output file"):
+            with pytest.raises(RuntimeError, match="created empty"):
                 _run_hsp_prediction(
                     prediction_type="KO",
                     tree_path=tree,

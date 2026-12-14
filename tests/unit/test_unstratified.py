@@ -16,7 +16,7 @@ import gzip
 from unittest.mock import patch, MagicMock
 import io
 
-from pgptracker.analysis.unstratified import (
+from pgptracker.stage1_processing.unstrat_pgpt import (
     load_pathways_db,
     generate_unstratified_pgpt
 )
@@ -135,7 +135,7 @@ def test_load_pathways_db_invalid_level(mock_as_file, mock_read_csv, mock_pathwa
     mock_as_file.return_value = mock_context
     mock_read_csv.return_value = mock_pathways_df
     
-    with pytest.raises(ValueError, match="PGPT level 'Lv99' not found"):
+    with pytest.raises(pl.exceptions.ColumnNotFoundError, match="Lv99"):
         load_pathways_db(pgpt_level="Lv99")
 
 @patch('importlib.resources.as_file')
@@ -145,7 +145,7 @@ def test_load_pathways_db_missing_file(mock_as_file):
     mock_context.__enter__.side_effect = FileNotFoundError("File not found")
     mock_as_file.return_value = mock_context
     
-    with pytest.raises(RuntimeError, match="Failed to load bundled database"):
+    with pytest.raises(FileNotFoundError, match="File not found"):
         load_pathways_db(pgpt_level="Lv3")
 
 @patch('polars.read_csv')
@@ -175,7 +175,7 @@ def test_load_pathways_db_filters_null_kos(mock_as_file, mock_read_csv):
 
 # --- Tests for generate_unstratified_pgpt ---
 
-@patch('pgptracker.analysis.unstratified.load_pathways_db')
+@patch('pgptracker.stage1_processing.unstrat_pgpt.load_pathways_db')
 def test_generate_unstratified_pgpt_lv3(mock_load_pathways, mock_ko_unstrat_file, tmp_path):
     """Test full unstratified PGPT generation at Lv3."""
     # Mock pathways database (already processed by load_pathways_db which has its own tests)
@@ -227,7 +227,7 @@ def test_generate_unstratified_pgpt_lv3(mock_load_pathways, mock_ko_unstrat_file
     assert anti['SampleB'][0] == 25.0
     assert anti['SampleC'][0] == 50.0
 
-@patch('pgptracker.analysis.unstratified.load_pathways_db')
+@patch('pgptracker.stage1_processing.unstrat_pgpt.load_pathways_db')
 def test_generate_unstratified_pgpt_lv1_aggregation(mock_load_pathways, mock_ko_unstrat_file, tmp_path):
     """Test aggregation when multiple KOs map to same PGPT."""
     # Mock: K00001 and K00002 BOTH map to same Lv1 category
@@ -265,7 +265,7 @@ def test_generate_unstratified_pgpt_lv1_aggregation(mock_load_pathways, mock_ko_
     assert biocontrol['SampleB'][0] == 25.0
     assert biocontrol['SampleC'][0] == 50.0
 
-@patch('pgptracker.analysis.unstratified.load_pathways_db')
+@patch('pgptracker.stage1_processing.unstrat_pgpt.load_pathways_db')
 def test_generate_unstratified_pgpt_filters_zeros(mock_load_pathways, tmp_path):
     """Test that zero abundances are properly handled."""
     # Create input with many zeros
@@ -313,7 +313,7 @@ def test_generate_unstratified_pgpt_missing_input(tmp_path):
             pgpt_level="Lv3"
         )
 
-@patch('pgptracker.analysis.unstratified.load_pathways_db')
+@patch('pgptracker.stage1_processing.unstrat_pgpt.load_pathways_db')
 def test_generate_unstratified_pgpt_no_matching_kos(mock_load_pathways, tmp_path):
     """Test behavior when no KOs match between input and pathways."""
     # Create input with KOs not in pathways

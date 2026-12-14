@@ -7,7 +7,7 @@ runs with: pytest tests/unit/test_interactive.py -v
 """
 import pytest
 from unittest.mock import patch, MagicMock
-from pgptracker.interactive import (
+from pgptracker.cli.interactive import (
     run_interactive_mode,
     _ask_yes_no,
     _ask_int,
@@ -91,8 +91,8 @@ def test_ask_choice_retry_on_invalid():
     with patch('builtins.input', side_effect=['99', '1']):
         assert _ask_choice("Level?", choices, default='Lv3') == 'Lv1'
 
-@patch('pgptracker.interactive.detect_available_cores', return_value=8)
-@patch('pgptracker.interactive.detect_available_memory', return_value=64)
+@patch('pgptracker.cli.interactive.detect_available_cores', return_value=8)
+@patch('pgptracker.cli.interactive.detect_available_memory', return_value=64)
 def test_display_and_ask_resources(mock_mem, mock_cores):
     """Test _display_and_ask_resources displays info and asks for threads."""
     with patch('builtins.input', return_value='4'):
@@ -118,7 +118,7 @@ def test_interactive_mode_keyboard_interrupt():
     with patch('builtins.input', side_effect=KeyboardInterrupt):
         assert run_interactive_mode() == 1
 
-@patch('pgptracker.interactive.export_command')
+@patch('pgptracker.cli.interactive.export_command')
 def test_interactive_export_command(mock_export):
     """Test selecting export command."""
     mock_export.return_value = 0

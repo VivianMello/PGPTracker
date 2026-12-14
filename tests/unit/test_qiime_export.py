@@ -10,7 +10,7 @@ import tempfile
 from unittest.mock import patch, MagicMock
 import subprocess # Necessário para testar a falha do comando
 
-from pgptracker.qiime.export_module import (
+from pgptracker.wrappers.qiime.export_module import (
     export_qza_files,
     _run_export,  # <-- Importa a nova função auxiliar
     _copy_file
@@ -103,9 +103,9 @@ class TestCopyFile:
 class TestRunExport:
     """Tests for the generic _run_export helper function."""
     
-    @patch('pgptracker.qiime.export_module.shutil.rmtree')
-    @patch('pgptracker.qiime.export_module.shutil.move')
-    @patch('pgptracker.qiime.export_module.run_command')
+    @patch('pgptracker.wrappers.qiime.export_module.shutil.rmtree')
+    @patch('pgptracker.wrappers.qiime.export_module.shutil.move')
+    @patch('pgptracker.wrappers.qiime.export_module.run_command')
     def test_run_export_success(self, mock_run, mock_move, mock_rmtree, mock_qza_sequences, temp_dir):
         """Test successful generic export flow."""
         
@@ -140,7 +140,7 @@ class TestRunExport:
             "--output-path", str(temp_export_path)
         ]
         mock_run.assert_called_once_with(
-            "qiime", expected_cmd, check=True, capture_output=True
+            "qiime", expected_cmd, check=True
         )
         
         # Verifica se o arquivo foi movido
@@ -151,7 +151,7 @@ class TestRunExport:
         # Verifica se o diretório temporário foi limpo
         assert mock_rmtree.call_count == 2
 
-    @patch('pgptracker.qiime.export_module.run_command')
+    @patch('pgptracker.wrappers.qiime.export_module.run_command')
     def test_run_export_qiime_fails(self, mock_run, mock_qza_sequences, temp_dir):
         """Test that the exception from run_command is propagated."""
         
@@ -168,7 +168,7 @@ class TestRunExport:
         # Verifica se o erro original foi mantido
         assert "QIIME2 crashed" in str(exc_info.value.stderr)
 
-    @patch('pgptracker.qiime.export_module.run_command')
+    @patch('pgptracker.wrappers.qiime.export_module.run_command')
     def test_run_export_file_not_found(self, mock_run, mock_qza_sequences, temp_dir):
         """Test when export runs but expected file is not created."""
         
@@ -186,7 +186,7 @@ class TestRunExport:
 class TestExportQzaFiles:
     """Tests for main export_qza_files function."""
     
-    @patch('pgptracker.qiime.export_module._run_export')
+    @patch('pgptracker.wrappers.qiime.export_module._run_export')
     def test_export_both_qza(self, mock_run_export, qza_inputs, temp_dir):
         """Test exporting when both inputs are .qza."""
         
@@ -218,7 +218,7 @@ class TestExportQzaFiles:
         assert result['sequences'] == temp_dir / "exports" / "dna-sequences.fna"
         assert result['table'] == temp_dir / "exports" / "feature-table.biom"
     
-    @patch('pgptracker.qiime.export_module._copy_file')
+    @patch('pgptracker.wrappers.qiime.export_module._copy_file')
     def test_export_both_fasta(self, mock_copy, fasta_inputs, temp_dir):
         """Test when both inputs are already .fna/.biom."""
         
@@ -236,8 +236,8 @@ class TestExportQzaFiles:
         assert result['sequences'] == temp_dir / "exports" / "dna-sequences.fna"
         assert result['table'] == temp_dir / "exports" / "feature-table.biom"
     
-    @patch('pgptracker.qiime.export_module._run_export')
-    @patch('pgptracker.qiime.export_module._copy_file')
+    @patch('pgptracker.wrappers.qiime.export_module._run_export')
+    @patch('pgptracker.wrappers.qiime.export_module._copy_file')
     def test_export_mixed_formats(self, mock_copy, mock_export, temp_dir, mock_qza_sequences, mock_biom_file):
         """Test with mixed formats (.qza sequences + .biom table)."""
         inputs = {
@@ -262,7 +262,7 @@ class TestExportQzaFiles:
     
     def test_creates_exports_directory(self, fasta_inputs, temp_dir):
         """Test that exports/ subdirectory is created."""
-        with patch('pgptracker.qiime.export_module._copy_file') as mock_copy:
+        with patch('pgptracker.wrappers.qiime.export_module._copy_file') as mock_copy:
             mock_copy.return_value = temp_dir / "exports" / "file.txt"
             
             export_qza_files(fasta_inputs, temp_dir)
@@ -274,7 +274,7 @@ class TestExportQzaFiles:
 class TestExportIntegration:
     """Integration-like tests (mocked run_command but test full flow)."""
     
-    @patch('pgptracker.qiime.export_module.run_command')
+    @patch('pgptracker.wrappers.qiime.export_module.run_command')
     def test_full_qza_export_flow(self, mock_run, qza_inputs, temp_dir):
         """Test complete flow of exporting .qza files."""
         

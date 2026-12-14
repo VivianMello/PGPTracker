@@ -20,20 +20,20 @@ import sys
 import contextlib
 
 # Import all components to be tested
-from pgptracker.utils.profile_config import (
+from pgptracker.utils.profiling_tools.profile_config import (
     ProfilerConfig, 
     set_config, 
     get_config, 
     use_preset
 )
-from pgptracker.utils.profiler import (
+from pgptracker.utils.profiling_tools.profiler import (
     MemoryProfiler, 
     profile_memory, 
     get_profiling_summary, 
     FunctionProfile, 
     _extract_shapes
 )
-from pgptracker.utils.profile_reporter import (
+from pgptracker.utils.profiling_tools.profile_reporter import (
     generate_tsv_report, 
     print_pretty_table, 
     print_top_consumers, 

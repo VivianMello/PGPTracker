@@ -49,10 +49,11 @@ class TestOrdination:
 
     def test_run_pca_numeric(self, df_clr_wide_N_D):
         """Validates the numerical values of PCA from N×D input."""
-        pc_scores, pca_model = run_pca(df_clr_wide_N_D, 'Sample', n_components=2)
+        pc_scores, pc_loadings, pca_model = run_pca(df_clr_wide_N_D, 'Sample', n_components=2)
         
         assert isinstance(pca_model, SklearnPCA)
         assert pc_scores.shape == (3, 3) # S1,S2,S3 and Sample, PC1, PC2
+        assert pc_loadings.shape == (3, 3)
         
         # Ground truth calculated with random_state=42
         # X = np.array([[ 0.5, -0.1, -0.4], [-0.2,  0.3, -0.1], [ 0.1, -0.3,  0.2]])

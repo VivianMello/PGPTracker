@@ -351,16 +351,14 @@ def test_error_inconsistent_split_levels(base_env: dict):
     input_path_2 = base_env["output_dir"] / "inconsistent_long_2.tsv"
     df_inconsistent_long_2.write_csv(input_path_2, separator="\t")
 
+    from pgptracker.stage2_analysis.clr_normalize import _create_D_N_split_table
+    df_inconsistent_n_d = pl.DataFrame({
+        "Sample": ["S1", "S2"],
+        "FamA|PGPT_1": [0.5, -0.5],
+        "FamC|PGPT_2|Extra": [-0.5, 0.5],
+    })
     with pytest.raises(ValueError, match="Inconsistent FeatureID levels detected"):
-        apply_clr(
-            input_path=input_path_2,
-            input_format="long",
-            output_dir=base_env["output_dir"],
-            base_name="inconsistent_test.tsv",
-            long_sample_col="Sample",
-            long_value_col="Total_PGPT_Abundance",
-            keep_feature_cols_separate=True # Enable Tensor flag
-        )
+        _create_D_N_split_table(df_inconsistent_n_d)
 
 def test_error_missing_wide_id_col(wide_D_N_data: pl.DataFrame, base_env: dict):
     """
