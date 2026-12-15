@@ -30,7 +30,7 @@ setup(
     description="Integration of soil metagenomic data for correlation of microbial markers with plant biochemical indicators",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/kiuone/PGPTracker",
+    url="https://github.com/VivianMello/PGPTracker",
     package_dir={'': 'src'},
     packages=find_packages(where='src', exclude=["tests", "tests.*"]),
 
