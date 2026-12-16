@@ -8,7 +8,7 @@ It connects Amplicon Sequence Variants (ASVs) to predicted functions (KEGG Ortho
 
 **You can see all the examples, results and read my Bachelor's thesis in english PDF [here](https://drive.google.com/drive/folders/1WjeMhvXvHmz8Vc3jQtuyfnHEMVQSjCVz?usp=drive_link)**
 
-**Development Status:** PGPTracker has recently undergone code refactoring to optimize runtime/memory performance and refine the underlying analytical logic. These updates are currently available on the [`fix/stratification-asv-level`](../../tree/fix/stratification-asv-level) branch, and the corresponding validation outputs and memory profiles can be reviewed [here](https://drive.google.com/drive/folders/1IlbivF49GPxoAdPpvTsMyQhuYOftJKiV?usp=drive_link).  
+**Development Status:** PGPTracker has recently undergone code refactoring to optimize runtime/memory performance and refine the underlying analytical logic. These updates are currently available on the [`fix/stratification-asv-level`](../../tree/fix/stratification-asv-level) branch, and the corresponding validation outputs and memory profiles can be reviewed [here](https://drive.google.com/drive/folders/1TNR0pnHJR1ou5JVNR4t8hTn1KFgpAz8h?usp=drive_link).  
 
 > *Note: These changes have not yet been merged into `main`, as final code reviews and validation checks are underway to ensure full stability and reproducibility.*
 
