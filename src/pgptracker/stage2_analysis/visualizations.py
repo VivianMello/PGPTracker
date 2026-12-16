@@ -13,6 +13,7 @@ from typing import List, Optional
 import textwrap
 
 from pgptracker.stage2_analysis.plot_funcs import export_figure, setup_matplotlib_style
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 # Global Constants
 SPLIT_CHAR = "|"
@@ -90,6 +91,7 @@ def _filter_list_for_diversity(
 
     return selected_features[:top_n]
 
+@profile_memory
 def plot_ordination(
     df_scores: pl.DataFrame,
     metadata: pl.DataFrame,
@@ -167,6 +169,7 @@ def plot_ordination(
     export_figure(fig, base_name, output_dir, formats=formats)
     plt.close(fig)
 
+@profile_memory
 def plot_alpha_diversity(
     df_alpha: pl.DataFrame,
     metadata: pl.DataFrame,
@@ -199,6 +202,7 @@ def plot_alpha_diversity(
         export_figure(fig, f"alpha_{metric}", output_dir, formats=formats)
         plt.close(fig)
 
+@profile_memory
 def plot_feature_importance(
     df_importance: pl.DataFrame,
     top_n: int = 20,
@@ -237,6 +241,7 @@ def plot_feature_importance(
     export_figure(fig, base_name, output_dir, formats=formats)
     plt.close(fig)
 
+@profile_memory
 def plot_volcano(
     df_stats: pl.DataFrame,
     p_val_col: str = "p_value",
@@ -276,6 +281,7 @@ def plot_volcano(
     export_figure(fig, base_name, output_dir, formats=formats)
     plt.close(fig)
 
+@profile_memory
 def plot_heatmap(
     df_wide_N_D: pl.DataFrame,
     metadata: Optional[pl.DataFrame] = None,

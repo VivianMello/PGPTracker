@@ -6,6 +6,7 @@ from sklearn.linear_model import LassoCV
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from boruta import BorutaPy
 from typing import Literal, Tuple, Dict, Any, List
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 def _prepare_ml_data(
     df_wide_N_D_clr: pl.DataFrame,
@@ -91,6 +92,7 @@ def _prepare_ml_data(
         
     return X, y, feature_names, target_map
 
+@profile_memory
 def run_lasso_cv(
     df_wide_N_D_clr: pl.DataFrame,
     metadata: pl.DataFrame,
@@ -125,6 +127,7 @@ def run_lasso_cv(
         "Coefficient", descending=True
     )
 
+@profile_memory
 def run_random_forest(
     df_wide_N_D_clr: pl.DataFrame,
     metadata: pl.DataFrame,
@@ -155,6 +158,7 @@ def run_random_forest(
     
     return results.sort("Importance", descending=True)
 
+@profile_memory
 def run_boruta(
     df_wide_N_D_clr: pl.DataFrame,
     metadata: pl.DataFrame,

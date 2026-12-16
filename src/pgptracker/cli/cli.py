@@ -17,7 +17,11 @@ from pgptracker.cli.interactive import run_interactive_mode
 from pgptracker.utils.profiling_tools.profiler import MemoryProfiler
 from pgptracker.cli.subcommands import parent_parser
 from pgptracker.utils.profiling_tools.profile_config import use_preset, get_config
-from pgptracker.utils.profiling_tools.profile_reporter import generate_tsv_report, print_pretty_table
+from pgptracker.utils.profiling_tools.profile_reporter import (
+    generate_tsv_report,
+    generate_text_report,
+    print_pretty_table,
+)
 from pgptracker.utils.env_manager import check_environment_exists, ENV_MAP
 
 def setup_command(args: argparse.Namespace) -> int:
@@ -146,16 +150,20 @@ def main() -> int:
         use_preset(args.profile)
         MemoryProfiler.enable()
 
-    exit_code = args.func(args)
-
-    if getattr(args, 'profile', None) and MemoryProfiler.is_enabled():
-        MemoryProfiler.disable()
-        if len(MemoryProfiler.get_profiles()) > 0:
-            out_arg = getattr(args, 'output', None) or getattr(args, 'output_dir', None)
-            output_dir = Path(out_arg) if out_arg else Path("results")
-            generate_tsv_report(output_dir / f"profile_report_{datetime.now():%Y%m%d_%H%M%S}.tsv")
-            if get_config().show_pretty_table:
-                print_pretty_table()
+    exit_code = 1
+    try:
+        exit_code = args.func(args)
+    finally:
+        if getattr(args, 'profile', None) and MemoryProfiler.is_enabled():
+            MemoryProfiler.disable()
+            if len(MemoryProfiler.get_profiles()) > 0:
+                out_arg = getattr(args, 'output', None) or getattr(args, 'output_dir', None)
+                output_dir = Path(out_arg) if out_arg else Path("results")
+                stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+                generate_tsv_report(output_dir / f"profile_report_{stamp}.tsv")
+                generate_text_report(output_dir / f"profile_report_{stamp}.txt")
+                if get_config().show_pretty_table:
+                    print_pretty_table()
 
     return exit_code
 

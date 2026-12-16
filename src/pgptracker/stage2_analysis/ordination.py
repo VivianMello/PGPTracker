@@ -8,6 +8,7 @@ from sklearn.decomposition import PCA as SklearnPCA
 from sklearn.manifold import TSNE
 from scipy.cluster.hierarchy import linkage
 from typing import Tuple, List
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 def _prepare_skbio_matrix(
     df_wide_N_D: pl.DataFrame, 
@@ -36,6 +37,7 @@ def _prepare_skbio_matrix(
     
     return matrix, sample_ids, feature_ids
 
+@profile_memory
 def run_pca(
     df_wide_N_D_clr: pl.DataFrame, 
     sample_id_col: str, 
@@ -76,6 +78,7 @@ def run_pcoa(distance_matrix: DistanceMatrix) -> OrdinationResults:
     """
     return pcoa(distance_matrix)
 
+@profile_memory
 def run_tsne(
     matrix_N_D: np.ndarray, 
     sample_ids: List[str],
