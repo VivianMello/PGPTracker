@@ -1,61 +1,69 @@
 #!/usr/bin/env python3
 """
-Unit tests for the PGPTracker profiling utilities.
+Unit and integration tests for the PGPTracker profiling utilities.
 
 This test suite covers:
 1.  ProfilerConfig: Module filtering (include/exclude) and validation.
-2.  MemoryProfiler: Enable/disable state, profile capture, and summary generation.
-3.  @profile_memory: Decorator logic, including skipping disabled/excluded functions.
+2.  MemoryProfiler: Enable/disable lifecycle, daemon RSS sampler, child aggregation,
+    scoped per-function peak tracking, exception safety, and summary generation.
+3.  Real native memory capture: Verifies transient NumPy/Polars allocations are captured
+    without tracemalloc overhead.
 4.  Critical Logic: Verifies that LazyFrames are NOT collected.
 5.  ProfileReporter: TSV generation, pretty table printing, and warning logic.
-run with: pytest tests/unit/test_profiler.py -v
+
+Run with: pytest tests/unit/test_profiler.py -v
 """
 
-import pytest
-import polars as pl
-from pathlib import Path
-from unittest.mock import patch, MagicMock
-from io import StringIO
-import sys
 import contextlib
+import gc
+from io import StringIO
+import time
+from unittest.mock import MagicMock, patch
 
-# Import all components to be tested
+import numpy as np
+import polars as pl
+import psutil
+import pytest
+
 from pgptracker.utils.profiling_tools.profile_config import (
-    ProfilerConfig, 
-    set_config, 
-    get_config, 
-    use_preset
-)
-from pgptracker.utils.profiling_tools.profiler import (
-    MemoryProfiler, 
-    profile_memory, 
-    get_profiling_summary, 
-    FunctionProfile, 
-    _extract_shapes
+    ProfilerConfig,
+    get_config,
+    set_config,
+    use_preset,
 )
 from pgptracker.utils.profiling_tools.profile_reporter import (
-    generate_tsv_report, 
-    print_pretty_table, 
-    print_top_consumers, 
-    get_warnings
+    generate_tsv_report,
+    get_warnings,
+    print_pretty_table,
+    print_top_consumers,
+)
+from pgptracker.utils.profiling_tools.profiler import (
+    BYTES_PER_MB,
+    FunctionProfile,
+    MemoryProfiler,
+    _extract_shapes,
+    get_profiling_summary,
+    profile_memory,
 )
 
-# --- Test Data and Mocks ---
 
-# A dummy function to be decorated
+# --- Test Functions ---
+
 @profile_memory
 def dummy_function(df, lf):
     """A dummy function to profile."""
     pass
 
-# Another dummy function in a specific "module"
+
 @profile_memory
 def specific_module_func():
     """A dummy function to test module filtering."""
     pass
 
-# Set the __module__ attribute to simulate it being in a different file
+
+# Simulate this function living in a specific analysis module
 specific_module_func.__module__ = "pgptracker.analysis.test"
+specific_module_func.__wrapped__.__module__ = "pgptracker.analysis.test"
 
 
 # --- Fixtures ---
@@ -64,15 +72,15 @@ specific_module_func.__module__ = "pgptracker.analysis.test"
 def setup_profiler():
     """
     Fixture to set up and tear down the profiler for each test.
-    Ensures tests are isolated.
+    Ensures tests are isolated and no daemon thread leaks across tests.
     """
-    # Reset to default config and enable profiling
+    MemoryProfiler.disable()
+    MemoryProfiler.clear_profiles()
     set_config(ProfilerConfig(enabled=True))
-    MemoryProfiler.enable()
-    
-    yield  # Run the test
-    
-    # Teardown: disable, clear, and reset config
+    MemoryProfiler.enable(sample_interval_s=0.01)
+
+    yield
+
     MemoryProfiler.disable()
     MemoryProfiler.clear_profiles()
     set_config(ProfilerConfig())
@@ -92,27 +100,27 @@ class TestProfilerConfig:
 
     @pytest.mark.parametrize("include, exclude, module, expected", [
         (None, None, "pgptracker.analysis", True),  # Default: profile all
-        (None, {"pgptracker.analysis"}, "pgptracker.analysis.stratify", False), # Exclude
-        ({"pgptracker.analysis"}, None, "pgptracker.analysis.stratify", True), # Include
-        ({"pgptracker.analysis"}, None, "pgptracker.utils", False), # Not in include list
-        (None, {"pgptracker.utils"}, "pgptracker.analysis", True), # Not in exclude list
+        (None, {"pgptracker.analysis"}, "pgptracker.analysis.stratify", False),  # Exclude
+        ({"pgptracker.analysis"}, None, "pgptracker.analysis.stratify", True),  # Include
+        ({"pgptracker.analysis"}, None, "pgptracker.utils", False),  # Not in include list
+        (None, {"pgptracker.utils"}, "pgptracker.analysis", True),  # Not in exclude list
     ])
     def test_should_profile_module(self, include, exclude, module, expected):
         """Test the include/exclude logic for modules."""
         config = ProfilerConfig(
             include_modules=set(include) if include else None,
-            exclude_modules=set(exclude) if exclude else set()
+            exclude_modules=set(exclude) if exclude else set(),
         )
         assert config.should_profile_module(module) == expected
 
     def test_use_preset(self):
         """Test applying a preset configuration."""
-        set_config(ProfilerConfig()) # Reset
+        set_config(ProfilerConfig())  # Reset
         use_preset('debug')
         config = get_config()
         assert config.memory_threshold_mb == 1000.0
         assert config.show_top_n == 10
-        
+
         use_preset('minimal')
         config = get_config()
         assert config.track_dataframe_shapes is False
@@ -125,31 +133,134 @@ class TestProfilerConfig:
 
 
 class TestMemoryProfiler:
-    """Tests for profiler.py"""
+    """Tests for profiler.py (psutil daemon RSS sampler)."""
 
-    @patch('tracemalloc.get_traced_memory')
-    @patch('psutil.Process')
-    def test_profile_memory_decorator(self, mock_psutil_process, mock_get_traced_memory):
-        """Test that the @profile_memory decorator captures data correctly."""
-        # Setup mocks
-        # Mock 'before' (current, peak) and 'after' (current, peak) memory
-        mock_get_traced_memory.side_effect = [
-            (10 * 1024**2, 10 * 1024**2),  # Before call
-            (50 * 1024**2, 60 * 1024**2)   # After call
-        ]
-        mock_psutil_process.return_value.memory_info.return_value.rss = 100 * 1024**2
+    def test_enable_disable_daemon_thread_lifecycle(self):
+        """Enabling starts the daemon sampler thread; disabling joins and clears it."""
+        assert MemoryProfiler.is_enabled() is True
+        thread = MemoryProfiler._sampler_thread
+        assert thread is not None
+        assert thread.is_alive()
+        assert thread.daemon is True
 
-        # Run the profiled function
-        dummy_function(None, None)
+        MemoryProfiler.disable()
+        assert MemoryProfiler.is_enabled() is False
+        assert MemoryProfiler._sampler_thread is None
+        assert not thread.is_alive()
+
+    def test_invalid_sample_interval_raises(self):
+        """Non-positive sampling intervals must raise ValueError."""
+        MemoryProfiler.disable()
+        with pytest.raises(ValueError, match="sample_interval_s must be positive"):
+            MemoryProfiler.enable(sample_interval_s=0.0)
+
+    def test_profile_memory_decorator(self):
+        """Test that @profile_memory captures scoped peak, net delta, and exit RSS."""
+        # Pause background sampler ticks during deterministic mock assertion
+        MemoryProfiler._stop_event.set()
+        if MemoryProfiler._sampler_thread is not None:
+            MemoryProfiler._sampler_thread.join(timeout=1.0)
+
+        with patch.object(
+            MemoryProfiler,
+            "_get_process_tree_rss_bytes",
+            side_effect=[100 * BYTES_PER_MB, 140 * BYTES_PER_MB],
+        ):
+            dummy_function(None, None)
 
         profiles = MemoryProfiler.get_profiles()
         assert len(profiles) == 1
-        
+
         p = profiles[0]
         assert p.function_name == "dummy_function"
-        assert p.peak_mb == 60.0  # Peak is the high-water mark (60)
-        assert p.diff_from_baseline_mb == 40.0 # Diff is current_after - current_before
-        assert p.process_total_mb == 100.0
+        assert p.peak_mb == 140.0
+        assert p.diff_from_baseline_mb == 40.0
+        assert p.process_total_mb == 140.0
+
+    def test_process_tree_rss_includes_children_and_skips_gone_children(self):
+        """Verifies _get_process_tree_rss_bytes sums parent + recursive child RSS safely."""
+        mock_child_alive = MagicMock()
+        mock_child_alive.memory_info.return_value.rss = 50 * BYTES_PER_MB
+
+        mock_child_gone = MagicMock()
+        mock_child_gone.memory_info.side_effect = psutil.NoSuchProcess(pid=99999)
+
+        mock_parent = MagicMock()
+        mock_parent.memory_info.return_value.rss = 120 * BYTES_PER_MB
+        mock_parent.children.return_value = [mock_child_alive, mock_child_gone]
+
+        with patch("psutil.Process", return_value=mock_parent):
+            total_bytes = MemoryProfiler._get_process_tree_rss_bytes()
+
+        assert total_bytes == 170 * BYTES_PER_MB
+        mock_parent.children.assert_called_once_with(recursive=True)
+
+    def test_captures_real_native_numpy_and_polars_memory_peak(self):
+        """
+        Real integration test (no mocks): verifies the daemon RSS sampler captures
+        transient native NumPy + Polars allocations even when freed before return,
+        and that subsequent lightweight calls do NOT inherit the previous peak.
+        """
+        @profile_memory
+        def allocate_native_spike():
+            # Allocate ~48 MB in native NumPy (touch pages via ones) + Polars DataFrame
+            arr = np.ones((6_000_000,), dtype=np.float64)
+            df = pl.DataFrame({"x": arr})
+            time.sleep(0.08)  # Allow daemon sampler (10 ms) to observe the physical peak
+            n_rows = df.height
+            del df, arr
+            gc.collect()
+            time.sleep(0.03)
+            return n_rows
+
+        @profile_memory
+        def tiny_helper():
+            return 42
+
+        baseline_rss_mb = MemoryProfiler._get_process_tree_rss_bytes() / BYTES_PER_MB
+        assert allocate_native_spike() == 6_000_000
+        assert tiny_helper() == 42
+
+        profiles = MemoryProfiler.get_profiles()
+        assert len(profiles) == 2
+
+        spike_prof, tiny_prof = profiles[0], profiles[1]
+        assert spike_prof.function_name == "allocate_native_spike"
+        # Native NumPy/Polars allocation must raise physical RSS well above baseline
+        assert spike_prof.peak_mb >= baseline_rss_mb + 25.0
+        assert spike_prof.duration_seconds >= 0.08
+
+        # Scoped peak isolation: tiny_helper must reflect current RSS, not inherit spike
+        assert tiny_prof.function_name == "tiny_helper"
+        assert tiny_prof.peak_mb <= spike_prof.peak_mb
+
+    def test_nested_scopes_and_exception_cleanup(self):
+        """Verifies nested @profile_memory scopes and clean scope removal on exception."""
+        @profile_memory
+        def inner_ok():
+            arr = np.ones((2_000_000,), dtype=np.float64)
+            time.sleep(0.04)
+            return float(arr[0])
+
+        @profile_memory
+        def outer_ok():
+            return inner_ok()
+
+        @profile_memory
+        def failing_func():
+            raise RuntimeError("boom")
+
+        assert outer_ok() == 1.0
+        profiles = MemoryProfiler.get_profiles()
+        assert [p.function_name for p in profiles] == ["inner_ok", "outer_ok"]
+        # Outer scope must be at least as high as inner scope
+        assert profiles[1].peak_mb >= profiles[0].peak_mb - 1.0
+
+        with pytest.raises(RuntimeError, match="boom"):
+            failing_func()
+
+        # Active scopes must be empty after exception
+        assert len(MemoryProfiler._active_scopes) == 0
 
     def test_profiler_disabled(self):
         """Test that no profiles are collected when the profiler is disabled."""
@@ -159,22 +270,20 @@ class TestMemoryProfiler:
 
     def test_profiler_respects_exclude_config(self):
         """Test that the decorator skips functions from excluded modules."""
-        # Exclude the module we manually set for specific_module_func
-        config = ProfilerConfig(enabled=True, exclude_modules={"tests.unit.test_profiler"})
+        config = ProfilerConfig(enabled=True, exclude_modules={"pgptracker.analysis"})
         set_config(config)
-        
+
         specific_module_func()
-        
+
         assert len(MemoryProfiler.get_profiles()) == 0
 
     def test_profiler_respects_include_config(self):
         """Test that the decorator skips functions not in the include list."""
         config = ProfilerConfig(enabled=True, include_modules={"pgptracker.utils"})
         set_config(config)
-        
-        # This function is in 'pgptracker.analysis.test', so it should be skipped
+
         specific_module_func()
-        
+
         assert len(MemoryProfiler.get_profiles()) == 0
 
     def test_critical_extract_shapes_no_collect(self):
@@ -184,35 +293,38 @@ class TestMemoryProfiler:
         mock_df = MagicMock(spec=pl.DataFrame)
         mock_df.height = 100
         mock_df.width = 10
-        
+
         mock_lf = MagicMock(spec=pl.LazyFrame)
-        
-        # Test with (df, lf) and no kwargs
+
         result = _extract_shapes((mock_df, mock_lf), {})
         assert result == "100×10, LazyFrame"
-        
-        # Test with kwargs
+
         result = _extract_shapes((), {"key_df": mock_df, "key_lf": mock_lf})
         assert result == "100×10, LazyFrame"
 
-        # The most important assertion: .collect() was never called
         mock_lf.collect.assert_not_called()
 
-    @patch('tracemalloc.get_traced_memory', side_effect=[
-        (10*1024**2, 10*1024**2), (20*1024**2, 20*1024**2), # Call 1
-        (20*1024**2, 20*1024**2), (50*1024**2, 50*1024**2)  # Call 2
-    ])
-    @patch('psutil.Process')
-    def test_get_profiling_summary(self, mock_psutil, mock_tracemalloc):
-        """Test the summary generation."""
-        dummy_function(None, None) # Call 1
-        dummy_function(None, None) # Call 2
+    def test_get_profiling_summary(self):
+        """Test summary generation including max_peak_mb and os_high_water_mark_mb."""
+        MemoryProfiler._stop_event.set()
+        if MemoryProfiler._sampler_thread is not None:
+            MemoryProfiler._sampler_thread.join(timeout=1.0)
+
+        with patch.object(
+            MemoryProfiler,
+            "_get_process_tree_rss_bytes",
+            side_effect=[
+                10 * BYTES_PER_MB, 20 * BYTES_PER_MB,  # Call 1 -> peak 20 MB
+                20 * BYTES_PER_MB, 50 * BYTES_PER_MB,  # Call 2 -> peak 50 MB
+            ],
+        ):
+            dummy_function(None, None)
+            dummy_function(None, None)
 
         summary = get_profiling_summary()
-        
         assert summary['total_functions'] == 2
-        # The max peak should be the high-water mark from the last call
         assert summary['max_peak_mb'] == 50.0
+        assert summary['os_high_water_mark_mb'] > 0.0
 
     def test_get_profiling_summary_no_data(self):
         """Test summary when no profiles are collected."""
@@ -220,62 +332,120 @@ class TestMemoryProfiler:
         summary = get_profiling_summary()
         assert summary['total_functions'] == 0
         assert summary['max_peak_mb'] == 0.0
+        assert summary['os_high_water_mark_mb'] == 0.0
 
 
 class TestProfileReporter:
     """Tests for profile_reporter.py"""
 
-    @patch('tracemalloc.get_traced_memory', return_value=(10*1024**2, 20*1024**2))
-    @patch('psutil.Process')
-    def test_generate_tsv_report(self, mock_psutil, mock_tracemalloc, tmp_path):
+    def test_generate_tsv_report(self, tmp_path):
         """Test that a TSV report is correctly generated."""
-        # Create a profile entry
         dummy_function(None, None)
-        
+
         output_file = tmp_path / "test_report.tsv"
         generate_tsv_report(output_file)
-        
+
         assert output_file.exists()
         content = output_file.read_text()
-        
-        assert "function\tmodule\ttimestamp" in content # Header
-        assert "dummy_function" in content # Data
-        assert "avg_mb" not in content # Ensure old column is gone
+
+        assert "function\tmodule\ttimestamp" in content  # Header
+        assert "dummy_function" in content  # Data
+        assert "avg_mb" not in content  # Ensure old column is gone
 
     def test_generate_tsv_report_no_data(self, tmp_path):
         """Test that report generation fails if no profiles exist."""
         MemoryProfiler.clear_profiles()
         output_file = tmp_path / "test_report.tsv"
-        
+
         with pytest.raises(ValueError, match="No profiling data available"):
             generate_tsv_report(output_file)
 
-    @patch('tracemalloc.get_traced_memory', return_value=(10*1024**2, 20*1024**2))
-    @patch('psutil.Process')
-    def test_print_pretty_table(self, mock_psutil, mock_tracemalloc):
-        """Test that the pretty table prints to stdout."""
-        mock_psutil.return_value.memory_info.return_value.rss = 100 * 1024**2
+    def test_print_pretty_table(self):
+        """Test that the pretty table prints hierarchical breakdown, % Time, ru_maxrss, and RAM guidance."""
         dummy_function(None, None)
-        
+
         f = StringIO()
         with contextlib.redirect_stdout(f):
             print_pretty_table()
-        
-        output = f.getvalue()
-        assert "MEMORY PROFILING RESULTS" in output
-        assert "dummy_function" in output
-        assert "Avg MB" not in output # Ensure old column is gone
 
-    @patch('tracemalloc.get_traced_memory', return_value=(10*1024**2, 20*1024**2))
-    @patch('psutil.Process')
-    def test_print_top_consumers(self, mock_psutil, mock_tracemalloc):
+        output = f.getvalue()
+        assert "EXECUTION BREAKDOWN" in output
+        assert "% Time" in output
+        assert "MEMORY PROFILING RESULTS" in output
+        assert "SUMMARY / HARDWARE FOOTPRINT:" in output
+        assert "dummy_function" in output
+        assert "OS process high-water mark (ru_maxrss):" in output
+        assert "Hardware guidance:" in output
+        assert "Avg MB" not in output
+
+    def test_generate_text_report_and_tsv_columns(self, tmp_path):
+        """Verifies generate_text_report writes human-readable breakdown and TSV includes pct_total_time."""
+        from pgptracker.utils.profiling_tools.profile_reporter import generate_text_report
+
+        dummy_function(None, None)
+        tsv_path = generate_tsv_report(tmp_path / "profile.tsv")
+        txt_path = generate_text_report(tmp_path / "profile.txt")
+
+        tsv_header = tsv_path.read_text().splitlines()[0]
+        assert "pct_total_time" in tsv_header
+        assert "peak_gb" in tsv_header
+        assert "peak_delta_mb" in tsv_header
+        assert "depth" in tsv_header
+
+        txt_content = txt_path.read_text()
+        assert "EXECUTION BREAKDOWN" in txt_content
+        assert "SUMMARY / HARDWARE FOOTPRINT:" in txt_content
+        assert "Hardware guidance:" in txt_content
+
+    def test_nested_summary_does_not_double_count_duration_and_recommends_ram(self):
+        """Verifies top-level duration avoids double-counting, RAM sizing, and pre-flight estimator."""
+        from pgptracker.utils.profiling_tools.profiler import (
+            estimate_resource_requirements,
+            recommend_system_ram_gb,
+        )
+
+        @profile_memory
+        def child_step():
+            time.sleep(0.05)
+
+        @profile_memory
+        def parent_stage():
+            child_step()
+
+        parent_stage()
+        summary = get_profiling_summary()
+        profiles = MemoryProfiler.get_profiles()
+        parent_prof = next(p for p in profiles if p.function_name == "parent_stage")
+        child_prof = next(p for p in profiles if p.function_name == "child_step")
+
+        assert parent_prof.depth == 0
+        assert child_prof.depth == 1
+        assert parent_prof.start_order < child_prof.start_order
+        # total_duration must equal parent duration (not parent + child)
+        assert summary["total_duration"] == pytest.approx(parent_prof.duration_seconds, abs=0.01)
+
+        assert recommend_system_ram_gb(500.0) == (4, 4)
+        assert recommend_system_ram_gb(3300.0) == (8, 8)
+        assert recommend_system_ram_gb(6000.0) == (8, 16)
+        assert recommend_system_ram_gb(12000.0) == (16, 32)
+
+        est = estimate_resource_requirements(n_samples=66, n_features=26793, stratified=True, run_ml=True, n_jobs=2)
+        assert est["estimated_peak_gb"] > 1.5
+        assert est["min_ram_gb"] >= 4
+        assert est["recommended_ram_gb"] >= est["min_ram_gb"]
+        assert est["status"] in {"OK", "TIGHT", "INSUFFICIENT_RAM"}
+
+        with pytest.raises(ValueError, match="positive integers"):
+            estimate_resource_requirements(n_samples=0, n_features=10)
+
+    def test_print_top_consumers(self):
         """Test that top consumers prints to stdout."""
         dummy_function(None, None)
-        
+
         f = StringIO()
         with contextlib.redirect_stdout(f):
             print_top_consumers(n=5)
-            
+
         output = f.getvalue()
         assert "Top 1 Memory Consumers" in output
         assert "dummy_function" in output
@@ -286,27 +456,26 @@ class TestProfileReporter:
         config.memory_threshold_mb = 10.0  # 10 MB
         config.duration_threshold_s = 1.0  # 1 Second
         set_config(config)
-        
-        # Create mock profiles
+
         p_ok = MagicMock(spec=FunctionProfile)
         p_ok.peak_mb = 5.0
         p_ok.duration_seconds = 0.5
-        
+
         p_mem = MagicMock(spec=FunctionProfile)
         p_mem.peak_mb = 20.0
         p_mem.duration_seconds = 0.5
-        
+
         p_time = MagicMock(spec=FunctionProfile)
         p_time.peak_mb = 5.0
         p_time.duration_seconds = 2.0
-        
+
         p_both = MagicMock(spec=FunctionProfile)
         p_both.peak_mb = 20.0
         p_both.duration_seconds = 2.0
-        
+
         profiles = [p_ok, p_mem, p_time, p_both]
         warnings = get_warnings(profiles)
-        
+
         assert len(warnings) == 3
         assert warnings[0][0] == p_mem and warnings[0][1] == 'memory'
         assert warnings[1][0] == p_time and warnings[1][1] == 'duration'
