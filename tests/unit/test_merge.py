@@ -75,6 +75,42 @@ def test_process_taxonomy_polars_logic(mock_lazy_frame):
     assert result_df.item(3, "SampleB") == 15
 
 
+def test_process_taxonomy_polars_gtdb_code_fallback():
+    """
+    Tests GTDB alphanumeric code fallback in _process_taxonomy_polars:
+    alphanumeric or hyphenated placeholder codes are prefixed with the last
+    valid Latin ancestor taxon across consecutive levels.
+    """
+    lf = pl.DataFrame({
+        "ASV_ID": ["ASV_GTDB_1", "ASV_GTDB_2", "ASV_GTDB_3"],
+        "SampleA": [12.0, 7.0, 3.0],
+        "taxonomy": [
+            "d__Bacteria; p__Proteobacteria; c__Gammaproteobacteria; o__Burkholderiales; f__UBA11358; g__UBA11358; s__",
+            "d__Bacteria; p__Acidobacteriota; c__Vicinamibacteria; o__Vicinamibacterales; f__UBA2999; g__2013-40CM-41-45; s__2013-40CM-41-45 sp001",
+            "d__Bacteria; p__Actinomycetota; c__Actinomycetia; o__Mycobacteriales; f__Mycobacteriaceae; g__Mycobacterium; s__",
+        ],
+        "confidence": [0.95, 0.90, 0.99],
+    }).lazy()
+
+    result = _process_taxonomy_polars(lf).collect()
+
+    # Row 0: o__Burkholderiales; f__UBA11358 -> Burkholderiales-UBA11358
+    assert result.item(0, "Order") == "Burkholderiales"
+    assert result.item(0, "Family") == "Burkholderiales-UBA11358"
+    assert result.item(0, "Genus") == "Burkholderiales-UBA11358"
+    assert result.item(0, "Species") is None
+
+    # Row 1: consecutive alphanumeric/hyphenated codes inherit the last Latin ancestor (Vicinamibacterales)
+    assert result.item(1, "Order") == "Vicinamibacterales"
+    assert result.item(1, "Family") == "Vicinamibacterales-UBA2999"
+    assert result.item(1, "Genus") == "Vicinamibacterales-2013-40CM-41-45"
+    assert result.item(1, "Species") == "Vicinamibacterales-2013-40CM-41-45 sp001"
+
+    # Row 2: purely Latin names are untouched
+    assert result.item(2, "Family") == "Mycobacteriaceae"
+    assert result.item(2, "Genus") == "Mycobacterium"
+
+
 def test_merge_taxonomy_to_table_happy_path(tmp_path):
     """Tests end-to-end Polars merge_taxonomy_to_table with real temporary files."""
     seqtab_norm_gz = tmp_path / "seqtab_norm.tsv.gz"

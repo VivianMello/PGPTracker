@@ -134,3 +134,123 @@ def test_interactive_export_command(mock_export):
             result = run_interactive_mode()
             assert result == 0
             mock_export.assert_called_once()
+
+
+def test_cli_clr_command_wide_and_long_real_integration(tmp_path):
+    """Tests CLI parser + clr_command real integration with apply_clr (wide and long)."""
+    import polars as pl
+    from pgptracker.cli.cli import create_parser
+
+    parser = create_parser()
+
+    # 1. Wide D_N input
+    wide_in = tmp_path / "unstrat_lv3.tsv"
+    pl.DataFrame({
+        "Lv3": ["PGPT_A", "PGPT_B"],
+        "S1": [10.0, 15.0],
+        "S2": [5.0, 20.0],
+    }).write_csv(wide_in, separator="\t")
+
+    wide_out = tmp_path / "out_wide"
+    args_wide = parser.parse_args([
+        "clr",
+        "-i", str(wide_in),
+        "-o", str(wide_out),
+        "--format", "wide",
+        "--orientation", "D_N",
+        "--id-col", "Lv3",
+    ])
+    assert args_wide.func(args_wide) == 0
+
+    clr_wide_path = wide_out / "clr_wide_N_D_unstrat_lv3.tsv"
+    assert clr_wide_path.exists()
+    df_clr_wide = pl.read_csv(clr_wide_path, separator="\t")
+    assert df_clr_wide.columns == ["Sample", "PGPT_A", "PGPT_B"]
+    assert df_clr_wide.filter(pl.col("Sample") == "S1")["PGPT_A"].item() == pytest.approx(-0.20273, abs=1e-4)
+
+    # 2. Long stratified input
+    long_in = tmp_path / "family_strat.tsv"
+    pl.DataFrame({
+        "Family": ["Fam1", "Fam1", "Fam2", "Fam2"],
+        "Lv3": ["PGPT_A", "PGPT_A", "PGPT_B", "PGPT_B"],
+        "Sample": ["S1", "S2", "S1", "S2"],
+        "Total_PGPT_Abundance": [10.0, 5.0, 15.0, 20.0],
+    }).write_csv(long_in, separator="\t")
+
+    long_out = tmp_path / "out_long"
+    args_long = parser.parse_args([
+        "clr",
+        "-i", str(long_in),
+        "-o", str(long_out),
+        "--format", "long",
+        "--sample-col", "Sample",
+        "--value-col", "Total_PGPT_Abundance",
+        "--base-name", "strat_run",
+    ])
+    assert args_long.func(args_long) == 0
+
+    clr_long_path = long_out / "clr_wide_N_D_strat_run.tsv"
+    assert clr_long_path.exists()
+    df_clr_long = pl.read_csv(clr_long_path, separator="\t")
+    assert "Fam1|PGPT_A" in df_clr_long.columns
+    assert "Fam2|PGPT_B" in df_clr_long.columns
+    assert df_clr_long.filter(pl.col("Sample") == "S2")["Fam1|PGPT_A"].item() == pytest.approx(-0.69315, abs=1e-4)
+
+
+def test_interactive_prompt_clr_real_integration(tmp_path):
+    """Tests _prompt_clr -> clr_command -> real apply_clr integration for both wide and long modes."""
+    import polars as pl
+    from pgptracker.cli.interactive import _prompt_clr
+    from pgptracker.cli.subcommands import clr_command
+
+    # 1. Interactive wide mode
+    wide_in = tmp_path / "table_wide.tsv"
+    pl.DataFrame({
+        "Lv3": ["PGPT_1", "PGPT_2"],
+        "S1": [10.0, 15.0],
+        "S2": [5.0, 20.0],
+    }).write_csv(wide_in, separator="\t")
+    wide_out = tmp_path / "interactive_wide_out"
+
+    wide_inputs = [
+        str(wide_in),   # input path
+        str(wide_out),  # output dir
+        "",             # base_name default (table_wide)
+        "1",            # format: wide
+        "1",            # orientation: D_N
+        "Lv3",          # wide_id_col
+    ]
+    with patch("builtins.input", side_effect=wide_inputs):
+        args = _prompt_clr()
+
+    assert clr_command(args) == 0
+    assert (wide_out / "clr_wide_N_D_table_wide.tsv").exists()
+    assert (wide_out / "raw_wide_N_D_table_wide.tsv").exists()
+
+    # 2. Interactive long mode via run_interactive_mode option '11'
+    long_in = tmp_path / "table_long.tsv"
+    pl.DataFrame({
+        "Family": ["F1", "F2", "F1", "F2"],
+        "Lv3": ["P1", "P2", "P1", "P2"],
+        "SampleID": ["S1", "S1", "S2", "S2"],
+        "Abun": [10.0, 15.0, 5.0, 20.0],
+    }).write_csv(long_in, separator="\t")
+    long_out = tmp_path / "interactive_long_out"
+
+    long_menu_inputs = [
+        "11",           # select CLR
+        str(long_in),   # input path
+        str(long_out),  # output dir
+        "custom_long",  # base_name
+        "2",            # format: long
+        "SampleID",     # long_sample_col
+        "Abun",         # long_value_col
+    ]
+    with patch("builtins.input", side_effect=long_menu_inputs):
+        rc = run_interactive_mode()
+
+    assert rc == 0
+    clr_out = long_out / "clr_wide_N_D_custom_long.tsv"
+    assert clr_out.exists()
+    df_out = pl.read_csv(clr_out, separator="\t")
+    assert set(df_out.columns) == {"Sample", "F1|P1", "F2|P2"}

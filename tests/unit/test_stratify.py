@@ -597,3 +597,138 @@ class TestStratificationMathematicalCorrectness:
                 generate_stratified_analysis(
                     ftable_path, ko_path, tmp_path / "out", "Family", "Lv3"
                 )
+
+    def test_zero_abundance_sample_and_zero_pgpt_copies_asvs(self, tmp_path):
+        """
+        Edge cases:
+        - A sample whose total abundance across all ASVs is 0 produces no rows and does not
+          affect non-zero samples.
+        - ASVs with 0 PGPT_Copies (either 0 KO copies or only unmapped KOs) contribute 0
+          and never inflate or distort other ASVs in the same taxon.
+        """
+        ftable = pl.DataFrame({
+            "OTU/ASV_ID": ["ASV_1", "ASV_2", "ASV_3", "ASV_4"],
+            "Family": ["Fam1", "Fam1", "Fam1", "Fam2"],
+            "S_active": [10.0, 500.0, 200.0, 5.0],
+            "S_zero": [0.0, 0.0, 0.0, 0.0],
+        })
+        ko_df = pl.DataFrame({
+            "sequence": ["ASV_1", "ASV_2", "ASV_3", "ASV_4"],
+            "ko:K00001": [3.0, 0.0, 0.0, 0.0],   # ASV_2 has 0 copies of mapped KO
+            "ko:K99999": [0.0, 0.0, 10.0, 4.0],  # ASV_3 & ASV_4 only have unmapped KO -> 0 PGPT copies
+        })
+        pathways = pl.DataFrame({
+            "KO": ["ko:K00001"],
+            "Lv3": ["PGPT_1"],
+        })
+
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            out_path = generate_stratified_analysis(
+                ftable_path, ko_path, tmp_path / "out", "Family", "Lv3", keep_unclassified=True
+            )
+
+        res = pl.read_csv(out_path, separator="\t")
+        assert res.height == 1
+        assert "S_zero" not in res["Sample"].to_list()
+        assert "Fam2" not in res["Family"].to_list()
+        assert res["Family"].item() == "Fam1"
+        assert res["Lv3"].item() == "PGPT_1"
+        assert res["Sample"].item() == "S_active"
+        # Only ASV_1 contributes: 10.0 * 3.0 = 30.0
+        assert res["Total_PGPT_Abundance"].item() == pytest.approx(30.0, abs=1e-9)
+
+    def test_consistency_across_pgpt_levels_and_taxonomic_ranks(self, tmp_path):
+        """
+        Validates mathematical consistency across:
+        - All five PGPT hierarchical levels (Lv1..Lv5) using the real bundled PLaBAse DB
+        - Multiple taxonomic ranks (Phylum, Family, Genus)
+        For every (PGPT_level, Sample), summing stratified totals over all taxa
+        (keep_unclassified=True) MUST match across Phylum, Family, Genus and equal
+        the unstratified pipeline total within 1e-6.
+        """
+        from pgptracker.stage1_processing.unstrat_pgpt import load_pathways_db
+
+        # Pick real KOs present across Lv1..Lv5 in bundled pathways_plabase.txt
+        lv5_db = load_pathways_db("Lv5")
+        real_kos = lv5_db["KO"].unique().sort().head(6).to_list()
+        assert len(real_kos) == 6
+
+        sample_cols = ["S1", "S2", "S3"]
+        seqtab_norm = pl.DataFrame({
+            "ASV_ID": ["A1", "A2", "A3", "A4", "A5"],
+            "S1": [120.0, 35.5, 0.0, 80.0, 15.0],
+            "S2": [0.0, 210.0, 44.25, 12.0, 0.0],
+            "S3": [50.0, 0.0, 90.0, 0.0, 30.5],
+        })
+        ftable = seqtab_norm.with_columns([
+            pl.Series("Phylum", ["P1", "P1", "P2", "P2", None]),
+            pl.Series("Family", ["F1", "F1", "F2", None, None]),
+            pl.Series("Genus", ["G1", "G2", None, None, None]),
+        ]).select(["ASV_ID", "Phylum", "Family", "Genus"] + sample_cols)
+
+        ko_data = {"sequence": ["A1", "A2", "A3", "A4", "A5"]}
+        copy_patterns = [
+            [2.0, 0.0, 1.0, 3.0, 0.0],
+            [0.0, 4.0, 0.0, 1.0, 2.0],
+            [1.0, 1.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 5.0, 2.0, 1.0],
+            [3.0, 2.0, 0.0, 0.0, 4.0],
+            [0.0, 1.0, 1.0, 1.0, 0.0],
+        ]
+        for ko, copies in zip(real_kos, copy_patterns):
+            ko_data[ko] = copies
+        ko_df = pl.DataFrame(ko_data)
+
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+
+        # Unstratified KO matrix once
+        df_unstrat_ko = _unstrat_funcs_only_by_samples_polars(
+            lf_func=ko_df.rename({"sequence": "ASV_ID"}).lazy(),
+            lf_norm=seqtab_norm.lazy(),
+            ko_cols=real_kos,
+            sample_cols=sample_cols,
+            id_col="ASV_ID",
+        ).collect()
+        unstrat_ko_path = _write_tsv_gz(df_unstrat_ko, tmp_path / "pred_metagenome_unstrat.tsv.gz")
+
+        # Verify conservation across all 5 PGPT levels (Lv1..Lv5)
+        for pgpt_level in ["Lv1", "Lv2", "Lv3", "Lv4", "Lv5"]:
+            unstrat_path = generate_unstratified_pgpt(
+                unstrat_ko_path, tmp_path / f"unstrat_{pgpt_level}", pgpt_level
+            )
+            df_unstrat_long = pl.read_csv(unstrat_path, separator="\t").unpivot(
+                index=pgpt_level, on=sample_cols, variable_name="Sample", value_name="Unstrat"
+            )
+
+            ranks_to_check = ["Phylum", "Family", "Genus"] if pgpt_level == "Lv3" else ["Family"]
+            for rank in ranks_to_check:
+                strat_path = generate_stratified_analysis(
+                    merged_table_path=ftable_path,
+                    ko_predicted_path=ko_path,
+                    output_dir=tmp_path / f"strat_{rank}_{pgpt_level}",
+                    taxonomic_level=rank,
+                    pgpt_level=pgpt_level,
+                    keep_unclassified=True,
+                )
+                df_strat_sum = pl.read_csv(strat_path, separator="\t").group_by(
+                    [pgpt_level, "Sample"]
+                ).agg(pl.col("Total_PGPT_Abundance").sum().alias("Strat_Sum"))
+
+                comp = (
+                    df_unstrat_long.join(df_strat_sum, on=[pgpt_level, "Sample"], how="full", coalesce=True)
+                    .with_columns(
+                        pl.col("Unstrat").fill_null(0.0),
+                        pl.col("Strat_Sum").fill_null(0.0),
+                    )
+                    .with_columns((pl.col("Strat_Sum") - pl.col("Unstrat")).abs().alias("Diff"))
+                )
+                assert comp["Diff"].max() <= 1e-6, (
+                    f"Mismatch at {rank}/{pgpt_level}: max diff = {comp['Diff'].max()}"
+                )
