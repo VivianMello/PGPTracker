@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unit tests for pgptracker.utils.profile_config.py
+Unit tests for pgptracker.utils.profiling_tools.profile_config.py
 
 run with: pytest tests/unit/test_profile_config.py -v
 """
@@ -10,7 +10,7 @@ from pathlib import Path
 from dataclasses import is_dataclass
 
 # Import all components to be tested
-from pgptracker.utils.profile_config import (
+from pgptracker.utils.profiling_tools.profile_config import (
     ProfilerConfig,
     get_config,
     set_config,

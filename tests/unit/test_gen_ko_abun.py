@@ -13,7 +13,7 @@ import io
 
 # Import the functions to be tested
 # Adjust the import path based on your project structure
-from pgptracker.stage1_processing.d_gen_ko_abun import (
+from pgptracker.stage1_processing.gen_ko_abun import (
     _filter_by_nsti_polars,
     _normalize_by_marker_polars,
     _unstrat_funcs_only_by_samples_polars,
@@ -186,8 +186,10 @@ def test_run_metagenome_pipeline_integration(
     marker_path = tmp_path / "marker_nsti_predicted.tsv.gz"
     ko_path = tmp_path / "KO_predicted.tsv.gz"
     
-    # Write mock data to temp files
-    mock_lf_table.collect().write_csv(table_path, separator='\t')
+    # Write mock data to temp files (with BIOM TSV header line skipped by skip_rows=1)
+    with open(table_path, 'w', encoding='utf-8') as f:
+        f.write("# Constructed from biom file\n")
+        mock_lf_table.collect().write_csv(f, separator='\t')
     
     # Write gzipped files
     with gzip.open(marker_path, 'wb') as f:

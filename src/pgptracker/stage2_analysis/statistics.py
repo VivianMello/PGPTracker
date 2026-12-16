@@ -193,19 +193,19 @@ def fdr_correction(
     if p_values.is_empty():
         return pl.Series("q_value", [], dtype=pl.Float64)
         
-    mask_not_null = p_values.is_not_null()
+    mask_not_null = p_values.is_not_null() & p_values.is_not_nan()
     
-    # Get non-null p-values for correction
+    # Get non-null, non-NaN p-values for correction
     pvals_to_correct = p_values.filter(mask_not_null).to_numpy()
     
     if len(pvals_to_correct) == 0:
-        return p_values.alias("q_value")
+        return pl.Series("q_value", np.full(len(p_values), np.nan), dtype=pl.Float64)
 
     reject, qvals, _, _ = multipletests(
         pvals_to_correct, alpha=alpha, method=method
     )
     
-    # Create a new series with nulls in the right places
+    # Create a new series with NaNs in the right places
     qvals_full = pl.Series(
         "q_value", 
         np.full(len(p_values), np.nan), 

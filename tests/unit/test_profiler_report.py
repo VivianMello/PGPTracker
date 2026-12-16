@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unit tests for pgptracker.utils.profile_reporter.py
+Unit tests for pgptracker.utils.profiling_tools.profile_reporter.py
 
 run with: pytest tests/unit/test_profiler_report.py -v
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 # Import all functions to be tested
-from pgptracker.utils.profile_reporter import (
+from pgptracker.utils.profiling_tools.profile_reporter import (
     generate_tsv_report,
     print_pretty_table,
     get_top_consumers,
@@ -22,8 +22,8 @@ from pgptracker.utils.profile_reporter import (
 )
 
 # Import dependencies that we need to mock
-from pgptracker.utils.profiler import FunctionProfile
-from pgptracker.utils.profile_config import ProfilerConfig
+from pgptracker.utils.profiling_tools.profiler import FunctionProfile
+from pgptracker.utils.profiling_tools.profile_config import ProfilerConfig
 
 
 @pytest.fixture
@@ -93,7 +93,7 @@ def mock_config():
 def test_generate_tsv_report_success(mocker, mock_profiles, tmp_path):
     """Test that a TSV report is correctly generated and sorted."""
     # Mock the dependency on MemoryProfiler
-    mocker.patch('pgptracker.utils.profiler.MemoryProfiler.get_profiles', return_value=mock_profiles)
+    mocker.patch('pgptracker.utils.profiling_tools.profiler.MemoryProfiler.get_profiles', return_value=mock_profiles)
     
     output_file = tmp_path / "report.tsv"
     generate_tsv_report(output_file)
@@ -116,7 +116,7 @@ def test_generate_tsv_report_success(mocker, mock_profiles, tmp_path):
 
 def test_generate_tsv_report_no_data(mocker, tmp_path):
     """Test that report generation fails if no profiles exist."""
-    mocker.patch('pgptracker.utils.profiler.MemoryProfiler.get_profiles', return_value=[])
+    mocker.patch('pgptracker.utils.profiling_tools.profiler.MemoryProfiler.get_profiles', return_value=[])
     
     output_file = tmp_path / "report.tsv"
     with pytest.raises(ValueError, match="No profiling data available"):
@@ -126,12 +126,12 @@ def test_generate_tsv_report_no_data(mocker, tmp_path):
 def test_print_pretty_table_success(mocker, mock_profiles, mock_config):
     """Test that the pretty table prints correct info to stdout."""
     # Mock all external dependencies
-    mocker.patch('pgptracker.utils.profiler.MemoryProfiler.get_profiles', return_value=mock_profiles)
-    mocker.patch('pgptracker.utils.profile_reporter.get_config', return_value=mock_config)
+    mocker.patch('pgptracker.utils.profiling_tools.profiler.MemoryProfiler.get_profiles', return_value=mock_profiles)
+    mocker.patch('pgptracker.utils.profiling_tools.profile_reporter.get_config', return_value=mock_config)
     
     # Mock get_profiling_summary to return predictable data
     mock_summary = {'total_functions': 3, 'total_duration': 51.5, 'max_peak_mb': 100.0}
-    mocker.patch('pgptracker.utils.profile_reporter.get_profiling_summary', return_value=mock_summary)
+    mocker.patch('pgptracker.utils.profiling_tools.profile_reporter.get_profiling_summary', return_value=mock_summary)
     
     f = StringIO()
     with contextlib.redirect_stdout(f):
@@ -166,7 +166,7 @@ def test_print_pretty_table_success(mocker, mock_profiles, mock_config):
 
 def test_print_pretty_table_no_data(mocker):
     """Test the "no data" message for print_pretty_table."""
-    mocker.patch('pgptracker.utils.profiler.MemoryProfiler.get_profiles', return_value=[])
+    mocker.patch('pgptracker.utils.profiling_tools.profiler.MemoryProfiler.get_profiles', return_value=[])
     
     f = StringIO()
     with contextlib.redirect_stdout(f):
@@ -179,7 +179,7 @@ def test_print_pretty_table_no_data(mocker):
 
 def test_get_top_consumers(mocker, mock_profiles):
     """Test that top consumers are correctly sorted and sliced."""
-    mocker.patch('pgptracker.utils.profiler.MemoryProfiler.get_profiles', return_value=mock_profiles)
+    mocker.patch('pgptracker.utils.profiling_tools.profiler.MemoryProfiler.get_profiles', return_value=mock_profiles)
     
     # Get top 2
     top_2 = get_top_consumers(n=2)
@@ -195,7 +195,7 @@ def test_get_top_consumers(mocker, mock_profiles):
 
 def test_print_top_consumers_success(mocker, mock_profiles):
     """Test the stdout print function for top consumers."""
-    mocker.patch('pgptracker.utils.profiler.MemoryProfiler.get_profiles', return_value=mock_profiles)
+    mocker.patch('pgptracker.utils.profiling_tools.profiler.MemoryProfiler.get_profiles', return_value=mock_profiles)
     
     f = StringIO()
     with contextlib.redirect_stdout(f):
@@ -212,7 +212,7 @@ def test_print_top_consumers_success(mocker, mock_profiles):
 
 def test_print_top_consumers_no_data(mocker):
     """Test the "no data" message for print_top_consumers."""
-    mocker.patch('pgptracker.utils.profiler.MemoryProfiler.get_profiles', return_value=[])
+    mocker.patch('pgptracker.utils.profiling_tools.profiler.MemoryProfiler.get_profiles', return_value=[])
     
     f = StringIO()
     with contextlib.redirect_stdout(f):
@@ -224,7 +224,7 @@ def test_print_top_consumers_no_data(mocker):
 
 def test_get_warnings(mocker, mock_profiles, mock_config):
     """Test the warning logic based on mock config thresholds."""
-    mocker.patch('pgptracker.utils.profile_reporter.get_config', return_value=mock_config)
+    mocker.patch('pgptracker.utils.profiling_tools.profile_reporter.get_config', return_value=mock_config)
     
     warnings = get_warnings(mock_profiles)
     
@@ -245,7 +245,7 @@ def test_get_warnings(mocker, mock_profiles, mock_config):
 
 def test_print_warnings_no_warnings(mocker, mock_config):
     """Test that nothing is printed if no profiles exceed thresholds."""
-    mocker.patch('pgptracker.utils.profile_reporter.get_config', return_value=mock_config)
+    mocker.patch('pgptracker.utils.profiling_tools.profile_reporter.get_config', return_value=mock_config)
     
     # Create a profile that is OK
     p_ok = MagicMock(spec=FunctionProfile)

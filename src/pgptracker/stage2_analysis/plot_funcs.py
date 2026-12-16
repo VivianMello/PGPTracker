@@ -1,5 +1,8 @@
 # src/pgptracker/exports/plot_funcs.py
 
+import matplotlib
+if matplotlib.get_backend().lower() != "agg":
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure as MplFigure
 from pathlib import Path
@@ -43,6 +46,9 @@ def export_figure(
             
         print(f"  -> Saved: {filepath.name}")
 
+    if not is_plotly:
+        plt.close(cast(MplFigure, fig))
+
 def setup_matplotlib_style(style: str = 'seaborn-v0_8-whitegrid') -> None:
     """
     Apply consistent style to all matplotlib plots.
@@ -81,8 +87,6 @@ def _export_matplotlib(fig: MplFigure,
         facecolor='white', 
         edgecolor='none'
     )
-    # Close figure to free memory
-    plt.close(fig)
 
 def _export_plotly(fig: 'go.Figure', filepath: Path, fmt: str, dpi: int) -> None:
     if fmt == 'html':

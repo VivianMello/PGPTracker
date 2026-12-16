@@ -74,10 +74,15 @@ def run_stage2_pipeline(args: argparse.Namespace):
             null_values=["NA", "nan", "NaN", "null", ""]
         )
         
-        # Ensure Sample column exists (rename #SampleID if present)
-        if '#SampleID' in df_meta.columns and 'Sample' not in df_meta.columns:
-            logger.info("Renaming metadata column '#SampleID' to 'Sample' for compatibility.")
-            df_meta = df_meta.rename({'#SampleID': 'Sample'})
+        # Ensure Sample column exists (respect metadata_id_col or fallback to #SampleID)
+        meta_id_col = getattr(args, 'metadata_id_col', '#SampleID')
+        if 'Sample' not in df_meta.columns:
+            if meta_id_col in df_meta.columns:
+                logger.info(f"Renaming metadata column '{meta_id_col}' to 'Sample' for compatibility.")
+                df_meta = df_meta.rename({meta_id_col: 'Sample'})
+            elif '#SampleID' in df_meta.columns:
+                logger.info("Renaming metadata column '#SampleID' to 'Sample' for compatibility.")
+                df_meta = df_meta.rename({'#SampleID': 'Sample'})
             
         logger.info("Normalization complete.")
     except Exception as e:
@@ -145,7 +150,8 @@ def run_stage2_pipeline(args: argparse.Namespace):
         stats_dir = output_dir / "statistics"
         stats_dir.mkdir(exist_ok=True)
         
-        groups = df_meta.get_column(args.group_col).unique().to_list()
+        matched_meta = df_meta.filter(pl.col('Sample').is_in(df_clr.get_column('Sample').to_list()))
+        groups = matched_meta.get_column(args.group_col).drop_nulls().unique().sort().to_list()
         n_groups = len(groups)
         stats_res = None
         
@@ -229,8 +235,11 @@ def run_stage2_pipeline(args: argparse.Namespace):
         if args.ml_type == 'regression':
             lasso_res = run_lasso_cv(df_clr, df_meta, 'Sample', args.target_col)
             lasso_res.write_csv(ml_dir / "lasso_coefficients.tsv", separator="\t")
-            plot_feature_importance(lasso_res, title="Lasso Coefficients", 
-                                    output_dir=ml_dir, base_name="lasso_importance", formats=plot_formats)
+            if not lasso_res.is_empty():
+                plot_feature_importance(lasso_res, title="Lasso Coefficients", 
+                                        output_dir=ml_dir, base_name="lasso_importance", formats=plot_formats)
+            else:
+                logger.warning("LassoCV returned 0 non-zero coefficients; skipping lasso_importance plot.")
                                     
         if args.ml_type == 'classification':
             boruta_res = run_boruta(df_clr, df_meta, 'Sample', args.target_col)
