@@ -50,6 +50,16 @@ def _prepare_ml_data(
             f"No matching samples found between data and metadata on column '{sample_id_col}'."
         )
 
+    # Drop samples with missing target values before model fitting
+    df_joined = df_joined.filter(pl.col(target_col).is_not_null())
+    if df_joined.get_column(target_col).dtype.is_float():
+        df_joined = df_joined.filter(pl.col(target_col).is_not_nan())
+
+    if df_joined.height == 0:
+        raise ValueError(
+            f"No samples with valid (non-null) values in target column '{target_col}'."
+        )
+
     # Prepare X
     feature_names = [
         c for c in df_wide_N_D_clr.columns if c != sample_id_col

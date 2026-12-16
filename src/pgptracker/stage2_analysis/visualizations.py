@@ -1,5 +1,8 @@
 # src/pgptracker/stage2_analysis/visualizations.py
 
+import matplotlib
+if matplotlib.get_backend().lower() != "agg":
+    matplotlib.use("Agg")
 import seaborn as sns
 import matplotlib.pyplot as plt
 import polars as pl
@@ -37,14 +40,16 @@ def _filter_list_for_diversity(
         return candidate_features
 
     # 2. Validate columns exist
-    valid_cols = [c for c in candidate_features if c in df.columns]
+    df_cols = set(df.columns)
+    valid_cols = [c for c in candidate_features if c in df_cols]
     if not valid_cols:
         return []
 
     # 3. Calculate Variance (Proxy for visual impact)
-    var_df = df.select(valid_cols).var().transpose(
-        include_header=True, header_name="Feature", column_names=["Variance"]
-    )
+    mat = df.select(valid_cols).to_numpy()
+    ddof = 1 if mat.shape[0] > 1 else 0
+    variances = np.nanvar(mat, axis=0, ddof=ddof)
+    var_df = pl.DataFrame({"Feature": valid_cols, "Variance": variances})
 
     if var_df.height == 0:
         return []
@@ -203,6 +208,10 @@ def plot_feature_importance(
     formats: List[str] = ['png', 'pdf']
 ) -> None:
     """Plots top N important features from ML models."""
+    if df_importance.is_empty():
+        print("Warning: No features available for feature importance plot.")
+        return
+
     val_col = 'Importance' if 'Importance' in df_importance.columns else 'Coefficient'
     
     df_top = (
@@ -239,6 +248,9 @@ def plot_volcano(
 ) -> None:
     """Creates a Volcano-like plot."""
     df_clean = df_stats.filter(pl.col(p_val_col).is_not_null() & (pl.col(p_val_col) > 0))
+    if df_clean.is_empty():
+        print("Warning: No valid p-values available for volcano plot.")
+        return
     
     df_plot = df_clean.with_columns([
         (-pl.col(p_val_col).log10()).alias("log_p"),

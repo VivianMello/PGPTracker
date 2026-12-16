@@ -17,7 +17,6 @@ Author: Vivian Mello
 """
 
 import gc
-import io
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
@@ -227,7 +226,8 @@ def collapse_ko_to_pgpt_by_asv(
         return pl.DataFrame(schema=empty_schema)
 
     # Align ASV column name and filter to valid ASVs BEFORE unpivoting
-    valid_asvs_lf = tax_map.select(pl.col(asv_col_tax).cast(pl.String)).unique().lazy()
+    tax_map_cast = tax_map.with_columns(pl.col(asv_col_tax).cast(pl.String))
+    valid_asvs_lf = tax_map_cast.select(asv_col_tax).unique().lazy()
 
     select_exprs = [pl.col(asv_col_ko).cast(pl.String).alias(asv_col_tax)] + [
         pl.col(c) for c in ko_cols
@@ -285,7 +285,6 @@ def collapse_ko_to_pgpt_by_asv(
     )
 
     # Attach taxonomy label (ASV_ID -> tax_level)
-    tax_map_cast = tax_map.with_columns(pl.col(asv_col_tax).cast(pl.String))
     asv_pgpt = asv_pgpt.join(tax_map_cast, on=asv_col_tax, how='inner').select(
         [asv_col_tax, tax_level, pgpt_level, 'PGPT_Copies']
     )
@@ -392,9 +391,7 @@ def join_and_calculate_batched(
             )
 
             if not result.is_empty():
-                string_buffer = io.StringIO()
-                result.write_csv(string_buffer, separator='\t', include_header=first_batch)
-                f_text.write(string_buffer.getvalue())
+                result.write_csv(f_text, separator='\t', include_header=first_batch)
 
                 if first_batch:
                     first_batch = False

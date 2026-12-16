@@ -151,7 +151,8 @@ def main() -> int:
     if getattr(args, 'profile', None) and MemoryProfiler.is_enabled():
         MemoryProfiler.disable()
         if len(MemoryProfiler.get_profiles()) > 0:
-            output_dir = Path(args.output) if hasattr(args, 'output') and args.output else Path("results")
+            out_arg = getattr(args, 'output', None) or getattr(args, 'output_dir', None)
+            output_dir = Path(out_arg) if out_arg else Path("results")
             generate_tsv_report(output_dir / f"profile_report_{datetime.now():%Y%m%d_%H%M%S}.tsv")
             if get_config().show_pretty_table:
                 print_pretty_table()

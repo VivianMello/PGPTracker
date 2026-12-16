@@ -373,7 +373,8 @@ def _clr_wide_N_D(df: pl.DataFrame) -> pl.DataFrame:
             S2     | -0.693147 | 0.693147
     """
     numeric_cols = [c for c in df.columns if df[c].dtype.is_numeric()]
-    id_cols = [c for c in df.columns if c not in numeric_cols]
+    numeric_set = set(numeric_cols)
+    id_cols = [c for c in df.columns if c not in numeric_set]
     
     if not id_cols:
         raise ValueError("No ID column (e.g., 'Sample') found in N×D table.")
@@ -442,7 +443,8 @@ def _transpose_N_D_to_D_N(df: pl.DataFrame) -> pl.DataFrame:
             Feat2     | 15 | 20
     """
     numeric_cols = [c for c in df.columns if df[c].dtype.is_numeric()]
-    id_cols = [c for c in df.columns if c not in numeric_cols]
+    numeric_set = set(numeric_cols)
+    id_cols = [c for c in df.columns if c not in numeric_set]
 
     if not id_cols:
         raise ValueError("No ID column (e.g., 'Sample') found in N×D table.")
