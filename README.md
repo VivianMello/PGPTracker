@@ -4,11 +4,16 @@ PGPTracker is a command-line interface (CLI) tool designed to automate the compl
 
 It connects Amplicon Sequence Variants (ASVs) to predicted functions (KEGG Orthologs) and maps them to **Plant Growth-Promoting Traits (PGPTs)**.
 
-**You can read my Bachelor's thesis here:** https://acervodigital.ufpr.br/xmlui/bitstream/handle/1884/101377/R_G_VIVIAN_MELLO_MASCARENHAS.pdf?sequence=1&isAllowed=y
+**You can read my Bachelor's thesis [here](https://acervodigital.ufpr.br/xmlui/bitstream/handle/1884/101377/R_G_VIVIAN_MELLO_MASCARENHAS.pdf?sequence=1&isAllowed=y)**
 
-**You can see all the examples, results and read my Bachelor's thesis in english PDF here:** https://drive.google.com/drive/folders/1WjeMhvXvHmz8Vc3jQtuyfnHEMVQSjCVz?usp=drive_link
+**You can see all the examples, results and read my Bachelor's thesis in english PDF [here](https://drive.google.com/drive/folders/1WjeMhvXvHmz8Vc3jQtuyfnHEMVQSjCVz?usp=drive_link)**
 
-## **SOON PGPTRACKER WILL BE IN NEXTFLOW!**
+**Development Status:** PGPTracker has recently undergone code refactoring to optimize runtime/memory performance and refine the underlying analytical logic. These updates are currently available on the [`fix/stratification-asv-level`](../../tree/fix/stratification-asv-level) branch, and the corresponding validation outputs and memory profiles can be reviewed [here](https://drive.google.com/drive/folders/1IlbivF49GPxoAdPpvTsMyQhuYOftJKiV?usp=drive_link).  
+
+> *Note: These changes have not yet been merged into `main`, as final code reviews and validation checks are underway to ensure full stability and reproducibility.*
+
+
+**SOON PGPTRACKER WILL BE IN NEXTFLOW!**
 
 ---
 
