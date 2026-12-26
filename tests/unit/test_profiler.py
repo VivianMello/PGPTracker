@@ -17,6 +17,9 @@ Run with: pytest tests/unit/test_profiler.py -v
 import contextlib
 import gc
 from io import StringIO
+import subprocess
+import sys
+import textwrap
 import time
 from unittest.mock import MagicMock, patch
 
@@ -197,42 +200,82 @@ class TestMemoryProfiler:
 
     def test_captures_real_native_numpy_and_polars_memory_peak(self):
         """
-        Real integration test (no mocks): verifies the daemon RSS sampler captures
-        transient native NumPy + Polars allocations even when freed before return,
-        and that subsequent lightweight calls do NOT inherit the previous peak.
+        Real integration test (no mocks) executed in a fresh Python subprocess so
+        glibc RSS arena reuse from earlier tests cannot mask physical RSS growth.
+        Verifies the daemon RSS sampler captures transient native NumPy + Polars
+        allocations even when freed before return, and that subsequent lightweight
+        calls do NOT inherit the previous peak.
         """
-        @profile_memory
-        def allocate_native_spike():
-            # Allocate ~48 MB in native NumPy (touch pages via ones) + Polars DataFrame
-            arr = np.ones((6_000_000,), dtype=np.float64)
-            df = pl.DataFrame({"x": arr})
-            time.sleep(0.08)  # Allow daemon sampler (10 ms) to observe the physical peak
-            n_rows = df.height
-            del df, arr
-            gc.collect()
-            time.sleep(0.03)
-            return n_rows
+        script = textwrap.dedent(
+            """
+            import gc
+            import time
+            import numpy as np
+            import polars as pl
+            from pgptracker.utils.profiling_tools.profile_config import ProfilerConfig, set_config
+            from pgptracker.utils.profiling_tools.profiler import (
+                BYTES_PER_MB,
+                MemoryProfiler,
+                profile_memory,
+            )
 
-        @profile_memory
-        def tiny_helper():
-            return 42
+            MemoryProfiler.disable()
+            MemoryProfiler.clear_profiles()
+            set_config(ProfilerConfig(enabled=True))
+            MemoryProfiler.enable(sample_interval_s=0.01)
 
-        baseline_rss_mb = MemoryProfiler._get_process_tree_rss_bytes() / BYTES_PER_MB
-        assert allocate_native_spike() == 6_000_000
-        assert tiny_helper() == 42
+            @profile_memory
+            def allocate_native_spike():
+                arr = np.ones((6_000_000,), dtype=np.float64)
+                df = pl.DataFrame({"x": arr})
+                time.sleep(0.08)
+                n_rows = df.height
+                del df, arr
+                gc.collect()
+                time.sleep(0.03)
+                return n_rows
 
-        profiles = MemoryProfiler.get_profiles()
-        assert len(profiles) == 2
+            @profile_memory
+            def tiny_helper():
+                return 42
 
-        spike_prof, tiny_prof = profiles[0], profiles[1]
-        assert spike_prof.function_name == "allocate_native_spike"
-        # Native NumPy/Polars allocation must raise physical RSS well above baseline
-        assert spike_prof.peak_mb >= baseline_rss_mb + 25.0
-        assert spike_prof.duration_seconds >= 0.08
+            try:
+                baseline_rss_mb = MemoryProfiler._get_process_tree_rss_bytes() / BYTES_PER_MB
+                assert allocate_native_spike() == 6_000_000
+                assert tiny_helper() == 42
 
-        # Scoped peak isolation: tiny_helper must reflect current RSS, not inherit spike
-        assert tiny_prof.function_name == "tiny_helper"
-        assert tiny_prof.peak_mb <= spike_prof.peak_mb
+                profiles = MemoryProfiler.get_profiles()
+                assert len(profiles) == 2, f"Expected 2 profiles, got {len(profiles)}"
+
+                spike_prof, tiny_prof = profiles[0], profiles[1]
+                assert spike_prof.function_name == "allocate_native_spike"
+                assert spike_prof.peak_mb >= baseline_rss_mb + 25.0, (
+                    f"Expected peak >= {baseline_rss_mb + 25.0:.2f} MB, got {spike_prof.peak_mb:.2f} MB "
+                    f"(baseline={baseline_rss_mb:.2f} MB)"
+                )
+                assert spike_prof.duration_seconds >= 0.08, (
+                    f"Expected duration >= 0.08s, got {spike_prof.duration_seconds}"
+                )
+                assert tiny_prof.function_name == "tiny_helper"
+                assert tiny_prof.peak_mb <= spike_prof.peak_mb, (
+                    f"tiny_helper peak ({tiny_prof.peak_mb}) exceeded spike ({spike_prof.peak_mb})"
+                )
+            finally:
+                MemoryProfiler.disable()
+                MemoryProfiler.clear_profiles()
+            """
+        )
+
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, (
+            f"Subprocess RSS peak test failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
 
     def test_nested_scopes_and_exception_cleanup(self):
         """Verifies nested @profile_memory scopes and clean scope removal on exception."""
