@@ -1,90 +1,89 @@
 # PGPTracker Stage 2 Data Explorer GUI
 
-Interactive Dash application for exploring CLR-transformed feature tables from the PGPTracker pipeline.
+Interactive **Streamlit + Plotly** application for exploring CLR-transformed (or raw)
+feature tables produced by the PGPTracker pipeline.
 
 ## Overview
 
-This modular GUI allows researchers to:
-- Upload and merge Stage 2 output files (CLR data + metadata)
-- Explore data in an interactive table with filtering and sorting
-- Generate dynamic plots (boxplots and scatter plots)
-- Analyze feature distributions across metadata groups
+The GUI allows researchers to:
+- Upload (or auto-load from a results directory) Stage 2 feature tables and sample metadata
+- Explore WIDE, WIDE-STRATIFIED (`Taxon|PGPT` columns) and LONG tables
+- Generate interactive Plotly charts (boxplots, scatter plots, side-by-side comparisons)
+- Compute summary statistics, group tests (Kruskal-Wallis / Mann-Whitney U + FDR) and
+  correlation analysis (Spearman / Pearson + FDR) for continuous metadata
+- Filter and download the merged data as CSV and plots as high-resolution PNG
 
 ## Architecture
 
 ```
 gui/
-├── __init__.py          # Package initialization
-├── app.py               # Entry point (Dash app instance)
-├── layout.py            # Main layout (containers, tabs)
-├── callbacks.py         # All interactivity logic
-├── components.py        # Reusable UI components
-├── plots.py             # Plotly graph generation
-└── ids.py               # Central component ID store
+├── __init__.py          # run_app(): launches `streamlit run app.py` (default port 8501)
+├── app.py               # Streamlit entry point (page config, header, sidebar navigation)
+├── state.py             # Session state initialization (st.session_state)
+├── utils.py             # Polars I/O, format detection (wide/long), CLR detection, merging
+└── views/
+    ├── __init__.py
+    ├── upload.py        # Upload / auto-load view
+    └── exploration.py   # Interactive exploration view (Plotly charts, stats, filters)
 ```
+
+Streamlit server settings (upload/message size limits, headless mode, usage stats)
+live in `.streamlit/config.toml` at the repository root.
 
 ## Installation
 
-Install GUI dependencies:
+The GUI dependencies (`streamlit`, `plotly`, `polars`) are part of the package requirements:
 
 ```bash
-pip install dash dash-bootstrap-components dash-ag-grid
-```
-
-Or install all requirements:
-
-```bash
+pip install pgptracker
+# or, from source
 pip install -r requirements.txt
 ```
 
 ## Usage
 
-### Quick Start
-
-Run from project root:
+### Via the CLI (recommended)
 
 ```bash
-python run_gui.py
+pgptracker gui                 # http://localhost:8501
+pgptracker gui --port 8502     # custom port
 ```
 
-Access the GUI at: `http://localhost:8050`
-
-### Custom Port
+### From the repository root (development)
 
 ```bash
-python run_gui.py --port 8080
+python run_gui.py              # http://localhost:8501
+python run_gui.py --port 8502 --verbose
 ```
 
-### Production Mode
+### Directly with Streamlit (optional results directory for auto-loading)
 
 ```bash
-python run_gui.py --no-debug
+streamlit run src/pgptracker/gui/app.py --server.port 8501 -- path/to/results_dir
 ```
 
 ## Input Files
 
-The GUI expects two TSV files from Stage 2:
+### 1. Feature table
 
-### 1. CLR Data (`clr_wide_N_D.tsv`)
+- **WIDE** (`N×D`, Samples × Features): `Sample`, `Feature1`, `Feature2`, ...
+- **WIDE-STRATIFIED**: same as WIDE, with feature columns named `Taxon|PGPT`
+  (e.g. `Bacillaceae|NITROGEN_FIXATION`)
+- **LONG**: one row per Sample × feature, with an abundance column
+  (`Total_PGPT_Abundance`, `Abundance`, `Count` or `Value`)
 
-- Format: N×D (Samples × Features)
-- Columns: `Sample`, `Feature1_CLR`, `Feature2_CLR`, ...
-- Values: CLR-transformed (float, can be negative)
-
-Example:
+Example (WIDE, CLR):
 ```
-Sample    FamA|PGPT_1_CLR    Feat_B_CLR
-S1        -0.523             1.234
-S2        0.891              -0.456
+Sample    FamA|PGPT_1    Feat_B
+S1        -0.523         1.234
+S2        0.891          -0.456
 ```
 
 ### 2. Metadata (`metadata.tsv`)
 
-- Must contain a sample ID column: `Sample` or `SampleID`
-- Can contain any grouping columns (e.g., `Treatment`, `Site`)
-- Column names are flexible
+- Must contain a sample ID column (e.g. `Sample` or `SampleID`)
+- Any grouping or continuous columns (e.g. `Treatment`, `Site`, `pH`)
 
-Example:
 ```
 Sample    Treatment    Site    pH
 S1        Control      A       6.5
@@ -93,62 +92,31 @@ S2        Treated      B       7.2
 
 ## Features
 
-### Tab 1: Data Explorer
+### Upload Data
+- File upload or auto-load from a results directory
+- Automatic detection of table format (WIDE / WIDE-STRATIFIED / LONG) and CLR scale
 
-- **Interactive Table**: View merged data with filtering and sorting
-- **Pagination**: Navigate large datasets efficiently
-- **Column Filters**: Filter by any column value
-- **Sortable**: Click headers to sort
+### Data Exploration
+- **Boxplot**: feature (or aggregated Taxon/PGPT) distribution by a metadata group
+- **Scatter Plot**: feature vs feature, or Taxon vs PGPT (dots = samples)
+- **Summary Table**: N, mean, std, min, median, max and CV% per group
+- **Statistical Tests**: Kruskal-Wallis / Mann-Whitney U (categorical groups) or
+  Spearman / Pearson correlation (continuous metadata), all with FDR (Benjamini-Hochberg)
+- **Side-by-Side Comparison** (WIDE tables) and a filterable, downloadable data table
 
-### Tab 2: Interactive Plots
+CLR data are aggregated with the **mean** (preserving the log-ratio scale); raw counts
+are aggregated with the **sum**.
 
-#### Boxplot
-- **X-axis**: Metadata grouping column (e.g., Treatment)
-- **Y-axis**: Selected feature (e.g., IAA_Synthesis_CLR)
-- **Shows**: Distribution of feature values across groups
+## Testing
 
-#### Scatter Plot
-- **X-axis**: Any numeric column
-- **Y-axis**: Any numeric column
-- **Color**: Optional metadata grouping
-- **Interactive**: Hover to see sample names
+Headless unit tests (no browser) use `streamlit.testing.v1.AppTest`:
 
-## Code Integration
-
-The GUI is designed to be extended with existing Stage 2 analysis functions:
-
-```python
-# Example: Add diversity analysis
-from pgptracker.stage2_analysis.diversity import calculate_alpha_diversity
-
-# Use in callbacks to generate additional plots
-```
-
-## Development
-
-### Adding New Components
-
-1. Define new IDs in `ids.py`
-2. Create reusable components in `components.py`
-3. Add to layout in `layout.py`
-4. Implement interactivity in `callbacks.py`
-
-### Adding New Plots
-
-1. Create plot function in `plots.py`
-2. Add plot controls in `components.py`
-3. Register callback in `callbacks.py`
-
-### Testing
-
-Test imports:
 ```bash
-python -c "from pgptracker.gui import app, server, run_app; print('Success')"
+pytest tests/unit/test_gui_cli.py -v
 ```
 
 ## Notes
 
-- Uses **Polars** for efficient data handling
-- Uses **Dash Bootstrap Components** for responsive UI
-- All component IDs centralized in `ids.py` for maintainability
-- Callbacks use `@callback` decorator for automatic registration
+- Uses **Polars** for data handling and **Plotly** for interactive charts
+- Statistical functions are reused from `pgptracker.stage2_analysis.statistics`
+- Default port: **8501**

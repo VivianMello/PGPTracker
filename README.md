@@ -1,4 +1,8 @@
-# PGPTracker: A Bioinformatics Pipeline for Functional Prediction and Analysis
+# PGPTracker: Integration of soil metagenomic data for correlation of microbial markers with plant biochemical indicators
+
+> **PT-BR:** PGPTracker: [INSERIR TÍTULO OFICIAL EM PORTUGUÊS]
+>
+> Bachelor's thesis (Trabalho de Conclusão de Curso) — Universidade Federal do Paraná (UFPR), 2025.
 
 PGPTracker is a command-line interface (CLI) tool designed to automate the complete workflow from 16S rRNA sequencing data to in-depth functional and statistical analysis.
 
@@ -12,7 +16,13 @@ It connects Amplicon Sequence Variants (ASVs) to predicted functions (KEGG Ortho
 
 > *Note: These changes have not yet been merged into `main`, as final code reviews and validation checks are underway to ensure full stability and reproducibility.*
 
-**SOON PGPTRACKER WILL BE IN NEXTFLOW!**
+### Roadmap (v2.0)
+
+| Status | Scope |
+| :--- | :--- |
+| **Implemented (v1.0)** | Stage 1 (`process`: QIIME 2 classification, PICRUSt2-adapted prediction, PGPT mapping, stratified/unstratified tables), Stage 2 (`analysis`: CLR, statistics, ML, plots), interactive mode and Streamlit GUI. |
+| **Under review (`fix/stratification-asv-level`)** | ASV-level stratification fix, CLR CLI/interactive alignment, Stage 2 edge cases and performance, low-overhead memory profiler, CI unit tests. |
+| **Planned (v2.0)** | Port of the pipeline to **Nextflow** for reproducible, scalable execution. |
 
 ---
 
@@ -31,7 +41,7 @@ The pipeline is split into two main stages and includes a graphical interface fo
 PGPTracker is a pip-installable package that requires **Conda** to manage its bioinformatics dependencies (QIIME 2 and PICRUSt2).
 
 ### Step 1: Create and Activate Base Environment
-Create and activate a clean Conda environment (Python 3.10+ recommended).
+Create and activate a clean Conda environment. PGPTracker requires **Python 3.10+**; the CI test suite runs on **Python 3.12**, and **Python 3.13** is the recommended version for new environments.
 
 ```bash
 conda create -n pgptracker python=3.13
@@ -126,10 +136,11 @@ pgptracker analysis \
 
 #### GUI: Interactive Exploration
 
-Launch the web dashboard to explore your results visually.
+Launch the Streamlit + Plotly dashboard to explore your results visually (default: `http://localhost:8501`).
 
 ```bash
-pgptracker gui
+pgptracker gui              # default port 8501
+pgptracker gui --port 8502  # custom port
 ```
 
 -----
@@ -145,6 +156,7 @@ pgptracker gui
 | `pgptracker setup` | Installs and configures internal Conda environments. **Must be run once after install.** |
 | `pgptracker -i` | Runs the tool in a guided, interactive menu-driven mode. |
 | `pgptracker clr` | Applies manual CLR normalization to a specific table. |
+| `pgptracker gui` | Launches the Streamlit Data Explorer (default port `8501`). |
 
 ### `pgptracker process` (Stage 1) Arguments
 
@@ -182,11 +194,14 @@ pgptracker gui
 
 | Argument | Description |
 | :--- | :--- |
-| `-i, --input` | Path to input abundance table. |
-| `-o, --output` | Output directory. |
-| `--format` | Input format: `wide` or `long`. |
-| `--sample-col` | Name of sample column (for long format). |
-| `--value-col` | Name of abundance column (for long format). |
+| `-i, --input` | Path to input abundance table. **Required.** |
+| `-o, --output` | Output directory. **Required.** |
+| `--format` | Input format: `wide` or `long`. **Required.** (alias: `--input-format`) |
+| `--orientation` | Orientation of wide tables: `D_N` (Features x Samples) or `N_D` (Samples x Features) (default: `D_N`). |
+| `--id-col` | Feature ID column of wide tables (default: `Lv3`; alias: `--feature-col-name`). |
+| `--base-name` | Base name for the output files (default: derived from the input file name). |
+| `--sample-col` | Name of sample column (for long format; default: `Sample`). |
+| `--value-col` | Name of abundance column (for long format; default: `Total_PGPT_Abundance`). |
 
 -----
 
@@ -211,7 +226,8 @@ PGPTracker is built upon the work of many others. Please cite the core tools and
 
 ### PGPTracker Software
 
-  * Mello, Vivian. **PGPTracker: Integration of soil metagenomic data for correlation of microbial markers with plant biochemical indicators.** (2025). UFPR Palotina.
+  * Mello, Vivian. **PGPTracker: Integration of soil metagenomic data for correlation of microbial markers with plant biochemical indicators.** Bachelor's thesis (TCC), Universidade Federal do Paraná (UFPR), Palotina, 2025.
+    * PT-BR: Mello, Vivian. **PGPTracker: [INSERIR TÍTULO OFICIAL EM PORTUGUÊS].** Trabalho de Conclusão de Curso, Universidade Federal do Paraná (UFPR), Palotina, 2025.
 
 ### PLaBAse & mgPGPT
 * Patz, S., Rauh, M., Gautam, A., Huson, D.H. **mgPGPT: Metagenomic analysis of plant growth-promoting traits.** (submitted, 2024, preprint)

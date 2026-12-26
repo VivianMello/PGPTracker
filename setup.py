@@ -27,7 +27,14 @@ setup(
     
     author="Vivian Mello",
     author_email="vmellomasc@gmail.com",
-    description="Integration of soil metagenomic data for correlation of microbial markers with plant biochemical indicators",
+    # Official Bachelor's thesis title (UFPR, 2025).
+    # EN: "PGPTracker: Integration of soil metagenomic data for correlation of
+    #      microbial markers with plant biochemical indicators"
+    # PT: [INSERIR TÍTULO OFICIAL EM PORTUGUÊS]
+    description=(
+        "PGPTracker: Integration of soil metagenomic data for correlation of "
+        "microbial markers with plant biochemical indicators (Bachelor's thesis, UFPR, 2025)"
+    ),
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/VivianMello/PGPTracker",
@@ -41,14 +48,12 @@ setup(
         "Intended Audience :: Science/Research",
         "Topic :: Scientific/Engineering :: Bio-Informatics",
         "License :: Other/Proprietary License",
-        "Programming Language :: Python :: 3.8",
-        "Programming Language :: Python :: 3.9",
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
     ],
-    python_requires=">=3.8",
+    python_requires=">=3.10",
     install_requires=requirements,
     extras_require={
         "dev": [
