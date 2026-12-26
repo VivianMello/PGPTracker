@@ -163,6 +163,7 @@ def calculate_beta_diversity(
     
     return dm
 
+@profile_memory
 def permanova_test(
     distance_matrix: DistanceMatrix,
     metadata: pl.DataFrame,

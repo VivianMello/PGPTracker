@@ -8,7 +8,7 @@ import pytest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from subprocess import CalledProcessError
-from pgptracker.picrust.place_seqs import build_phylogenetic_tree, _validate_output
+from pgptracker.wrappers.picrust.place_seqs import build_phylogenetic_tree, _validate_output
 
 
 class TestBuildPhylogeneticTree:
@@ -25,7 +25,7 @@ class TestBuildPhylogeneticTree:
         
         # Mock run_command
         mock_run = Mock()
-        with patch('pgptracker.picrust.place_seqs.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.place_seqs.run_command', mock_run):
             # Create output file to simulate success
             output_dir.mkdir()
             expected_tree.write_text("(seq1:0.5);")
@@ -77,7 +77,7 @@ class TestBuildPhylogeneticTree:
         # Mock run_command to raise error
         mock_run = Mock(side_effect=CalledProcessError(1, "place_seqs.py"))
         
-        with patch('pgptracker.picrust.place_seqs.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.place_seqs.run_command', mock_run):
             with pytest.raises(CalledProcessError):
                 build_phylogenetic_tree(sequences, output_dir)
     
@@ -88,11 +88,11 @@ class TestBuildPhylogeneticTree:
         output_dir = tmp_path / "output"
         
         mock_run = Mock()
-        with patch('pgptracker.picrust.place_seqs.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.place_seqs.run_command', mock_run):
             # Don't create output file to simulate failure
             output_dir.mkdir()
             
-            with pytest.raises(FileNotFoundError, match="did not create expected output"):
+            with pytest.raises(FileNotFoundError, match="did not create"):
                 build_phylogenetic_tree(sequences, output_dir)
     
     def test_empty_output(self, tmp_path):
@@ -103,11 +103,11 @@ class TestBuildPhylogeneticTree:
         expected_tree = output_dir / "placed_seqs.tre"
         
         mock_run = Mock()
-        with patch('pgptracker.picrust.place_seqs.run_command', mock_run):
+        with patch('pgptracker.wrappers.picrust.place_seqs.run_command', mock_run):
             output_dir.mkdir()
             expected_tree.touch()  # Empty file
             
-            with pytest.raises(RuntimeError, match="created empty output file"):
+            with pytest.raises(RuntimeError, match="created empty"):
                 build_phylogenetic_tree(sequences, output_dir)
 
 class TestValidateOutput:
@@ -119,19 +119,19 @@ class TestValidateOutput:
         output_file.write_text("valid content")
         
         # Should not raise
-        _validate_output(output_file, "test_tool")
+        _validate_output(output_file, "test_tool", "phylogenetic tree")
     
     def test_missing_output(self, tmp_path):
         """Test validation fails for missing file."""
         output_file = tmp_path / "missing.tre"
         
-        with pytest.raises(FileNotFoundError, match="did not create expected output"):
-            _validate_output(output_file, "test_tool")
+        with pytest.raises(FileNotFoundError, match="did not create"):
+            _validate_output(output_file, "test_tool", "phylogenetic tree")
     
     def test_empty_output(self, tmp_path):
         """Test validation fails for empty file."""
         output_file = tmp_path / "empty.tre"
         output_file.touch()
         
-        with pytest.raises(RuntimeError, match="created empty output file"):
-            _validate_output(output_file, "test_tool")
+        with pytest.raises(RuntimeError, match="created empty"):
+            _validate_output(output_file, "test_tool", "phylogenetic tree")

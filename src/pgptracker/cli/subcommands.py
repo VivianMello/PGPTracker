@@ -6,7 +6,6 @@ Handles individual pipeline steps and Stage 2 analysis.
 import argparse
 import sys
 from pathlib import Path
-import polars as pl
 
 # Local imports
 from pgptracker.utils.validator import validate_output_file as _validate_output
@@ -167,20 +166,20 @@ def stratify_pgpt_command(args: argparse.Namespace) -> int:
 
 def clr_command(args: argparse.Namespace) -> int:
     try:
+        input_path = Path(args.input)
         output_dir = get_output_dir(args.output)
-        df = pl.read_csv(args.input, separator='\t', has_header=True)
-        
-        outputs = apply_clr(
-            df,
-            format=args.format,
-            sample_col=args.sample_col,
-            value_col=args.value_col
+        base_name = getattr(args, "base_name", None) or input_path.stem
+
+        apply_clr(
+            input_path=input_path,
+            input_format=args.input_format,
+            output_dir=output_dir,
+            base_name=base_name,
+            wide_orientation=getattr(args, "wide_orientation", "D_N"),
+            wide_id_col=getattr(args, "wide_id_col", "Lv3"),
+            long_sample_col=getattr(args, "long_sample_col", "Sample"),
+            long_value_col=getattr(args, "long_value_col", "Total_PGPT_Abundance"),
         )
-        
-        output_dir.mkdir(parents=True, exist_ok=True)
-        for k, v in outputs.items():
-            v.write_csv(output_dir / f"{k}.tsv", separator='\t')
-            
         return 0
     except Exception as e:
         print(f"\n[ERROR] CLR failed: {e}", file=sys.stderr)
@@ -267,9 +266,12 @@ def register_clr_command(subparsers):
     p = subparsers.add_parser("clr", parents=[parent_parser], help="Apply CLR transformation")
     p.add_argument("-i", "--input", required=True)
     p.add_argument("-o", "--output", required=True)
-    p.add_argument("--format", required=True, choices=['wide', 'long'])
-    p.add_argument("--sample-col", default="Sample")
-    p.add_argument("--value-col", default="Total_PGPT_Abundance")
+    p.add_argument("--format", "--input-format", dest="input_format", required=True, choices=['wide', 'long'])
+    p.add_argument("--base-name", default=None)
+    p.add_argument("--orientation", dest="wide_orientation", default="D_N", choices=['D_N', 'N_D'])
+    p.add_argument("--id-col", "--feature-col-name", dest="wide_id_col", default="Lv3")
+    p.add_argument("--sample-col", dest="long_sample_col", default="Sample")
+    p.add_argument("--value-col", dest="long_value_col", default="Total_PGPT_Abundance")
     p.set_defaults(func=clr_command)
 
 def register_analysis_command(subparsers):

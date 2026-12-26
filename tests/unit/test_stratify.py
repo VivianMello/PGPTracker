@@ -1,431 +1,734 @@
 """
-Unit tests for pgptracker.analysis.stratify logic.
+Unit tests for pgptracker.stage1_processing.strat_pgpt logic.
 
-This test suite focuses on the Polars transformations, aggregations,
-and calculations (sum/mean) as requested.
+Covers:
+- Sample column identification (`identify_sample_columns`)
+- ASV-level abundance preparation and unclassified handling (`prepare_asv_abundances`)
+- ASV-level KO -> PGPT collapsing (`collapse_ko_to_pgpt_by_asv`)
+- Batched ASV-level join & multiplication (`join_and_calculate_batched`)
+- End-to-end stratified pipeline (`generate_stratified_analysis`)
+- Ecological fallacy / zero-copy regression test
+- Multi-KO per PGPT and 1-KO-to-many-PGPTs mapping tests
+- Exact conservation law vs. unstratified pipeline (`gen_ko_abun` + `unstrat_pgpt`)
+- `keep_unclassified=False` exact difference verification
+- NSTI-filtered ASV exclusion verification
 
 Run with: pytest tests/unit/test_stratify.py -v
 """
 
-import pytest
+import gzip
+from pathlib import Path
+from unittest.mock import patch
+
 import polars as pl
 import polars.testing as pl_testing
-from pathlib import Path
-from unittest.mock import patch, MagicMock, call
-import io
-import gzip
+import pytest
 
-# Import all functions from the script provided by the user
-from pgptracker.analysis.stratify import (
-    identify_sample_columns,
-    aggregate_by_tax_level_sample,
-    aggregate_by_tax_level_ko,
-    join_and_calculate_batched,
+from pgptracker.stage1_processing.gen_ko_abun import _unstrat_funcs_only_by_samples_polars
+from pgptracker.stage1_processing.strat_pgpt import (
+    TAXONOMY_COLS,
+    collapse_ko_to_pgpt_by_asv,
     generate_stratified_analysis,
-    TAXONOMY_COLS
+    identify_sample_columns,
+    join_and_calculate_batched,
+    prepare_asv_abundances,
 )
-# Mock the dependencies that are imported
-from pgptracker.utils import validator
-from pgptracker.analysis import unstratified
+from pgptracker.stage1_processing.unstrat_pgpt import generate_unstratified_pgpt
 
-# --- Fixtures for Mock Data ---
+
+# --- Fixtures for Synthetic Data ---
+
 
 @pytest.fixture
 def tax_level():
-    """Provides the taxonomic level used in tests."""
+    """Provides the default taxonomic level used in unit tests."""
     return "Genus"
+
 
 @pytest.fixture
 def ftable_mock(tax_level):
     """
-    Mock DataFrame for the merged feature table (ftable).
-    Includes:
-    - Multiple ASVs per Genus
-    - 'None' (unclassified) Genus
-    - Zeros in sample columns
-    - An extra metadata column
+    Mock normalized feature table with taxonomy.
+    Includes multiple ASVs per Genus, a null (unclassified) Genus, zeros, and an extra metadata col.
     """
     return pl.DataFrame({
         "ASV_ID": ["A1", "A2", "A3", "A4", "A5"],
         tax_level: ["GenusA", "GenusA", "GenusB", None, "GenusB"],
-        "Phylum": ["P1", "P1", "P2", "P1", "P2"], # Another tax col
-        "Sample_1": [10, 5, 0, 8, 2],  # A3 has abundance 0
-        "Sample_2": [0, 15, 20, 0, 0], # A1, A4, A5 have abundance 0
-        "meta_depth": [100, 110, 120, 130, 140] # Extra metadata col
+        "Phylum": ["P1", "P1", "P2", "P1", "P2"],
+        "Sample_1": [10.0, 5.0, 0.0, 8.0, 2.0],
+        "Sample_2": [0.0, 15.0, 20.0, 0.0, 0.0],
+        "meta_depth": [100, 110, 120, 130, 140],
     })
+
 
 @pytest.fixture
 def ko_mock():
     """
-    Mock DataFrame for KO predictions.
-    Includes:
-    - Different ASV_ID column name ('sequence')
-    - Zeros in KO columns
-    - ASVs not present in ftable_mock (A5 is missing)
-    - Metadata column
+    Mock KO predictions per ASV.
+    Includes different ASV column name ('sequence'), zeros, missing ASV (A5), and metadata cols.
     """
     return pl.DataFrame({
-        "sequence": ["A1", "A2", "A3", "A4"], # A5 is missing
-        "ko:K001": [1.0, 2.0, 0.0, 4.0], # A3 has 0
-        "ko:K002": [0.0, 3.0, 5.0, 0.0], # A1, A4 have 0
-        "metadata_NSTI": [0.1, 0.2, 0.3, 0.4] # Extra metadata col
+        "sequence": ["A1", "A2", "A3", "A4"],
+        "ko:K001": [1.0, 2.0, 0.0, 4.0],
+        "ko:K002": [0.0, 3.0, 5.0, 0.0],
+        "metadata_NSTI": [0.1, 0.2, 0.3, 0.4],
+        "closest_reference_genome": ["G1", "G2", "G3", "G4"],
     })
+
 
 @pytest.fixture
 def pathways_mock():
     """
-    Mock DataFrame for KO-to-PGPT mapping.
-    Includes:
-    - One KO mapping to multiple PGPTs
+    Mock KO -> PGPT lookup where:
+    - PGPT_A receives copies from both ko:K001 and ko:K002 (multi-KO -> same PGPT)
+    - ko:K002 maps to both PGPT_A and PGPT_B (one KO -> multiple PGPTs)
     """
     return pl.DataFrame({
         "KO": ["ko:K001", "ko:K002", "ko:K002"],
-        "Lv3": ["PGPT_A", "PGPT_A", "PGPT_B"] # K002 maps to PGPT_A and PGPT_B
+        "Lv3": ["PGPT_A", "PGPT_A", "PGPT_B"],
     })
+
+
+def _write_tsv(df: pl.DataFrame, path: Path) -> Path:
+    df.write_csv(path, separator="\t")
+    return path
+
+
+def _write_tsv_gz(df: pl.DataFrame, path: Path) -> Path:
+    with gzip.open(path, "wb") as f:
+        df.write_csv(f, separator="\t")
+    return path
+
 
 # --- Tests for identify_sample_columns ---
 
+
 class TestIdentifySampleColumns:
 
-    # Mock find_asv_column to simplify testing
-    @patch('pgptracker.analysis.stratify.find_asv_column', return_value="ASV_ID")
-    def test_default_behavior(self, mock_find, ftable_mock):
-        """
-        Tests default behavior: should return all columns that are not
-        ASV_ID or recognized TAXONOMY_COLS.
-        """
-        # Note: 'meta_depth' is included, as expected by the code's logic
+    def test_default_behavior(self, ftable_mock):
+        """Returns all columns that are not ASV_ID or recognized TAXONOMY_COLS."""
         expected = ["Sample_1", "Sample_2", "meta_depth"]
         result = identify_sample_columns(ftable_mock)
         assert sorted(result) == sorted(expected)
 
-    @patch('pgptracker.analysis.stratify.find_asv_column', return_value="ASV_ID")
-    def test_with_sample_prefix(self, mock_find, ftable_mock):
-        """Tests prefix-based filtering."""
+    def test_with_sample_prefix(self, ftable_mock):
+        """Filters sample columns by prefix."""
         expected = ["Sample_1", "Sample_2"]
         result = identify_sample_columns(ftable_mock, sample_prefix="Sample_")
         assert sorted(result) == sorted(expected)
 
-    @patch('pgptracker.analysis.stratify.find_asv_column', return_value="ASV_ID")
-    def test_with_exclude_cols(self, mock_find, ftable_mock):
-        """Tests metadata exclusion-based filtering."""
+    def test_with_exclude_cols(self, ftable_mock):
+        """Excludes explicitly listed metadata columns."""
         expected = ["Sample_1", "Sample_2"]
         result = identify_sample_columns(ftable_mock, exclude_cols=["meta_depth"])
         assert sorted(result) == sorted(expected)
 
-    @patch('pgptracker.analysis.stratify.find_asv_column', return_value="ASV_ID")
-    def test_no_samples_found_error(self, mock_find):
-        """Tests that it raises ValueError if no sample columns are left."""
-        simple_ftable = pl.DataFrame({
-            "ASV_ID": ["A1"],
-            "Genus": ["GenusA"]
-        })
+    def test_no_samples_found_error(self):
+        """Raises ValueError if no sample columns remain."""
+        simple_ftable = pl.DataFrame({"ASV_ID": ["A1"], "Genus": ["GenusA"]})
         with pytest.raises(ValueError, match="No sample columns identified"):
             identify_sample_columns(simple_ftable)
 
-# --- Tests for aggregate_by_tax_level_sample (Abundance SUM) ---
 
-class TestAggregateByTaxLevelSample:
+# --- Tests for prepare_asv_abundances ---
 
-    @patch('pgptracker.analysis.stratify.find_asv_column', return_value="ASV_ID")
-    def test_aggregation_sum_and_zero_filter(self, mock_find, ftable_mock, tax_level):
-        """
-        Tests the core logic: unpivot, filter zeros, and SUM abundances.
-        Also tests that 'None' taxa are dropped by default.
-        """
+
+class TestPrepareAsvAbundances:
+
+    def test_keep_unclassified_false(self, ftable_mock, tax_level):
+        """Drops null-taxonomy ASVs and filters zero abundances while keeping ASV granularity."""
         sample_cols = ["Sample_1", "Sample_2"]
-
-        # Expected Math:
-        # GenusA, Sample_1: 10 (A1) + 5 (A2) = 15
-        # GenusA, Sample_2: 15 (A2) (A1=0 is filtered)
-        # GenusB, Sample_1: 2 (A5) (A3=0 is filtered)
-        # GenusB, Sample_2: 20 (A3) (A5=0 is filtered)
-        # Genus=None (A4) is dropped (Sample_1=8, Sample_2=0)
-        expected_df = pl.DataFrame({
-            tax_level: ["GenusA", "GenusA", "GenusB", "GenusB"],
-            "Sample": ["Sample_1", "Sample_2", "Sample_1", "Sample_2"],
-            "Total_Tax_Abundance": [15.0, 15.0, 2.0, 20.0]
-        }).sort([tax_level, "Sample"])
-
-        result_df = aggregate_by_tax_level_sample(
-            ftable_mock,
-            tax_level,
-            sample_cols,
-            keep_unclassified_samples=False # Default
-        ).sort([tax_level, "Sample"])
-
-        pl_testing.assert_frame_equal(result_df, expected_df, check_dtypes=False)
-
-    @patch('pgptracker.analysis.stratify.find_asv_column', return_value="ASV_ID")
-    def test_keep_unclassified_true(self, mock_find, ftable_mock, tax_level):
-        """Tests that 'keep_unclassified_samples=True' renames 'None' taxa."""
-        sample_cols = ["Sample_1", "Sample_2"]
-
-        # Expected: Same as before, but includes the 'None' group from A4
-        # Genus=None (A4), Sample_1: 8 (A4,S2=0 is filtered)
-        expected_df = pl.DataFrame({
-            tax_level: ["GenusA", "GenusA", "GenusB", "GenusB", f"Unclassified_{tax_level}"],
-            "Sample": ["Sample_1", "Sample_2", "Sample_1", "Sample_2", "Sample_1"],
-            "Total_Tax_Abundance": [15.0, 15.0, 2.0, 20.0, 8.0]
-        }).sort([tax_level, "Sample"])
-
-        result_df = aggregate_by_tax_level_sample(
-            ftable_mock,
-            tax_level,
-            sample_cols,
-            keep_unclassified_samples=True
-        ).sort([tax_level, "Sample"])
-
-        pl_testing.assert_frame_equal(result_df, expected_df, check_dtypes=False)
-
-# --- Tests for aggregate_by_tax_level_ko (KO MEAN) ---
-
-class TestAggregateByTaxLevelKO:
-
-    @patch('pgptracker.analysis.stratify.find_asv_column', side_effect=["ASV_ID", "sequence"])
-    def test_aggregation_mean_and_mapping(self, mock_find, ftable_mock, ko_mock, tax_level):
-        """
-        Tests the core logic: KO unpivot, zero filter, taxonomy join, and MEAN.
-        Also tests different ASV_ID column names.
-        """
-        # Expected Math:
-        # 1. tax_map (from ftable_mock, unique):
-        #    (A1, GenusA), (A2, GenusA), (A3, GenusB), (A4, None), (A5, GenusB)
-        # 2. ko_long (from ko_mock, filtered):
-        #    (A1, K001, 1.0), (A2, K001, 2.0), (A2, K002, 3.0), (A3, K002, 5.0), (A4, K001, 4.0)
-        # 3. ko_with_tax (joined):
-        #    (A1, K001, 1.0, GenusA), (A2, K001, 2.0, GenusA), (A2, K002, 3.0, GenusA),
-        #    (A3, K002, 5.0, GenusB), (A4, K001, 4.0, None)
-        # 4. tax_ko (aggregated with MEAN):
-        #    GenusA, K001: mean(1.0, 2.0) = 1.5
-        #    GenusA, K002: mean(3.0)      = 3.0
-        #    GenusB, K002: mean(5.0)      = 5.0
-        #    None,   K001: mean(4.0)      = 4.0
-        expected_df = pl.DataFrame({
-            tax_level: ["GenusA", "GenusA", "GenusB", None],
-            "KO": ["ko:K001", "ko:K002", "ko:K002", "ko:K001"],
-            "Avg_Copy_Number": [1.5, 3.0, 5.0, 4.0]
-        }).sort([tax_level, "KO"])
-
-        result_df = aggregate_by_tax_level_ko(
-            ko_mock,
-            ftable_mock,
-            tax_level
-        ).sort([tax_level, "KO"])
-
-        pl_testing.assert_frame_equal(result_df, expected_df, check_dtypes=False)
-        # Check that find_asv_column was called for both DFs
-        assert mock_find.call_count == 2
-        mock_find.assert_has_calls([call(ftable_mock), call(ko_mock)])
-
-
-# --- Tests for join_and_calculate_batched (Final Math) ---
-
-class TestJoinAndCalculateBatched:
-
-    @patch('gzip.open')
-    @patch('io.TextIOWrapper')
-    def test_batch_math_and_io(self, mock_text_wrapper, mock_gzip, tax_level, pathways_mock):
-        """
-        Tests the final calculation (Abundance * Copy_Number) and aggregation.
-        Mocks the file I/O to capture the string output.
-        """
-        # --- Arrange ---
-        # 1. Use the *expected* outputs from the previous tests as inputs
-        tax_abun_input = pl.DataFrame({
-            tax_level: ["GenusA", "GenusA", "GenusB", "GenusB", None],
-            "Sample": ["Sample_1", "Sample_2", "Sample_1", "Sample_2", "Sample_1"],
-            "Total_Tax_Abundance": [15.0, 15.0, 2.0, 20.0, 8.0] # Includes 'None' group
-        })
-        tax_ko_input = pl.DataFrame({
-            tax_level: ["GenusA", "GenusA", "GenusB", None],
-            "KO": ["ko:K001", "ko:K002", "ko:K002", "ko:K001"],
-            "Avg_Copy_Number": [1.5, 3.0, 5.0, 4.0]
-        })
-        pgpt_level = "Lv3"
-        mock_output_path = Path("/mock/output.tsv.gz")
-
-        # Mock the file writing part
-        mock_file_stream = io.StringIO()
-        mock_text_wrapper.return_value.__enter__.return_value = mock_file_stream
-        mock_gzip.return_value.__enter__.return_value = MagicMock() # gzip mock
-
-        # --- Act ---
-        join_and_calculate_batched(
-            tax_abun_input,
-            tax_ko_input,
-            pathways_mock,
-            mock_output_path,
-            tax_level,
-            pgpt_level
+        asv_abun, tax_map, asv_col = prepare_asv_abundances(
+            ftable_mock, tax_level, sample_cols, keep_unclassified=False
         )
 
-        # --- Assert ---
-        # Get the string that was written to the file
-        output_string = mock_file_stream.getvalue()
-        
-        # Read the string back into Polars for validation
-        result_df = pl.read_csv(io.BytesIO(output_string.encode('utf-8')), separator='\t') \
-            .sort([tax_level, pgpt_level, "Sample"])
+        assert asv_col == "ASV_ID"
+        assert "A4" not in tax_map["ASV_ID"].to_list()
+        assert sorted(tax_map["ASV_ID"].to_list()) == ["A1", "A2", "A3", "A5"]
 
-        # --- Expected Math ---
-        # ko_pgpt_map (tax_ko JOIN pathways):
-        #   (GenusA, K001, 1.5, PGPT_A)
-        #   (GenusA, K002, 3.0, PGPT_A)
-        #   (GenusA, K002, 3.0, PGPT_B)
-        #   (GenusB, K002, 5.0, PGPT_A)
-        #   (GenusB, K002, 5.0, PGPT_B)
-        #   (None, K001, 4.0, PGPT_A)
-        #
-        # Batch 1 'GenusA' (Abun: S1=15, S2=15):
-        #   S1, K001, PGPT_A: 15 * 1.5 = 22.5
-        #   S1, K002, PGPT_A: 15 * 3.0 = 45.0
-        #   S1, K002, PGPT_B: 15 * 3.0 = 45.0
-        #   S2, K001, PGPT_A: 15 * 1.5 = 22.5
-        #   S2, K002, PGPT_A: 15 * 3.0 = 45.0
-        #   S2, K002, PGPT_B: 15 * 3.0 = 45.0
-        #   Grouped:
-        #     (GenusA, PGPT_A, S1): 22.5 + 45.0 = 67.5
-        #     (GenusA, PGPT_B, S1): 45.0
-        #     (GenusA, PGPT_A, S2): 22.5 + 45.0 = 67.5
-        #     (GenusA, PGPT_B, S2): 45.0
-        #
-        # Batch 2 'GenusB' (Abun: S1=2, S2=20):
-        #   S1, K002, PGPT_A: 2 * 5.0 = 10.0
-        #   S1, K002, PGPT_B: 2 * 5.0 = 10.0
-        #   S2, K002, PGPT_A: 20 * 5.0 = 100.0
-        #   S2, K002, PGPT_B: 20 * 5.0 = 100.0
-        #   Grouped:
-        #     (GenusB, PGPT_A, S1): 10.0
-        #     (GenusB, PGPT_B, S1): 10.0
-        #     (GenusB, PGPT_A, S2): 100.0
-        #     (GenusB, PGPT_B, S2): 100.0
-        #
-        # Batch 3 'None' (Abun: S1=8):
-        #   S1, K001, PGPT_A: 8 * 4.0 = 32.0
-        #   Grouped:
-        #     (None, PGPT_A, S1): 32.0
-        #
-        expected_df = pl.DataFrame({
-            tax_level: ["GenusA", "GenusA", "GenusA", "GenusA", "GenusB", "GenusB", "GenusB", "GenusB", None],
-            pgpt_level: ["PGPT_A", "PGPT_A", "PGPT_B", "PGPT_B", "PGPT_A", "PGPT_A", "PGPT_B", "PGPT_B", "PGPT_A"],
-            "Sample": ["Sample_1", "Sample_2", "Sample_1", "Sample_2", "Sample_1", "Sample_2", "Sample_1", "Sample_2", "Sample_1"],
-            "Total_PGPT_Abundance": [67.5, 67.5, 45.0, 45.0, 10.0, 100.0, 10.0, 100.0, 32.0]
-        }).sort([tax_level, pgpt_level, "Sample"])
+        expected_abun = pl.DataFrame({
+            "ASV_ID": ["A1", "A2", "A2", "A3", "A5"],
+            tax_level: ["GenusA", "GenusA", "GenusA", "GenusB", "GenusB"],
+            "Sample": ["Sample_1", "Sample_1", "Sample_2", "Sample_2", "Sample_1"],
+            "Abundance": [10.0, 5.0, 15.0, 20.0, 2.0],
+        }).sort(["ASV_ID", "Sample"])
 
-        pl_testing.assert_frame_equal(result_df, expected_df, check_dtypes=False)
-        
-        # Check that header was written (first line of string)
-        assert output_string.startswith(f"{tax_level}\t{pgpt_level}\tSample\tTotal_PGPT_Abundance")
+        pl_testing.assert_frame_equal(
+            asv_abun.sort(["ASV_ID", "Sample"]), expected_abun, check_dtypes=False
+        )
 
-# --- Tests for generate_stratified_analysis (Orchestrator) ---
+    def test_keep_unclassified_true(self, ftable_mock, tax_level):
+        """Fills null taxonomy with 'Unclassified_<tax_level>' and retains those ASVs."""
+        sample_cols = ["Sample_1", "Sample_2"]
+        asv_abun, tax_map, _ = prepare_asv_abundances(
+            ftable_mock, tax_level, sample_cols, keep_unclassified=True
+        )
 
-class TestGenerateStratifiedAnalysis:
+        a4_tax = tax_map.filter(pl.col("ASV_ID") == "A4")[tax_level].item()
+        assert a4_tax == f"Unclassified_{tax_level}"
+        assert asv_abun.filter(pl.col("ASV_ID") == "A4")["Abundance"].item() == 8.0
 
-    @patch('pgptracker.analysis.stratify.pl.read_csv')
-    @patch('pgptracker.analysis.stratify.load_pathways_db')
-    @patch('pgptracker.analysis.stratify.identify_sample_columns')
-    @patch('pgptracker.analysis.stratify.join_and_calculate_batched')
-    def test_orchestrator_flow(
-        self,
-        mock_join_calc,
-        mock_identify_cols,
-        mock_load_pathways,
-        mock_pl_read_csv,
-        ftable_mock, # Use fixtures
-        ko_mock,     # Use fixtures
-        pathways_mock,
-        tax_level,
-        tmp_path
-    ):
+    def test_missing_tax_level_raises(self, ftable_mock):
+        """Raises ValueError if requested taxonomic level is absent."""
+        with pytest.raises(ValueError, match="not found"):
+            prepare_asv_abundances(ftable_mock, "Species", ["Sample_1", "Sample_2"])
+
+
+# --- Tests for collapse_ko_to_pgpt_by_asv ---
+
+
+class TestCollapseKoToPgptByAsv:
+
+    def test_collapse_and_chunking_consistency(self, ftable_mock, ko_mock, pathways_mock, tax_level):
         """
-        Tests the main orchestrator function.
-        Mocks I/O and the final batch function to spy on the data flow.
+        Verifies KO -> PGPT summation per ASV, metadata dropping, ASV column alignment,
+        and identical results regardless of chunk size.
         """
-        # --- Arrange ---
-        # Mock file I/O
-        mock_ko_df_dropped = ko_mock.drop("metadata_NSTI")
-        mock_ko_mock_with_drop = MagicMock(spec=pl.DataFrame)
-        mock_ko_mock_with_drop.drop.return_value = mock_ko_df_dropped
-        mock_ko_mock_with_drop.columns = ko_mock.columns
-        
-        # Create a mutable list for the side_effect
-        read_csv_returns = [
-            ftable_mock, # First call (ftable)
-            mock_ko_mock_with_drop  # Second call (ko)
+        _, tax_map, _ = prepare_asv_abundances(
+            ftable_mock, tax_level, ["Sample_1", "Sample_2"], keep_unclassified=True
+        )
+
+        # Expected ASV -> PGPT copies:
+        # A1 (GenusA): K001=1 -> PGPT_A=1
+        # A2 (GenusA): K001=2, K002=3 -> PGPT_A=5, PGPT_B=3
+        # A3 (GenusB): K002=5 -> PGPT_A=5, PGPT_B=5
+        # A4 (Unclassified_Genus): K001=4 -> PGPT_A=4
+        expected = pl.DataFrame({
+            "ASV_ID": ["A1", "A2", "A2", "A3", "A3", "A4"],
+            tax_level: ["GenusA", "GenusA", "GenusA", "GenusB", "GenusB", f"Unclassified_{tax_level}"],
+            "Lv3": ["PGPT_A", "PGPT_A", "PGPT_B", "PGPT_A", "PGPT_B", "PGPT_A"],
+            "PGPT_Copies": [1.0, 5.0, 3.0, 5.0, 5.0, 4.0],
+        }).sort(["ASV_ID", "Lv3"])
+
+        res_default = collapse_ko_to_pgpt_by_asv(
+            ko_mock, tax_map, pathways_mock, tax_level, "Lv3"
+        ).sort(["ASV_ID", "Lv3"])
+
+        res_small_chunks = collapse_ko_to_pgpt_by_asv(
+            ko_mock, tax_map, pathways_mock, tax_level, "Lv3", asv_chunk_size=1
+        ).sort(["ASV_ID", "Lv3"])
+
+        pl_testing.assert_frame_equal(res_default, expected, check_dtypes=False)
+        pl_testing.assert_frame_equal(res_small_chunks, expected, check_dtypes=False)
+
+
+# --- Mandatory Mathematical Correctness & Invariant Tests ---
+
+
+class TestStratificationMathematicalCorrectness:
+
+    def test_ecological_fallacy_and_zero_copies(self, tmp_path):
+        """
+        Regression test for ecological fallacy and zero-filtering bias:
+        Family F1 has:
+          - ASV_1: Abundance = 10000, ko:K00001 = 0
+          - ASV_2: Abundance = 10,    ko:K00001 = 2
+        True functional abundance for (F1, PGPT1, S1) MUST be:
+          10000 * 0 + 10 * 2 = 20.0
+        (NOT 20020.0 from filtering zeros before mean, and NOT 10010.0 from unweighted taxon mean).
+        """
+        ftable = pl.DataFrame({
+            "OTU/ASV_ID": ["ASV_1", "ASV_2"],
+            "Family": ["F1", "F1"],
+            "S1": [10000.0, 10.0],
+        })
+        ko_df = pl.DataFrame({
+            "sequence": ["ASV_1", "ASV_2"],
+            "ko:K00001": [0.0, 2.0],
+            "metadata_NSTI": [0.05, 0.05],
+        })
+        pathways = pl.DataFrame({
+            "KO": ["ko:K00001"],
+            "Lv3": ["PGPT1"],
+        })
+
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+        out_dir = tmp_path / "out"
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            out_path = generate_stratified_analysis(
+                merged_table_path=ftable_path,
+                ko_predicted_path=ko_path,
+                output_dir=out_dir,
+                taxonomic_level="Family",
+                pgpt_level="Lv3",
+                keep_unclassified=True,
+            )
+
+        res = pl.read_csv(out_path, separator="\t")
+        assert res.height == 1
+        val = res.filter(
+            (pl.col("Family") == "F1")
+            & (pl.col("Lv3") == "PGPT1")
+            & (pl.col("Sample") == "S1")
+        )["Total_PGPT_Abundance"].item()
+
+        assert val == pytest.approx(20.0, abs=1e-9)
+        assert val != pytest.approx(20020.0)
+        assert val != pytest.approx(10010.0)
+
+    def test_multiple_kos_same_pgpt_and_one_ko_multiple_pgpts(self, tmp_path):
+        """
+        Verifies both many-to-one (multiple KOs -> same PGPT) and one-to-many
+        (single KO -> multiple PGPTs) copy-number summation at the ASV level.
+        """
+        ftable = pl.DataFrame({
+            "ASV_ID": ["ASV_1", "ASV_2"],
+            "Family": ["FamA", "FamA"],
+            "S1": [10.0, 3.0],
+            "S2": [0.0, 4.0],
+        })
+        ko_df = pl.DataFrame({
+            "sequence": ["ASV_1", "ASV_2"],
+            "ko:K00001": [2.0, 1.0],
+            "ko:K00002": [3.0, 0.0],
+            "ko:K00003": [0.0, 5.0],
+        })
+        # K00001 + K00002 -> PGPT_SHARED (multiple KOs in same PGPT)
+        # K00002 -> PGPT_SHARED and PGPT_MULTI_A and PGPT_MULTI_B (one KO in multiple PGPTs)
+        # K00003 -> PGPT_MULTI_B
+        pathways = pl.DataFrame({
+            "KO": ["ko:K00001", "ko:K00002", "ko:K00002", "ko:K00002", "ko:K00003"],
+            "Lv3": ["PGPT_SHARED", "PGPT_SHARED", "PGPT_MULTI_A", "PGPT_MULTI_B", "PGPT_MULTI_B"],
+        })
+
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+        out_dir = tmp_path / "out"
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            out_path = generate_stratified_analysis(
+                merged_table_path=ftable_path,
+                ko_predicted_path=ko_path,
+                output_dir=out_dir,
+                taxonomic_level="Family",
+                pgpt_level="Lv3",
+                keep_unclassified=True,
+            )
+
+        res = pl.read_csv(out_path, separator="\t").sort(["Family", "Lv3", "Sample"])
+
+        # Manual exact calculation:
+        # ASV_1 copies: PGPT_SHARED = 2 + 3 = 5, PGPT_MULTI_A = 3, PGPT_MULTI_B = 3
+        # ASV_2 copies: PGPT_SHARED = 1,         PGPT_MULTI_A = 0, PGPT_MULTI_B = 5
+        # S1:
+        #   PGPT_SHARED  = 10*5 + 3*1 = 53.0
+        #   PGPT_MULTI_A = 10*3 + 3*0 = 30.0
+        #   PGPT_MULTI_B = 10*3 + 3*5 = 45.0
+        # S2:
+        #   PGPT_SHARED  = 0*5 + 4*1  = 4.0
+        #   PGPT_MULTI_A = 0*3 + 4*0  = 0.0 (omitted)
+        #   PGPT_MULTI_B = 0*3 + 4*5  = 20.0
+        expected = pl.DataFrame({
+            "Family": ["FamA", "FamA", "FamA", "FamA", "FamA"],
+            "Lv3": ["PGPT_MULTI_A", "PGPT_MULTI_B", "PGPT_MULTI_B", "PGPT_SHARED", "PGPT_SHARED"],
+            "Sample": ["S1", "S1", "S2", "S1", "S2"],
+            "Total_PGPT_Abundance": [30.0, 45.0, 20.0, 53.0, 4.0],
+        }).sort(["Family", "Lv3", "Sample"])
+
+        pl_testing.assert_frame_equal(res, expected, check_dtypes=False)
+
+    def test_conservation_law_vs_unstratified(self, tmp_path):
+        """
+        Law of Conservation test:
+        Given identical synthetic (seqtab_norm, KO_predicted, taxonomy, pathways),
+        summing stratified Total_PGPT_Abundance over all taxa (with keep_unclassified=True)
+        MUST equal the unstratified PGPT abundance from gen_ko_abun + unstrat_pgpt
+        for every (PGPT, Sample) pair within 1e-6 tolerance.
+        """
+        sample_cols = ["S1", "S2", "S3"]
+        ko_cols = ["ko:K00001", "ko:K00002", "ko:K00003", "ko:K00004"]
+
+        seqtab_norm = pl.DataFrame({
+            "ASV_ID": ["ASV_1", "ASV_2", "ASV_3", "ASV_4", "ASV_5", "ASV_6"],
+            "S1": [10000.0, 10.0, 250.5, 0.0, 42.25, 17.5],
+            "S2": [0.0, 500.0, 12.75, 88.0, 0.0, 33.0],
+            "S3": [15.5, 0.0, 0.0, 120.0, 99.75, 0.0],
+        })
+        taxonomy = pl.DataFrame({
+            "ASV_ID": ["ASV_1", "ASV_2", "ASV_3", "ASV_4", "ASV_5", "ASV_6"],
+            "Family": ["Fam1", "Fam1", "Fam2", "Fam2", None, None],
+        })
+        ftable = seqtab_norm.join(taxonomy, on="ASV_ID", how="left").select(
+            ["ASV_ID", "Family"] + sample_cols
+        )
+
+        ko_df = pl.DataFrame({
+            "sequence": ["ASV_1", "ASV_2", "ASV_3", "ASV_4", "ASV_5", "ASV_6"],
+            "ko:K00001": [0.0, 2.0, 1.5, 0.0, 3.0, 0.0],
+            "ko:K00002": [1.0, 0.0, 4.0, 2.0, 0.0, 1.0],
+            "ko:K00003": [0.0, 5.0, 0.0, 1.0, 2.5, 0.0],
+            "ko:K00004": [2.0, 1.0, 0.0, 0.0, 0.0, 4.0],  # Unmapped KO (not in pathways)
+            "metadata_NSTI": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            "closest_reference_genome": ["G1", "G2", "G3", "G4", "G5", "G6"],
+        })
+
+        pathways = pl.DataFrame({
+            "KO": ["ko:K00001", "ko:K00002", "ko:K00002", "ko:K00003"],
+            "Lv3": ["PGPT_N", "PGPT_N", "PGPT_P", "PGPT_FE"],
+        })
+
+        # 1. Run unstratified pipeline (gen_ko_abun + unstrat_pgpt)
+        lf_func = ko_df.rename({"sequence": "ASV_ID"}).select(["ASV_ID"] + ko_cols).lazy()
+        df_unstrat_ko = _unstrat_funcs_only_by_samples_polars(
+            lf_func=lf_func,
+            lf_norm=seqtab_norm.lazy(),
+            ko_cols=ko_cols,
+            sample_cols=sample_cols,
+            id_col="ASV_ID",
+        ).collect()
+
+        unstrat_ko_path = _write_tsv_gz(df_unstrat_ko, tmp_path / "pred_metagenome_unstrat.tsv.gz")
+        with patch(
+            "pgptracker.stage1_processing.unstrat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            unstrat_pgpt_path = generate_unstratified_pgpt(
+                unstrat_ko_path=unstrat_ko_path,
+                output_dir=tmp_path / "unstrat_out",
+                pgpt_level="Lv3",
+            )
+
+        # 2. Run stratified pipeline with keep_unclassified=True
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            strat_pgpt_path = generate_stratified_analysis(
+                merged_table_path=ftable_path,
+                ko_predicted_path=ko_path,
+                output_dir=tmp_path / "strat_out",
+                taxonomic_level="Family",
+                pgpt_level="Lv3",
+                keep_unclassified=True,
+            )
+
+        # 3. Compare sum over all taxa vs unstratified for every (PGPT, Sample)
+        df_unstrat_wide = pl.read_csv(unstrat_pgpt_path, separator="\t")
+        df_unstrat_long = df_unstrat_wide.unpivot(
+            index="Lv3",
+            on=sample_cols,
+            variable_name="Sample",
+            value_name="Unstrat_Abundance",
+        )
+
+        df_strat = pl.read_csv(strat_pgpt_path, separator="\t")
+        df_strat_sum = df_strat.group_by(["Lv3", "Sample"]).agg(
+            pl.col("Total_PGPT_Abundance").sum().alias("Strat_Sum")
+        )
+
+        comparison = (
+            df_unstrat_long.join(df_strat_sum, on=["Lv3", "Sample"], how="full", coalesce=True)
+            .with_columns(
+                pl.col("Unstrat_Abundance").fill_null(0.0),
+                pl.col("Strat_Sum").fill_null(0.0),
+            )
+            .with_columns(
+                (pl.col("Strat_Sum") - pl.col("Unstrat_Abundance")).abs().alias("Abs_Diff")
+            )
+        )
+
+        max_diff = comparison["Abs_Diff"].max()
+        assert max_diff <= 1e-6, f"Conservation law violated! Max abs diff = {max_diff}\n{comparison}"
+
+    def test_keep_unclassified_false_difference_equals_unclassified_asvs(self, tmp_path):
+        """
+        Verifies that with keep_unclassified=False:
+        - Stratified sum <= unstratified value for every (PGPT, Sample)
+        - The exact difference equals the contribution of unclassified ASVs.
+        """
+        sample_cols = ["S1", "S2"]
+        ko_cols = ["ko:K00001", "ko:K00002"]
+
+        seqtab_norm = pl.DataFrame({
+            "ASV_ID": ["A1", "A2", "A3_unclass", "A4_unclass"],
+            "S1": [10.0, 20.0, 50.0, 5.0],
+            "S2": [0.0, 15.0, 0.0, 30.0],
+        })
+        ftable = seqtab_norm.with_columns(
+            pl.Series("Family", ["Fam1", "Fam2", None, None])
+        ).select(["ASV_ID", "Family"] + sample_cols)
+
+        ko_df = pl.DataFrame({
+            "sequence": ["A1", "A2", "A3_unclass", "A4_unclass"],
+            "ko:K00001": [2.0, 1.0, 4.0, 0.0],
+            "ko:K00002": [0.0, 3.0, 1.0, 2.0],
+        })
+        pathways = pl.DataFrame({
+            "KO": ["ko:K00001", "ko:K00002"],
+            "Lv3": ["PGPT_1", "PGPT_2"],
+        })
+
+        # Unstratified
+        lf_func = ko_df.rename({"sequence": "ASV_ID"}).lazy()
+        df_unstrat_ko = _unstrat_funcs_only_by_samples_polars(
+            lf_func=lf_func,
+            lf_norm=seqtab_norm.lazy(),
+            ko_cols=ko_cols,
+            sample_cols=sample_cols,
+            id_col="ASV_ID",
+        ).collect()
+        unstrat_ko_path = _write_tsv_gz(df_unstrat_ko, tmp_path / "pred_metagenome_unstrat.tsv.gz")
+        with patch(
+            "pgptracker.stage1_processing.unstrat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            unstrat_pgpt_path = generate_unstratified_pgpt(
+                unstrat_ko_path, tmp_path / "unstrat_out", "Lv3"
+            )
+
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            strat_false_path = generate_stratified_analysis(
+                ftable_path, ko_path, tmp_path / "strat_false", "Family", "Lv3", keep_unclassified=False
+            )
+            strat_true_path = generate_stratified_analysis(
+                ftable_path, ko_path, tmp_path / "strat_true", "Family", "Lv3", keep_unclassified=True
+            )
+
+        df_unstrat_long = pl.read_csv(unstrat_pgpt_path, separator="\t").unpivot(
+            index="Lv3", on=sample_cols, variable_name="Sample", value_name="Unstrat"
+        )
+        df_false = pl.read_csv(strat_false_path, separator="\t")
+        df_true = pl.read_csv(strat_true_path, separator="\t")
+
+        assert "Unclassified_Family" not in df_false["Family"].to_list()
+
+        false_sum = df_false.group_by(["Lv3", "Sample"]).agg(
+            pl.col("Total_PGPT_Abundance").sum().alias("Strat_False")
+        )
+        unclass_only = df_true.filter(pl.col("Family") == "Unclassified_Family").select(
+            ["Lv3", "Sample", pl.col("Total_PGPT_Abundance").alias("Unclass_Contrib")]
+        )
+
+        comp = (
+            df_unstrat_long.join(false_sum, on=["Lv3", "Sample"], how="left")
+            .join(unclass_only, on=["Lv3", "Sample"], how="left")
+            .with_columns(
+                pl.col("Strat_False").fill_null(0.0),
+                pl.col("Unclass_Contrib").fill_null(0.0),
+            )
+        )
+
+        for row in comp.iter_rows(named=True):
+            assert row["Strat_False"] <= row["Unstrat"] + 1e-9
+            assert (row["Unstrat"] - row["Strat_False"]) == pytest.approx(
+                row["Unclass_Contrib"], abs=1e-6
+            )
+
+    def test_nsti_filtered_asvs_in_ko_predicted_do_not_contaminate(self, tmp_path):
+        """
+        Ensures ASVs present in KO_predicted.tsv.gz (e.g., high-NSTI ASVs filtered out
+        upstream by gen_ko_abun.py) that are absent from norm_wt_feature_table.tsv
+        never contaminate the stratified results.
+        """
+        ftable = pl.DataFrame({
+            "ASV_ID": ["ASV_VALID"],
+            "Family": ["Fam1"],
+            "S1": [5.0],
+        })
+        # KO_predicted contains high-NSTI ASVs not present in ftable
+        ko_df = pl.DataFrame({
+            "sequence": ["ASV_VALID", "ASV_HIGH_NSTI_1", "ASV_HIGH_NSTI_2"],
+            "ko:K00001": [2.0, 999.0, 500.0],
+            "ko:K00002": [0.0, 100.0, 200.0],
+            "metadata_NSTI": [0.1, 2.5, 3.8],
+        })
+        pathways = pl.DataFrame({
+            "KO": ["ko:K00001", "ko:K00002"],
+            "Lv3": ["PGPT_1", "PGPT_2"],
+        })
+
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            out_path = generate_stratified_analysis(
+                ftable_path, ko_path, tmp_path / "out", "Family", "Lv3", keep_unclassified=True
+            )
+
+        res = pl.read_csv(out_path, separator="\t")
+        assert res.height == 1
+        assert res["Lv3"].to_list() == ["PGPT_1"]
+        assert res["Total_PGPT_Abundance"].item() == pytest.approx(10.0, abs=1e-9)
+
+    def test_no_matching_data_raises_runtime_error(self, tmp_path):
+        """Raises RuntimeError when no KO predictions match the pathway database."""
+        ftable = pl.DataFrame({
+            "ASV_ID": ["ASV_1"],
+            "Family": ["Fam1"],
+            "S1": [10.0],
+        })
+        ko_df = pl.DataFrame({
+            "sequence": ["ASV_1"],
+            "ko:K99999": [5.0],
+        })
+        pathways = pl.DataFrame({
+            "KO": ["ko:K00001"],
+            "Lv3": ["PGPT_1"],
+        })
+
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            with pytest.raises(RuntimeError, match="No matching data found"):
+                generate_stratified_analysis(
+                    ftable_path, ko_path, tmp_path / "out", "Family", "Lv3"
+                )
+
+    def test_zero_abundance_sample_and_zero_pgpt_copies_asvs(self, tmp_path):
+        """
+        Edge cases:
+        - A sample whose total abundance across all ASVs is 0 produces no rows and does not
+          affect non-zero samples.
+        - ASVs with 0 PGPT_Copies (either 0 KO copies or only unmapped KOs) contribute 0
+          and never inflate or distort other ASVs in the same taxon.
+        """
+        ftable = pl.DataFrame({
+            "OTU/ASV_ID": ["ASV_1", "ASV_2", "ASV_3", "ASV_4"],
+            "Family": ["Fam1", "Fam1", "Fam1", "Fam2"],
+            "S_active": [10.0, 500.0, 200.0, 5.0],
+            "S_zero": [0.0, 0.0, 0.0, 0.0],
+        })
+        ko_df = pl.DataFrame({
+            "sequence": ["ASV_1", "ASV_2", "ASV_3", "ASV_4"],
+            "ko:K00001": [3.0, 0.0, 0.0, 0.0],   # ASV_2 has 0 copies of mapped KO
+            "ko:K99999": [0.0, 0.0, 10.0, 4.0],  # ASV_3 & ASV_4 only have unmapped KO -> 0 PGPT copies
+        })
+        pathways = pl.DataFrame({
+            "KO": ["ko:K00001"],
+            "Lv3": ["PGPT_1"],
+        })
+
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways,
+        ):
+            out_path = generate_stratified_analysis(
+                ftable_path, ko_path, tmp_path / "out", "Family", "Lv3", keep_unclassified=True
+            )
+
+        res = pl.read_csv(out_path, separator="\t")
+        assert res.height == 1
+        assert "S_zero" not in res["Sample"].to_list()
+        assert "Fam2" not in res["Family"].to_list()
+        assert res["Family"].item() == "Fam1"
+        assert res["Lv3"].item() == "PGPT_1"
+        assert res["Sample"].item() == "S_active"
+        # Only ASV_1 contributes: 10.0 * 3.0 = 30.0
+        assert res["Total_PGPT_Abundance"].item() == pytest.approx(30.0, abs=1e-9)
+
+    def test_consistency_across_pgpt_levels_and_taxonomic_ranks(self, tmp_path):
+        """
+        Validates mathematical consistency across:
+        - All five PGPT hierarchical levels (Lv1..Lv5) using the real bundled PLaBAse DB
+        - Multiple taxonomic ranks (Phylum, Family, Genus)
+        For every (PGPT_level, Sample), summing stratified totals over all taxa
+        (keep_unclassified=True) MUST match across Phylum, Family, Genus and equal
+        the unstratified pipeline total within 1e-6.
+        """
+        from pgptracker.stage1_processing.unstrat_pgpt import load_pathways_db
+
+        # Pick real KOs present across Lv1..Lv5 in bundled pathways_plabase.txt
+        lv5_db = load_pathways_db("Lv5")
+        real_kos = lv5_db["KO"].unique().sort().head(6).to_list()
+        assert len(real_kos) == 6
+
+        sample_cols = ["S1", "S2", "S3"]
+        seqtab_norm = pl.DataFrame({
+            "ASV_ID": ["A1", "A2", "A3", "A4", "A5"],
+            "S1": [120.0, 35.5, 0.0, 80.0, 15.0],
+            "S2": [0.0, 210.0, 44.25, 12.0, 0.0],
+            "S3": [50.0, 0.0, 90.0, 0.0, 30.5],
+        })
+        ftable = seqtab_norm.with_columns([
+            pl.Series("Phylum", ["P1", "P1", "P2", "P2", None]),
+            pl.Series("Family", ["F1", "F1", "F2", None, None]),
+            pl.Series("Genus", ["G1", "G2", None, None, None]),
+        ]).select(["ASV_ID", "Phylum", "Family", "Genus"] + sample_cols)
+
+        ko_data = {"sequence": ["A1", "A2", "A3", "A4", "A5"]}
+        copy_patterns = [
+            [2.0, 0.0, 1.0, 3.0, 0.0],
+            [0.0, 4.0, 0.0, 1.0, 2.0],
+            [1.0, 1.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 5.0, 2.0, 1.0],
+            [3.0, 2.0, 0.0, 0.0, 4.0],
+            [0.0, 1.0, 1.0, 1.0, 0.0],
         ]
-        mock_pl_read_csv.side_effect = read_csv_returns
+        for ko, copies in zip(real_kos, copy_patterns):
+            ko_data[ko] = copies
+        ko_df = pl.DataFrame(ko_data)
 
-        mock_load_pathways.return_value = pathways_mock
-        mock_identify_cols.return_value = ["Sample_1", "Sample_2"]
-        
-        # Mock final sorting I/O
-        mock_sorted_df = MagicMock(spec=pl.DataFrame)
-        # Append to the mutable list, not the side_effect iterator
-        read_csv_returns.append(mock_sorted_df) # Third call (sorting)
+        ftable_path = _write_tsv(ftable, tmp_path / "norm_wt_feature_table.tsv")
+        ko_path = _write_tsv_gz(ko_df, tmp_path / "KO_predicted.tsv.gz")
 
-        # Add a fourth mock for the snippet preview read
-        mock_snippet_df = MagicMock(spec=pl.DataFrame)
-        read_csv_returns.append(mock_snippet_df) # Fourth call (snippet)
-        
-        # Paths
-        ftable_path = tmp_path / "ftable.tsv"
-        ko_path = tmp_path / "ko.tsv.gz"
-        output_dir = tmp_path / "output"
-        pgpt_level = "Lv3"
+        # Unstratified KO matrix once
+        df_unstrat_ko = _unstrat_funcs_only_by_samples_polars(
+            lf_func=ko_df.rename({"sequence": "ASV_ID"}).lazy(),
+            lf_norm=seqtab_norm.lazy(),
+            ko_cols=real_kos,
+            sample_cols=sample_cols,
+            id_col="ASV_ID",
+        ).collect()
+        unstrat_ko_path = _write_tsv_gz(df_unstrat_ko, tmp_path / "pred_metagenome_unstrat.tsv.gz")
 
-        # --- Act ---
-        result_path = generate_stratified_analysis(
-            ftable_path,
-            ko_path,
-            output_dir,
-            tax_level,
-            pgpt_level,
-            sample_prefix=None, # Explicitly pass
-            exclude_cols=None,  # Explicitly pass
-            keep_unclassified=False # Explicitly pass
-        )
+        # Verify conservation across all 5 PGPT levels (Lv1..Lv5)
+        for pgpt_level in ["Lv1", "Lv2", "Lv3", "Lv4", "Lv5"]:
+            unstrat_path = generate_unstratified_pgpt(
+                unstrat_ko_path, tmp_path / f"unstrat_{pgpt_level}", pgpt_level
+            )
+            df_unstrat_long = pl.read_csv(unstrat_path, separator="\t").unpivot(
+                index=pgpt_level, on=sample_cols, variable_name="Sample", value_name="Unstrat"
+            )
 
-        # --- Assert ---
-        # Check output path
-        assert result_path == output_dir / f"{tax_level.lower()}_stratified_pgpt.tsv.gz"
+            ranks_to_check = ["Phylum", "Family", "Genus"] if pgpt_level == "Lv3" else ["Family"]
+            for rank in ranks_to_check:
+                strat_path = generate_stratified_analysis(
+                    merged_table_path=ftable_path,
+                    ko_predicted_path=ko_path,
+                    output_dir=tmp_path / f"strat_{rank}_{pgpt_level}",
+                    taxonomic_level=rank,
+                    pgpt_level=pgpt_level,
+                    keep_unclassified=True,
+                )
+                df_strat_sum = pl.read_csv(strat_path, separator="\t").group_by(
+                    [pgpt_level, "Sample"]
+                ).agg(pl.col("Total_PGPT_Abundance").sum().alias("Strat_Sum"))
 
-        # Check I/O calls
-        mock_pl_read_csv.assert_has_calls([
-            call(ftable_path, separator='\t', has_header=True, comment_prefix='#'),
-            call(ko_path, separator='\t', has_header=True),
-            call(result_path, separator='\t') # For sorting
-        ])
-        mock_load_pathways.assert_called_with(pgpt_level=pgpt_level)
-        
-        # Check metadata was dropped from KO df
-        mock_ko_mock_with_drop.drop.assert_called_once()
-        assert "metadata_NSTI" in mock_ko_mock_with_drop.drop.call_args[0][0]
-
-        # Check that the final batch function was called
-        mock_join_calc.assert_called_once()
-        
-        # Spy on the arguments passed to the batch function
-        call_args = mock_join_calc.call_args[0]
-        
-        # 1. Check tax_abun arg
-        tax_abun_arg = call_args[0]
-        # (Check a known value from TestAggregateByTaxLevelSample)
-        expected_abun = 15.0 # GenusA, Sample_1
-        assert tax_abun_arg.filter(pl.col(tax_level) == "GenusA") \
-                           .filter(pl.col("Sample") == "Sample_1") \
-                           .select("Total_Tax_Abundance").item() == expected_abun
-
-        # 2. Check tax_ko arg
-        tax_ko_arg = call_args[1]
-        # (Check a known value from TestAggregateByTaxLevelKO)
-        expected_ko_mean = 1.5 # GenusA, K001
-        assert tax_ko_arg.filter(pl.col(tax_level) == "GenusA") \
-                         .filter(pl.col("KO") == "ko:K001") \
-                         .select("Avg_Copy_Number").item() == expected_ko_mean
-
-        # 3. Check other args
-        pl_testing.assert_frame_equal(call_args[2], pathways_mock)
-        assert call_args[3] == result_path
-        assert call_args[4] == tax_level
-        assert call_args[5] == pgpt_level
+                comp = (
+                    df_unstrat_long.join(df_strat_sum, on=[pgpt_level, "Sample"], how="full", coalesce=True)
+                    .with_columns(
+                        pl.col("Unstrat").fill_null(0.0),
+                        pl.col("Strat_Sum").fill_null(0.0),
+                    )
+                    .with_columns((pl.col("Strat_Sum") - pl.col("Unstrat")).abs().alias("Diff"))
+                )
+                assert comp["Diff"].max() <= 1e-6, (
+                    f"Mismatch at {rank}/{pgpt_level}: max diff = {comp['Diff'].max()}"
+                )

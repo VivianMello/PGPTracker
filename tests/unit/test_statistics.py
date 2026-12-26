@@ -147,3 +147,19 @@ class TestStatistics:
         
         delta = cliffs_delta(g1, g2_empty)
         assert np.isnan(delta)
+
+    def test_fdr_correction_with_nan_values(self):
+        """Ensures float NaN p-values do not poison valid q-values during BH FDR correction."""
+        pvals = pl.Series("p_value", [0.01, float("nan"), 0.02, 0.5, None])
+        qvals = fdr_correction(pvals, method="fdr_bh").to_list()
+
+        # Valid p-values [0.01, 0.02, 0.5] -> BH q-values [0.03, 0.03, 0.5]
+        assert qvals[0] == pytest.approx(0.03)
+        assert np.isnan(qvals[1])
+        assert qvals[2] == pytest.approx(0.03)
+        assert qvals[3] == pytest.approx(0.5)
+        assert np.isnan(qvals[4])
+
+        all_nan = pl.Series("p_value", [float("nan"), float("nan")])
+        qvals_all_nan = fdr_correction(all_nan, method="fdr_bh").to_list()
+        assert all(np.isnan(v) for v in qvals_all_nan)

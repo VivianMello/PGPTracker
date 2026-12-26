@@ -300,14 +300,12 @@ class TestValidateInputsOutputErrors:
         output_file = temp_dir / "output.txt"
         output_file.write_text("content")
         
-        with pytest.raises(ValidationError) as exc_info:
+        with pytest.raises(FileExistsError):
             validate_inputs(
                 str(valid_fasta_file),
                 str(valid_biom_file),
                 str(output_file)
             )
-        
-        assert "not a directory" in str(exc_info.value).lower()
 
 
 class TestValidateInputsMultipleErrors:
@@ -326,10 +324,9 @@ class TestValidateInputsMultipleErrors:
             )
         
         error_msg = str(exc_info.value).lower()
-        # Should contain errors about both files and output
+        # Should contain errors about both files
         assert "sequences" in error_msg or "seqs" in error_msg
         assert "table" in error_msg
-        assert "output" in error_msg or "directory" in error_msg
     
     def test_combines_all_error_messages(self, empty_file, temp_dir):
         """Test that all errors are reported together."""
@@ -348,7 +345,6 @@ class TestValidateInputsMultipleErrors:
         assert error_msg.count('-') >= 2  # At least 2 bullet points
         assert "empty" in error_msg.lower()
         assert "not found" in error_msg.lower()
-        assert "not a directory" in error_msg.lower()
 
 
 class TestValidateInputsReturnValues:

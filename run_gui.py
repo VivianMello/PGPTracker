@@ -2,13 +2,19 @@
 # run_gui.py
 
 """
-Launch the PGPTracker Stage 2 Data Explorer GUI.
+Launch the PGPTracker Stage 2 Data Explorer GUI (Streamlit + Plotly).
+
+This is a development convenience wrapper around ``pgptracker.gui.run_app``,
+equivalent to ``pgptracker gui``. It starts a Streamlit server serving
+``src/pgptracker/gui/app.py``.
 
 Usage:
-    python run_gui.py [--port PORT] [--no-debug] [-v|--verbose]
+    python run_gui.py [--port PORT] [-v|--verbose]
 
 Example:
-    python run_gui.py --port 8080 --verbose
+    python run_gui.py --port 8502 --verbose
+
+Default port: 8501 (Streamlit default).
 """
 
 import argparse
@@ -20,6 +26,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from pgptracker.gui import run_app
+
+DEFAULT_PORT = 8501
 
 
 def setup_logging(verbose: bool):
@@ -37,49 +45,42 @@ def setup_logging(verbose: bool):
         datefmt='%Y-%m-%d %H:%M:%S'
     )
 
-    # Suppress overly verbose Dash logs unless in verbose mode
-    if not verbose:
-        logging.getLogger('dash').setLevel(logging.WARNING)
-        logging.getLogger('werkzeug').setLevel(logging.WARNING)
 
-
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for the GUI launcher."""
     parser = argparse.ArgumentParser(
-        description="Launch PGPTracker Stage 2 Data Explorer GUI"
+        description="Launch PGPTracker Stage 2 Data Explorer GUI (Streamlit)"
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=8050,
-        help="Port number for the server (default: 8050)"
-    )
-    parser.add_argument(
-        "--no-debug",
-        action="store_true",
-        help="Disable debug mode"
+        default=DEFAULT_PORT,
+        help=f"Port number for the Streamlit server (default: {DEFAULT_PORT})"
     )
     parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         help="Enable verbose logging (INFO level)"
     )
+    return parser
 
-    args = parser.parse_args()
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
 
     # Configure logging
     setup_logging(args.verbose)
 
     if args.verbose:
         print("=" * 60)
-        print("PGPTracker Stage 2 Data Explorer")
+        print("PGPTracker Stage 2 Data Explorer (Streamlit)")
         print("=" * 60)
-        print(f"Starting server on http://0.0.0.0:{args.port}")
-        print(f"Debug mode: {not args.no_debug}")
-        print(f"Verbose logging: enabled")
+        print(f"Starting server on http://localhost:{args.port}")
+        print("Verbose logging: enabled")
         print("Press Ctrl+C to stop the server")
         print("=" * 60)
 
-    run_app(debug=not args.no_debug, port=args.port)
+    run_app(port=args.port)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,11 @@ from pgptracker.cli.interactive import run_interactive_mode
 from pgptracker.utils.profiling_tools.profiler import MemoryProfiler
 from pgptracker.cli.subcommands import parent_parser
 from pgptracker.utils.profiling_tools.profile_config import use_preset, get_config
-from pgptracker.utils.profiling_tools.profile_reporter import generate_tsv_report, print_pretty_table
+from pgptracker.utils.profiling_tools.profile_reporter import (
+    generate_tsv_report,
+    generate_text_report,
+    print_pretty_table,
+)
 from pgptracker.utils.env_manager import check_environment_exists, ENV_MAP
 
 def setup_command(args: argparse.Namespace) -> int:
@@ -57,7 +61,7 @@ def setup_command(args: argparse.Namespace) -> int:
     return 0
 
 def gui_command(args: argparse.Namespace) -> int:
-    """Launch Stage 2 GUI."""
+    """Launch Stage 2 GUI (Streamlit)."""
     try:
         from pgptracker.gui import run_app
         run_app(port=args.port)
@@ -66,9 +70,20 @@ def gui_command(args: argparse.Namespace) -> int:
         print(f"Failed to start GUI: {e}")
         return 1
 
+def get_version() -> str:
+    """Return the installed pgptracker version, or 'dev' if not installed."""
+    try:
+        from importlib.metadata import version, PackageNotFoundError
+    except ImportError:  # pragma: no cover
+        return "dev"
+    try:
+        return version("pgptracker")
+    except PackageNotFoundError:
+        return "dev"
+
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pgptracker", description="PGPTracker CLI")
-    parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {get_version()}")
     
     subparsers = parser.add_subparsers(dest="command", required=True)
     
@@ -84,7 +99,8 @@ def create_parser() -> argparse.ArgumentParser:
 
     # GUI
     gui_parser = subparsers.add_parser("gui", help="Launch Data Explorer")
-    gui_parser.add_argument("--port", type=int, default=8050)
+    gui_parser.add_argument("--port", type=int, default=8501,
+                            help="Port for the Streamlit server (default: 8501)")
     gui_parser.set_defaults(func=gui_command)
 
     # Subcommands registration
@@ -146,15 +162,20 @@ def main() -> int:
         use_preset(args.profile)
         MemoryProfiler.enable()
 
-    exit_code = args.func(args)
-
-    if getattr(args, 'profile', None) and MemoryProfiler.is_enabled():
-        MemoryProfiler.disable()
-        if len(MemoryProfiler.get_profiles()) > 0:
-            output_dir = Path(args.output) if hasattr(args, 'output') and args.output else Path("results")
-            generate_tsv_report(output_dir / f"profile_report_{datetime.now():%Y%m%d_%H%M%S}.tsv")
-            if get_config().show_pretty_table:
-                print_pretty_table()
+    exit_code = 1
+    try:
+        exit_code = args.func(args)
+    finally:
+        if getattr(args, 'profile', None) and MemoryProfiler.is_enabled():
+            MemoryProfiler.disable()
+            if len(MemoryProfiler.get_profiles()) > 0:
+                out_arg = getattr(args, 'output', None) or getattr(args, 'output_dir', None)
+                output_dir = Path(out_arg) if out_arg else Path("results")
+                stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+                generate_tsv_report(output_dir / f"profile_report_{stamp}.tsv")
+                generate_text_report(output_dir / f"profile_report_{stamp}.txt")
+                if get_config().show_pretty_table:
+                    print_pretty_table()
 
     return exit_code
 

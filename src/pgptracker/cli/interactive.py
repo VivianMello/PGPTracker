@@ -14,7 +14,7 @@ from pgptracker.stage1_processing.pipeline_st1 import run_pipeline
 from pgptracker.stage2_analysis.pipeline_st2 import run_stage2_pipeline
 from pgptracker.cli.subcommands import (export_command, place_seqs_command,
     hsp_command, metagenome_command, classify_command, merge_command,
-    unstratify_pgpt_command, stratify_pgpt_command, clr_command)
+    unstratify_pgpt_command, stratify_pgpt_command, clr_command, analysis_command)
 from pgptracker.utils.env_manager import detect_available_cores, detect_available_memory
 
 # --- Input Helper Functions ---
@@ -275,8 +275,9 @@ def _prompt_clr() -> argparse.Namespace:
     print("\n=== CLR: Manual CLR Normalization ===\n")
     args = argparse.Namespace()
     
-    args.input_table = _ask_path("Path to input feature table (TSV)")
-    args.output_dir = _ask_path("Output directory (press Enter for default)", must_exist=False, optional=True)
+    args.input = _ask_path("Path to input feature table (TSV)")
+    args.output = _ask_path("Output directory (press Enter for default)", must_exist=False, optional=True)
+    args.base_name = _ask_string("Base name for output files", default=Path(args.input).stem)
     
     args.input_format = _ask_choice(
         "Format of input table:",
@@ -285,16 +286,19 @@ def _prompt_clr() -> argparse.Namespace:
     )
     
     if args.input_format == 'wide':
-        args.orientation = _ask_choice(
+        args.wide_orientation = _ask_choice(
             "Table Orientation:",
             choices=['D_N', 'N_D'],
             default='D_N'
         )
-        args.feature_col_name = _ask_string("Feature ID column name", default="Lv3")
+        args.wide_id_col = _ask_string("Feature/ID column name", default="Lv3")
+        args.long_sample_col = "Sample"
+        args.long_value_col = "Total_PGPT_Abundance"
     else:
-        # Defaults for long format matching Stage 1
-        args.orientation = 'D_N' 
-        args.feature_col_name = "Lv3"
+        args.wide_orientation = 'D_N'
+        args.wide_id_col = "Lv3"
+        args.long_sample_col = _ask_string("Sample column name", default="Sample")
+        args.long_value_col = _ask_string("Value/abundance column name", default="Total_PGPT_Abundance")
         
     return args
 
@@ -395,7 +399,7 @@ def run_interactive_mode() -> int:
         '8': ('unstratify_pgpt', 'Generate unstratified PGPT table', _prompt_unstratify_pgpt, unstratify_pgpt_command),
         '9': ('stratify', 'Run stratified analysis', _prompt_stratify, stratify_pgpt_command),
         # Stage 2
-        '10': ('analysis', 'Run Stage 2 Pipeline (Stats & ML)', _prompt_analysis, run_stage2_pipeline),
+        '10': ('analysis', 'Run Stage 2 Pipeline (Stats & ML)', _prompt_analysis, analysis_command),
         '11': ('clr', 'Manual CLR Normalization', _prompt_clr, clr_command),
     }
     

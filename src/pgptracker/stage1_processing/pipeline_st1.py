@@ -18,7 +18,9 @@ from pgptracker.wrappers.qiime.classify import classify_taxonomy
 from pgptracker.stage1_processing.merge_tax_abun import merge_taxonomy_to_table
 from pgptracker.stage1_processing.unstrat_pgpt import generate_unstratified_pgpt
 from pgptracker.stage1_processing.strat_pgpt import generate_stratified_analysis
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
+@profile_memory
 def run_pipeline(args: argparse.Namespace) -> int:
     """
     Executes the full process command (Stage 1: ASVs -> PGPTs).

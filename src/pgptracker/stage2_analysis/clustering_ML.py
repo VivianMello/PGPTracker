@@ -6,6 +6,7 @@ from sklearn.linear_model import LassoCV
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from boruta import BorutaPy
 from typing import Literal, Tuple, Dict, Any, List
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 def _prepare_ml_data(
     df_wide_N_D_clr: pl.DataFrame,
@@ -50,6 +51,16 @@ def _prepare_ml_data(
             f"No matching samples found between data and metadata on column '{sample_id_col}'."
         )
 
+    # Drop samples with missing target values before model fitting
+    df_joined = df_joined.filter(pl.col(target_col).is_not_null())
+    if df_joined.get_column(target_col).dtype.is_float():
+        df_joined = df_joined.filter(pl.col(target_col).is_not_nan())
+
+    if df_joined.height == 0:
+        raise ValueError(
+            f"No samples with valid (non-null) values in target column '{target_col}'."
+        )
+
     # Prepare X
     feature_names = [
         c for c in df_wide_N_D_clr.columns if c != sample_id_col
@@ -81,6 +92,7 @@ def _prepare_ml_data(
         
     return X, y, feature_names, target_map
 
+@profile_memory
 def run_lasso_cv(
     df_wide_N_D_clr: pl.DataFrame,
     metadata: pl.DataFrame,
@@ -115,6 +127,7 @@ def run_lasso_cv(
         "Coefficient", descending=True
     )
 
+@profile_memory
 def run_random_forest(
     df_wide_N_D_clr: pl.DataFrame,
     metadata: pl.DataFrame,
@@ -145,6 +158,7 @@ def run_random_forest(
     
     return results.sort("Importance", descending=True)
 
+@profile_memory
 def run_boruta(
     df_wide_N_D_clr: pl.DataFrame,
     metadata: pl.DataFrame,

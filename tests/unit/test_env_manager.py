@@ -18,7 +18,6 @@ from pgptracker.utils.env_manager import (
     check_environment_exists,
     validate_environment,
     run_command,
-    get_system_resources,
     ENV_MAP
 )
 
@@ -39,16 +38,6 @@ class TestSystemDetection:
         memory = detect_available_memory()
         assert isinstance(memory, float)
         assert memory >= 0  # May be 0 on non-Linux systems
-        #pass
-    
-    def test_get_system_resources(self):
-        """Test getting all system resources."""
-        
-        resources = get_system_resources()
-        assert 'cores' in resources
-        assert 'memory_gb' in resources
-        assert isinstance(resources['cores'], int)
-        assert isinstance(resources['memory_gb'], float)
         #pass
 
 
@@ -140,7 +129,8 @@ class TestValidateEnvironment:
         assert result == "qiime2-amplicon-2025.10"
         #pass
     
-    def test_validate_unknown_tool(self):
+    @patch('pgptracker.utils.env_manager.check_conda_available', return_value=True)
+    def test_validate_unknown_tool(self, mock_conda):
         """Test with unknown tool name."""
         
         with pytest.raises(ValueError, match="Unknown tool"):

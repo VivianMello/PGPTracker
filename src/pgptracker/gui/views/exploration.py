@@ -225,6 +225,7 @@ def render():
 
     with viz_tab2:
         st.markdown("### Scatter Plot")
+        fig_scatter = None
 
         if format_type_normalized == "long":
             # LONG FORMAT: Cross-Feature Analysis (Taxon vs PGPT)
@@ -536,7 +537,11 @@ def render():
 
             # High-resolution download config
             if format_type_normalized == "long":
-                filename = f'scatter_{entity_y}_vs_{entity_x}_samples'
+                if taxon_col and pgpt_col:
+                    # Taxon vs PGPT branch: entity_x/entity_y are never defined here
+                    filename = f'scatter_{selected_pgpt}_vs_{selected_taxon}_samples'
+                else:
+                    filename = f'scatter_{entity_y}_vs_{entity_x}_samples'
             elif is_stratified:
                 filename = f'scatter_{selected_pgpt}_vs_{selected_taxon}'
             else:
@@ -661,6 +666,8 @@ def render():
             is_continuous = is_numeric and num_groups > 10
 
             if is_continuous:
+                from pgptracker.stage2_analysis.statistics import fdr_correction
+
                 st.warning(f"⚠️ **{group_col}** appears to be a CONTINUOUS variable ({num_groups} unique values: {min(unique_groups):.2f} - {max(unique_groups):.2f})")
                 st.info("💡 **Recommendation:** Continuous variables (pH, temperature, etc.) should use **Correlation Analysis**, not group comparisons.")
 
