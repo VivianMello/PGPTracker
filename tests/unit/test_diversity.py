@@ -187,3 +187,22 @@ class TestDiversity:
                 metadata,
                 sample_id_col='SampleID',
                 formula="~NonExistentColumn")
+
+    def test_aitchison_pdist_equivalence_with_pairwise_euclidean(self):
+        """Verifies pdist/squareform Aitchison matches pairwise scipy euclidean on CLR data."""
+        from scipy.spatial.distance import euclidean
+
+        rng = np.random.default_rng(2026)
+        n_samples, n_feats = 8, 25
+        mat = rng.normal(loc=0.0, scale=2.5, size=(n_samples, n_feats))
+        mat -= mat.mean(axis=1, keepdims=True)
+        samples = [f"S{i}" for i in range(n_samples)]
+        df_clr = pl.DataFrame(
+            {"Sample": samples, **{f"F{j}": mat[:, j] for j in range(n_feats)}}
+        )
+
+        dm = calculate_beta_diversity(df_clr, "Sample", "aitchison")
+        for i in range(n_samples):
+            for j in range(n_samples):
+                expected = euclidean(mat[i], mat[j])
+                assert dm[samples[i], samples[j]] == pytest.approx(expected, abs=1e-12)

@@ -6,7 +6,7 @@ import skbio
 from skbio.stats.distance import DistanceMatrix
 import skbio.diversity
 import skbio.stats.distance
-from scipy.spatial.distance import euclidean
+from scipy.spatial.distance import pdist, squareform
 from typing import List, Literal, Dict, Any, Tuple
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
@@ -147,13 +147,12 @@ def calculate_beta_diversity(
     # `skbio.diversity.beta_diversity` CANNOT handle negative values (CLR data)
     # It assumes "counts", even for euclidean.
     if metric == 'aitchison':
-        # Aitchison = Euclidean distance on CLR data.
-        # We must use `DistanceMatrix.from_iterable` for pairwise Euclidean
-        # which correctly handles negative values.
-        # --- BUG FIX START ---
-        # Passar a *função* 'euclidean', não a string.
-        dm = DistanceMatrix.from_iterable(
-            matrix, metric=euclidean, keys=sample_ids)
+        # Aitchison = Euclidean distance on CLR data (vectorized via pdist/squareform)
+        if matrix.shape[0] <= 1:
+            dist_mat = np.zeros((matrix.shape[0], matrix.shape[0]), dtype=np.float64)
+        else:
+            dist_mat = squareform(pdist(matrix, metric='euclidean'))
+        dm = DistanceMatrix(dist_mat, ids=sample_ids)
     else:
         # Bray-Curtis and Jaccard work as they expect non-negative counts
         dm = skbio.diversity.beta_diversity(

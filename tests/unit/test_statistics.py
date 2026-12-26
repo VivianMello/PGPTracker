@@ -163,3 +163,107 @@ class TestStatistics:
         all_nan = pl.Series("p_value", [float("nan"), float("nan")])
         qvals_all_nan = fdr_correction(all_nan, method="fdr_bh").to_list()
         assert all(np.isnan(v) for v in qvals_all_nan)
+
+    def test_kruskal_wallis_vectorized_equivalence_ties_const_and_nan(self):
+        """
+        Verifies vectorized kruskal_wallis_test matches scipy.stats.kruskal
+        across normal, tied, constant (NaN), and NaN-containing (fallback) columns.
+        """
+        import scipy.stats as ss
+
+        rng = np.random.default_rng(123)
+        samples = [f"S{i}" for i in range(18)]
+        groups = ["G1"] * 6 + ["G2"] * 6 + ["G3"] * 6
+        meta = pl.DataFrame({"Sample": samples, "Group": groups})
+
+        col_norm = rng.normal(size=18)
+        col_ties = np.array([1.0, 1.0, 2.0, 2.0, 3.0, 3.0,
+                             2.0, 2.0, 4.0, 4.0, 5.0, 5.0,
+                             5.0, 5.0, 6.0, 6.0, 6.0, 6.0])
+        col_const = np.full(18, 7.5)
+        col_nan = np.array([1.0, 2.0, np.nan, 3.0, 4.0, 5.0,
+                            6.0, 7.0, 8.0, 9.0, 10.0, 11.0,
+                            12.0, 13.0, 14.0, np.nan, 15.0, 16.0])
+
+        df = pl.DataFrame({
+            "Sample": samples,
+            "F_norm": col_norm,
+            "F_ties": col_ties,
+            "F_const": col_const,
+            "F_nan": col_nan,
+        })
+
+        res = kruskal_wallis_test(df, meta, "Sample", "Feature", "Group", "Value")
+        res_map = {r["Feature"]: (r["test_statistic"], r["p_value"]) for r in res.iter_rows(named=True)}
+
+        # Constant column -> NaN
+        assert np.isnan(res_map["F_const"][0])
+        assert np.isnan(res_map["F_const"][1])
+
+        # Normal & tied columns match scipy.stats.kruskal exactly
+        for name, arr in [("F_norm", col_norm), ("F_ties", col_ties)]:
+            exp_h, exp_p = ss.kruskal(arr[:6], arr[6:12], arr[12:])
+            assert res_map[name][0] == pytest.approx(exp_h, rel=1e-10, abs=1e-10)
+            assert res_map[name][1] == pytest.approx(exp_p, rel=1e-10, abs=1e-10)
+
+        # NaN column fallback matches scipy.stats.kruskal on non-NaN values
+        exp_h_nan, exp_p_nan = ss.kruskal(
+            col_nan[:6][~np.isnan(col_nan[:6])],
+            col_nan[6:12][~np.isnan(col_nan[6:12])],
+            col_nan[12:][~np.isnan(col_nan[12:])],
+        )
+        assert res_map["F_nan"][0] == pytest.approx(exp_h_nan, rel=1e-10, abs=1e-10)
+        assert res_map["F_nan"][1] == pytest.approx(exp_p_nan, rel=1e-10, abs=1e-10)
+
+    def test_mann_whitney_u_vectorized_equivalence_large_and_ties(self):
+        """Verifies vectorized mann_whitney_u_test (axis=0) matches per-column scipy.stats.mannwhitneyu."""
+        import scipy.stats as ss
+
+        rng = np.random.default_rng(7)
+        samples = [f"S{i}" for i in range(20)]
+        groups = ["A"] * 10 + ["B"] * 10
+        meta = pl.DataFrame({"Sample": samples, "Group": groups})
+
+        data = {"Sample": samples}
+        for j in range(15):
+            col = rng.normal(loc=0.0 if j % 2 else 1.5, size=20)
+            if j == 3:
+                col = np.round(col, 0)  # Ties
+            if j == 7:
+                col = np.full(20, 4.2)  # Constant
+            data[f"F_{j:02d}"] = col
+
+        df = pl.DataFrame(data)
+        res = mann_whitney_u_test(df, meta, "Sample", "Feature", "Group", "Value", "A", "B")
+        res_map = {r["Feature"]: (r["test_statistic"], r["p_value"]) for r in res.iter_rows(named=True)}
+
+        for j in range(15):
+            col = data[f"F_{j:02d}"]
+            exp_u, exp_p = ss.mannwhitneyu(col[:10], col[10:], alternative="two-sided")
+            got_u, got_p = res_map[f"F_{j:02d}"]
+            assert got_u == pytest.approx(exp_u, rel=1e-10, abs=1e-10)
+            if np.isnan(exp_p):
+                assert np.isnan(got_p)
+            else:
+                assert got_p == pytest.approx(exp_p, rel=1e-10, abs=1e-10)
+
+    def test_cliffs_delta_matrix_equivalence_with_scalar(self):
+        """Verifies cliffs_delta_matrix matches scalar cliffs_delta across random, tied, and NaN columns."""
+        from pgptracker.stage2_analysis.statistics import cliffs_delta_matrix
+
+        rng = np.random.default_rng(99)
+        g1 = rng.normal(size=(8, 6))
+        g2 = rng.normal(loc=0.5, size=(10, 6))
+        # Introduce ties in col 2, perfect separation in col 3, and NaN in col 5
+        g1[:, 2] = np.array([1, 1, 2, 2, 3, 3, 4, 4], dtype=float)
+        g2[:, 2] = np.array([2, 2, 2, 3, 3, 4, 4, 5, 5, 5], dtype=float)
+        g1[:, 3] = 100.0
+        g2[:, 3] = 1.0
+        g1[0, 5] = np.nan
+
+        vec_deltas = cliffs_delta_matrix(g1, g2)
+        assert vec_deltas.shape == (6,)
+
+        for j in range(5):
+            assert vec_deltas[j] == pytest.approx(cliffs_delta(g1[:, j], g2[:, j]), abs=1e-12)
+        assert np.isnan(vec_deltas[5])
