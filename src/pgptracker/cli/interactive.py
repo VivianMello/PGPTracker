@@ -312,7 +312,10 @@ def _prompt_analysis() -> argparse.Namespace:
     print("─" * 50)
     args.input_table = _ask_path("Path to Feature Table (e.g., unstratified_pgpt.tsv or stratified.tsv)")
     args.metadata = _ask_path("Path to Metadata file (TSV)")
-    args.output_dir = _ask_path("Output directory (press Enter for default)", must_exist=False, optional=True)
+    args.output_dir = (
+        _ask_path("Output directory (press Enter for default: results_stage2)", must_exist=False, optional=True)
+        or "results_stage2"
+    )
     args.metadata_id_col = _ask_string("Metadata Sample ID column", default="#SampleID")
 
     # 2. Table Config
@@ -372,6 +375,12 @@ def _prompt_analysis() -> argparse.Namespace:
 
     # --- CRITICAL DEFAULTS ---
     # These are required by pipeline_st2 but not asked interactively to keep it simple
+    args.ml_screen = 'unsupervised'
+    args.ml_min_prevalence = 0.1
+    args.ml_min_variance = 0.0
+    args.ml_max_features = 2000
+    args.boruta_max_iter = 100
+    args.n_jobs = -1
     args.tsne_perplexity = 30.0
     args.verbose = True 
     args.plot_formats = ['png', 'pdf', 'svg'] 

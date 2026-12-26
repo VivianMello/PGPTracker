@@ -254,3 +254,86 @@ def test_interactive_prompt_clr_real_integration(tmp_path):
     assert clr_out.exists()
     df_out = pl.read_csv(clr_out, separator="\t")
     assert set(df_out.columns) == {"Sample", "F1|P1", "F2|P2"}
+
+
+def test_interactive_prompt_analysis_sets_ml_defaults_and_matches_cli(tmp_path):
+    """Verify _prompt_analysis sets safe defaults for all 6 ML flags and output_dir."""
+    from pgptracker.cli.interactive import _prompt_analysis
+    from pgptracker.cli.cli import create_parser
+
+    table_path = tmp_path / "pgpt.tsv"
+    meta_path = tmp_path / "meta.tsv"
+    table_path.write_text("Lv3\tS1\nP1\t10\n", encoding="utf-8")
+    meta_path.write_text("#SampleID\tGroup\nS1\tA\n", encoding="utf-8")
+
+    inputs = [
+        str(table_path),  # input_table
+        str(meta_path),   # metadata
+        "",               # output_dir -> default 'results_stage2'
+        "",               # metadata_id_col -> '#SampleID'
+        "1",              # input_format -> 'wide'
+        "1",              # orientation -> 'D_N'
+        "",               # feature_col_name -> 'Lv3'
+        "Group",          # group_col
+        "y",              # run_ml -> True
+        "1",              # ml_type -> 'classification'
+        "",               # target_col -> default group_col
+    ]
+    with patch("builtins.input", side_effect=inputs):
+        interactive_args = _prompt_analysis()
+
+    parser = create_parser()
+    cli_args = parser.parse_args([
+        "analysis",
+        "-i", str(table_path),
+        "-m", str(meta_path),
+        "--group-col", "Group",
+    ])
+
+    assert interactive_args.output_dir == "results_stage2"
+    for attr in (
+        "ml_screen",
+        "ml_min_prevalence",
+        "ml_min_variance",
+        "ml_max_features",
+        "boruta_max_iter",
+        "n_jobs",
+    ):
+        assert hasattr(interactive_args, attr), f"Missing attribute {attr} on interactive args"
+        assert getattr(interactive_args, attr) == getattr(cli_args, attr)
+
+
+@patch("pgptracker.cli.interactive.analysis_command", return_value=0)
+def test_interactive_option_10_dispatches_analysis_with_ml_defaults(mock_analysis, tmp_path):
+    """Verify option 10 in interactive mode builds complete args without AttributeError."""
+    table_path = tmp_path / "pgpt.tsv"
+    meta_path = tmp_path / "meta.tsv"
+    out_dir = tmp_path / "stage2_out"
+    table_path.write_text("Lv3\tS1\nP1\t10\n", encoding="utf-8")
+    meta_path.write_text("#SampleID\tGroup\nS1\tA\n", encoding="utf-8")
+
+    inputs = [
+        "10",             # select analysis
+        str(table_path),  # input_table
+        str(meta_path),   # metadata
+        str(out_dir),     # output_dir
+        "",               # metadata_id_col
+        "1",              # wide
+        "1",              # D_N
+        "",               # Lv3
+        "Group",          # group_col
+        "n",              # run_ml -> False
+    ]
+    with patch("builtins.input", side_effect=inputs):
+        rc = run_interactive_mode()
+
+    assert rc == 0
+    mock_analysis.assert_called_once()
+    dispatched_args = mock_analysis.call_args[0][0]
+    assert dispatched_args.run_ml is False
+    assert dispatched_args.ml_screen == "unsupervised"
+    assert dispatched_args.ml_min_prevalence == 0.1
+    assert dispatched_args.ml_min_variance == 0.0
+    assert dispatched_args.ml_max_features == 2000
+    assert dispatched_args.boruta_max_iter == 100
+    assert dispatched_args.n_jobs == -1

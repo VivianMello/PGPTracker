@@ -37,7 +37,7 @@ def run_stage2_pipeline(args: argparse.Namespace):
     
     logger.info("Starting Stage 2 Pipeline: Analysis & Modeling")
     
-    output_dir = Path(args.output_dir)
+    output_dir = Path(getattr(args, "output_dir", None) or "results_stage2")
     output_dir.mkdir(parents=True, exist_ok=True)
     
     input_table = Path(args.input_table)
