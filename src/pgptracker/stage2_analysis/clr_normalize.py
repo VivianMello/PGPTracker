@@ -1,9 +1,10 @@
 # clr_normalize.py
 
 from skbio.stats.composition import clr, multi_replace
+from scipy import sparse
 import polars as pl
-import numpy as np 
-from typing import Dict, List
+import numpy as np
+from typing import Dict, List, Tuple
 from pathlib import Path
 import shutil
 import gc
@@ -56,7 +57,7 @@ def apply_clr(
     output_paths: Dict[str, Path] = {}
     
     if input_format in ('long', 'stratified'):
-        # --- Case 1: Long Input ---
+        # --- Case 1: Long Input (Sparse COO -> CSR + streaming export) ---
         raw_long_path = output_dir / f"raw_long_{base_name}.tsv"
         shutil.copyfile(input_path, raw_long_path)
         output_paths['raw_long'] = raw_long_path
@@ -70,13 +71,29 @@ def apply_clr(
             value_col=long_value_col)
         del df_long  # Free memory
         
-        # Pivot to N×D (samples × features)
-        df_wide_N_D = _pivot_long_to_wide_N_D(
-            df_long_combined, 
-            sample_col=long_sample_col, 
-            value_col=long_value_col)
+        # Build sparse N×D CSR matrix (sums duplicates and drops explicit zeros)
+        csr_matrix, sample_ids, feature_names = _long_to_sparse_csr(
+            df_long_combined,
+            sample_col=long_sample_col,
+            value_col=long_value_col,
+        )
         del df_long_combined  # Free memory
         gc.collect()
+
+        output_paths.update(
+            _process_and_export_sparse_N_D(
+                csr_matrix=csr_matrix,
+                sample_ids=sample_ids,
+                feature_names=feature_names,
+                output_dir=output_dir,
+                base_name=base_name,
+                export_sparcc_format=export_sparcc_format,
+                keep_feature_cols_separate=keep_feature_cols_separate,
+            )
+        )
+        del csr_matrix
+        gc.collect()
+        return output_paths
 
     elif input_format in ('wide', 'unstratified'):
         # --- Case 2: Wide Input (Deterministico) ---
@@ -119,7 +136,6 @@ def apply_clr(
             f"Must be one of ['long', 'stratified', 'wide', 'unstratified']")
     
     # --- Process and Export N×D Data ---
-    # This logic is shared for both long and wide inputs
     output_paths.update(
         _process_and_export_N_D(
             df_wide_N_D=df_wide_N_D,
@@ -239,13 +255,229 @@ def _combine_feature_columns(
     return df.select(['FeatureID', sample_col, value_col])
 
 @profile_memory
+def _long_to_sparse_csr(
+    df: pl.DataFrame,
+    sample_col: str,
+    value_col: str,
+) -> Tuple[sparse.csr_matrix, List[str], List[str]]:
+    """
+    Converts long-format DataFrame ('FeatureID', sample_col, value_col) into a
+    scipy.sparse.csr_matrix of shape (N_samples, D_features).
+
+    Always calls `csr.sum_duplicates()` and `csr.eliminate_zeros()` before
+    returning so duplicate (Sample, FeatureID) entries are summed and explicit
+    zeros do not inflate `csr.nnz` / prevalence counts.
+    """
+    if df.height == 0:
+        return sparse.csr_matrix((0, 0), dtype=np.float64), [], []
+
+    samples = df.get_column(sample_col).cast(pl.String).unique(maintain_order=True).to_list()
+    features = df.get_column("FeatureID").cast(pl.String).unique(maintain_order=True).to_list()
+
+    sample_map = pl.DataFrame({
+        sample_col: samples,
+        "_row_idx": np.arange(len(samples), dtype=np.int64),
+    })
+    feature_map = pl.DataFrame({
+        "FeatureID": features,
+        "_col_idx": np.arange(len(features), dtype=np.int64),
+    })
+
+    indexed = (
+        df.select([
+            pl.col(sample_col).cast(pl.String),
+            pl.col("FeatureID").cast(pl.String),
+            pl.col(value_col).cast(pl.Float64),
+        ])
+        .join(sample_map, on=sample_col, how="left")
+        .join(feature_map, on="FeatureID", how="left")
+    )
+
+    rows = indexed.get_column("_row_idx").to_numpy()
+    cols = indexed.get_column("_col_idx").to_numpy()
+    vals = indexed.get_column(value_col).fill_null(0.0).to_numpy()
+
+    coo = sparse.coo_matrix(
+        (vals, (rows, cols)),
+        shape=(len(samples), len(features)),
+        dtype=np.float64,
+    )
+    csr = coo.tocsr()
+    csr.sum_duplicates()
+    csr.eliminate_zeros()
+
+    return csr, samples, features
+
+
+def _sparse_feature_prevalence(csr_matrix: sparse.csr_matrix) -> np.ndarray:
+    """
+    Computes per-feature prevalence (fraction of non-zero samples) from a CSR matrix.
+    Assumes `csr_matrix.sum_duplicates()` and `csr_matrix.eliminate_zeros()` were called.
+    """
+    n_samples = csr_matrix.shape[0]
+    if n_samples == 0:
+        return np.array([], dtype=np.float64)
+    return csr_matrix.getnnz(axis=0).astype(np.float64) / float(n_samples)
+
+
+def _stream_csr_N_D_tsv(
+    csr_matrix: sparse.csr_matrix,
+    sample_ids: List[str],
+    feature_names: List[str],
+    output_path: Path,
+) -> None:
+    """Streams an N×D CSR matrix row-by-row to a TSV file using a 1D row buffer."""
+    n_samples, n_features = csr_matrix.shape
+    row_buf = np.zeros(n_features, dtype=np.float64)
+
+    with open(output_path, "w", encoding="utf-8") as fh:
+        fh.write("Sample\t" + "\t".join(feature_names) + "\n" if n_features > 0 else "Sample\n")
+        for i in range(n_samples):
+            row_buf.fill(0.0)
+            start, end = csr_matrix.indptr[i], csr_matrix.indptr[i + 1]
+            if start < end:
+                row_buf[csr_matrix.indices[start:end]] = csr_matrix.data[start:end]
+            if n_features > 0:
+                fh.write(sample_ids[i] + "\t" + "\t".join(f"{v:.15g}" for v in row_buf) + "\n")
+            else:
+                fh.write(sample_ids[i] + "\n")
+
+
+def _stream_csc_D_N_tsv(
+    csr_matrix: sparse.csr_matrix,
+    sample_ids: List[str],
+    feature_names: List[str],
+    output_path: Path,
+) -> None:
+    """Streams a transposed D×N raw abundance TSV directly from CSC format."""
+    csc = csr_matrix.tocsc()
+    n_samples, n_features = csc.shape
+    col_buf = np.zeros(n_samples, dtype=np.float64)
+
+    with open(output_path, "w", encoding="utf-8") as fh:
+        fh.write("FeatureID\t" + "\t".join(sample_ids) + "\n" if n_samples > 0 else "FeatureID\n")
+        for j in range(n_features):
+            col_buf.fill(0.0)
+            start, end = csc.indptr[j], csc.indptr[j + 1]
+            if start < end:
+                col_buf[csc.indices[start:end]] = csc.data[start:end]
+            if n_samples > 0:
+                fh.write(feature_names[j] + "\t" + "\t".join(f"{v:.15g}" for v in col_buf) + "\n")
+            else:
+                fh.write(feature_names[j] + "\n")
+
+
+@profile_memory
+def _process_and_export_sparse_N_D(
+    csr_matrix: sparse.csr_matrix,
+    sample_ids: List[str],
+    feature_names: List[str],
+    output_dir: Path,
+    base_name: str,
+    export_sparcc_format: bool,
+    keep_feature_cols_separate: bool,
+) -> Dict[str, Path]:
+    """
+    Processes a sparse N×D CSR matrix, computes CLR using a dense buffer only
+    during CLR transformation, and streams all requested TSV outputs to disk.
+    """
+    output_paths: Dict[str, Path] = {}
+    n_samples, n_features = csr_matrix.shape
+
+    # Ensure canonical CSR state before prevalence / streaming
+    csr_matrix.sum_duplicates()
+    csr_matrix.eliminate_zeros()
+    _ = _sparse_feature_prevalence(csr_matrix)
+
+    # 1. Stream raw_wide_N_D directly from CSR
+    raw_wide_N_D_path = output_dir / f"raw_wide_N_D_{base_name}.tsv"
+    _stream_csr_N_D_tsv(csr_matrix, sample_ids, feature_names, raw_wide_N_D_path)
+    output_paths['raw_wide_N_D'] = raw_wide_N_D_path
+
+    # Validate split consistency early if keep_feature_cols_separate is requested
+    has_pipe = any("|" in f for f in feature_names)
+    split_parts: List[List[str]] = []
+    if keep_feature_cols_separate and n_features > 0 and has_pipe:
+        split_parts = [f.split("|") for f in feature_names]
+        split_lengths = sorted({len(p) for p in split_parts})
+        if len(split_lengths) > 1:
+            raise ValueError(
+                f"Inconsistent FeatureID levels detected. "
+                f"Found features with {split_lengths} parts. "
+                f"All features must have the same number of '|' separators."
+            )
+
+    # 2. Apply CLR using a dense buffer only for CLR and stream clr_wide_N_D
+    clr_wide_N_D_path = output_dir / f"clr_wide_N_D_{base_name}.tsv"
+    row_buf = np.zeros(n_features, dtype=np.float64)
+    clr_buf = (
+        np.zeros((n_samples, n_features), dtype=np.float64)
+        if keep_feature_cols_separate and n_samples > 0 and n_features > 0
+        else None
+    )
+
+    with open(clr_wide_N_D_path, "w", encoding="utf-8") as fh:
+        fh.write("Sample\t" + "\t".join(feature_names) + "\n" if n_features > 0 else "Sample\n")
+        for i in range(n_samples):
+            start, end = csr_matrix.indptr[i], csr_matrix.indptr[i + 1]
+            if n_features > 1 and start < end:
+                row_buf.fill(0.0)
+                row_buf[csr_matrix.indices[start:end]] = csr_matrix.data[start:end]
+                clr_row = clr(multi_replace(row_buf))
+            else:
+                clr_row = np.zeros(n_features, dtype=np.float64)
+
+            if clr_buf is not None:
+                clr_buf[i, :] = clr_row
+
+            if n_features > 0:
+                fh.write(sample_ids[i] + "\t" + "\t".join(f"{v:.15g}" for v in clr_row) + "\n")
+            else:
+                fh.write(sample_ids[i] + "\n")
+
+    output_paths['clr_wide_N_D'] = clr_wide_N_D_path
+
+    # 3. Optional: Stream clr_wide_D_N_split for Tensor Decomposition
+    if keep_feature_cols_separate:
+        clr_split_path = output_dir / f"clr_wide_D_N_split_{base_name}.tsv"
+        with open(clr_split_path, "w", encoding="utf-8") as fh:
+            if n_features > 0 and n_samples > 0 and clr_buf is not None:
+                if has_pipe:
+                    n_levels = len(split_parts[0])
+                    level_cols = [f"Feature_Level_{k + 1}" for k in range(n_levels)]
+                    fh.write("\t".join(level_cols + sample_ids) + "\n")
+                    for j in range(n_features):
+                        vals_str = "\t".join(f"{v:.15g}" for v in clr_buf[:, j])
+                        fh.write("\t".join(split_parts[j]) + "\t" + vals_str + "\n")
+                else:
+                    fh.write("\t".join(["FeatureID"] + sample_ids) + "\n")
+                    for j in range(n_features):
+                        vals_str = "\t".join(f"{v:.15g}" for v in clr_buf[:, j])
+                        fh.write(feature_names[j] + "\t" + vals_str + "\n")
+        output_paths['clr_wide_D_N_split'] = clr_split_path
+
+    if clr_buf is not None:
+        del clr_buf
+        gc.collect()
+
+    # 4. Optional: Stream raw_wide_D_N directly from CSC for SparCC
+    if export_sparcc_format:
+        raw_wide_D_N_path = output_dir / f"raw_wide_D_N_{base_name}.tsv"
+        _stream_csc_D_N_tsv(csr_matrix, sample_ids, feature_names, raw_wide_D_N_path)
+        output_paths['raw_wide_D_N'] = raw_wide_D_N_path
+
+    gc.collect()
+    return output_paths
+
+
+@profile_memory
 def _pivot_long_to_wide_N_D(
     df: pl.DataFrame,
     sample_col: str,
     value_col: str
 ) -> pl.DataFrame:
     """
-    Pivots long format to wide N×D (samples × features).
+    Pivots long format to wide N×D (samples × features) via sparse CSR.
 
     Args:
         df: Long-format DataFrame with 'FeatureID', sample_col, value_col
@@ -254,32 +486,16 @@ def _pivot_long_to_wide_N_D(
 
     Returns:
         Pivoted N×D DataFrame.
-
-    Example:
-        Input (long):
-            FeatureID     | Sample | Abundance
-            --------------|--------|-----------
-            Fam1|NITROGEN | S1     | 10
-            Fam1|NITROGEN | S2     | 5
-            Fam2|PHOSPHATE | S1     | 15
-        
-        Output (N×D):
-            Sample | Fam1|NITROGEN | Fam2|PHOSPHATE
-            -------|---------------|---------------
-            S1     | 10            | 15
-            S2     | 5             | 0
     """
-    df_wide = df.pivot(
-        values=value_col,
-        index=sample_col,      # Samples become ROWS
-        on='FeatureID',        # Features become COLUMNS
-        aggregate_function="sum" # Explicitly sum duplicates
-    ).fill_null(0.0)
-    
-    # Rename index column to 'Sample' for consistency
-    if sample_col != "Sample":
-        df_wide = df_wide.rename({sample_col: "Sample"})
-        
+    csr_matrix, sample_ids, feature_names = _long_to_sparse_csr(
+        df, sample_col=sample_col, value_col=value_col
+    )
+    if not sample_ids:
+        return pl.DataFrame({"Sample": pl.Series([], dtype=pl.String)})
+
+    dense_data = csr_matrix.toarray()
+    df_wide = pl.DataFrame(data=dense_data, schema=feature_names, orient="row")
+    df_wide = df_wide.insert_column(0, pl.Series("Sample", sample_ids))
     return df_wide
 
 @profile_memory

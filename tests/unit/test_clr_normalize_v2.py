@@ -344,3 +344,84 @@ def test_apply_clr_invalid_wide_orientation_error(tmp_path, df_wide_D_N):
             wide_orientation="INVALID_ORIENTATION",
             wide_id_col="Lv3"
         )
+
+
+def test_long_to_sparse_csr_duplicates_and_explicit_zeros():
+    """
+    Verifies _long_to_sparse_csr calls sum_duplicates() and eliminate_zeros()
+    so duplicate entries are summed and explicit zeros do not inflate prevalence.
+    """
+    from pgptracker.stage2_analysis.clr_normalize import (
+        _long_to_sparse_csr,
+        _sparse_feature_prevalence,
+    )
+
+    df_dup_zero = pl.DataFrame({
+        "FeatureID": [
+            "Fam1|N", "Fam1|N",  # Duplicate in S1: 4.0 + 6.0 = 10.0
+            "Fam1|N",            # Explicit zero in S2
+            "Fam2|P",            # Explicit zero in S1
+            "Fam2|P",            # Positive in S2
+            "Fam3|FE", "Fam3|FE" # Canceling duplicates in S1: 5.0 + (-5.0) = 0.0
+        ],
+        "Sample": ["S1", "S1", "S2", "S1", "S2", "S1", "S1"],
+        "Total_PGPT_Abundance": [4.0, 6.0, 0.0, 0.0, 12.0, 5.0, -5.0],
+    })
+
+    csr, samples, features = _long_to_sparse_csr(
+        df_dup_zero, sample_col="Sample", value_col="Total_PGPT_Abundance"
+    )
+
+    assert samples == ["S1", "S2"]
+    assert features == ["Fam1|N", "Fam2|P", "Fam3|FE"]
+    # Only (S1, Fam1|N)=10.0 and (S2, Fam2|P)=12.0 are non-zero
+    assert csr.nnz == 2
+    np.testing.assert_allclose(
+        csr.toarray(),
+        np.array([[10.0, 0.0, 0.0], [0.0, 12.0, 0.0]]),
+    )
+    # Prevalence must be [0.5, 0.5, 0.0] (explicit & canceling zeros eliminated)
+    prevalence = _sparse_feature_prevalence(csr)
+    np.testing.assert_allclose(prevalence, np.array([0.5, 0.5, 0.0]))
+
+
+def test_apply_clr_sparse_equivalence_with_dense_and_duplicates(tmp_path):
+    """
+    Verifies sparse streaming apply_clr matches dense reference outputs
+    when long input contains duplicates, explicit zeros, and an all-zero sample.
+    """
+    df_long = pl.DataFrame({
+        "Family": ["Fam1", "Fam1", "Fam2", "Fam1", "Fam2", "Fam1", "Fam2"],
+        "Lv3":    ["N",    "N",    "P",    "N",    "P",    "N",    "P"],
+        "Sample": ["S1",   "S1",   "S1",   "S2",   "S2",   "S3_zero", "S3_zero"],
+        "Total_PGPT_Abundance": [4.0, 6.0, 15.0, 0.0, 20.0, 0.0, 0.0],
+    })
+    input_file = _create_test_file(tmp_path, df_long, "dup_zeros.tsv")
+
+    paths = apply_clr(
+        input_path=input_file,
+        input_format="long",
+        output_dir=tmp_path / "out_sparse",
+        base_name="dup",
+        export_sparcc_format=True,
+        keep_feature_cols_separate=True,
+        long_sample_col="Sample",
+        long_value_col="Total_PGPT_Abundance",
+    )
+
+    # Dense reference pipeline
+    df_comb = _combine_feature_columns(df_long, "Sample", "Total_PGPT_Abundance")
+    ref_raw_N_D = _pivot_long_to_wide_N_D(df_comb, "Sample", "Total_PGPT_Abundance")
+    ref_clr_N_D = _clr_wide_N_D(ref_raw_N_D)
+    ref_raw_D_N = _transpose_N_D_to_D_N(ref_raw_N_D)
+    ref_clr_split = _create_D_N_split_table(ref_clr_N_D)
+
+    got_raw_N_D = pl.read_csv(paths["raw_wide_N_D"], separator="\t")
+    got_clr_N_D = pl.read_csv(paths["clr_wide_N_D"], separator="\t")
+    got_raw_D_N = pl.read_csv(paths["raw_wide_D_N"], separator="\t")
+    got_clr_split = pl.read_csv(paths["clr_wide_D_N_split"], separator="\t")
+
+    assert_frame_equal(got_raw_N_D, ref_raw_N_D, check_dtypes=False, abs_tol=1e-6)
+    assert_frame_equal(got_clr_N_D, ref_clr_N_D, check_dtypes=False, abs_tol=1e-6)
+    assert_frame_equal(got_raw_D_N, ref_raw_D_N, check_dtypes=False, abs_tol=1e-6)
+    assert_frame_equal(got_clr_split, ref_clr_split, check_dtypes=False, abs_tol=1e-6)
