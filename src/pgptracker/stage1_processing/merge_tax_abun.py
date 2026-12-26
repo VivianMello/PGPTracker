@@ -4,16 +4,14 @@ Table merging module for PGPTracker.
 Handles the complex chain of unzipping, BIOM conversion, and metadata merging.
 Uses Polars for memory-efficient, streaming processing of large tables.
 """
-import subprocess
 import polars as pl
-import sys
-import shutil
 from pathlib import Path
 from typing import List
-from pgptracker.utils.env_manager import run_command
-from pgptracker.utils.validator import ValidationError
-from pgptracker.utils.validator import validate_output_file as _validate_output
-from pgptracker.utils.validator import find_asv_column
+from pgptracker.utils.validator import (
+    ASV_ID_CANDIDATES,
+    find_asv_column,
+    validate_output_file as _validate_output,
+)
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 TAXONOMY_COLS: List[str] = ['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']
@@ -153,12 +151,11 @@ def merge_taxonomy_to_table(
         skip_rows=0
     )
     tax_cols = df_tax.collect_schema().names()
-    tax_id_candidates = ["#OTU/ASV_ID", "Feature ID", "OTU/ASV_ID", "ASV_ID", "#OTU ID", "feature-id"]
-    tax_id_col = next((c for c in tax_id_candidates if c in tax_cols), None)
+    tax_id_col = next((c for c in ASV_ID_CANDIDATES if c in tax_cols), None)
     if tax_id_col is None:
         raise ValueError(
             f"Could not find a valid ID column in taxonomy file '{taxonomy_tsv}'. "
-            f"Expected one of: {tax_id_candidates}, found: {tax_cols}"
+            f"Expected one of: {ASV_ID_CANDIDATES}, found: {tax_cols}"
         )
     rename_map = {}
     if tax_id_col != "OTU/ASV_ID":

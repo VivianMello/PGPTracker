@@ -7,9 +7,7 @@ Run with: pytest tests/unit/test_gen_ko_abun.py -v
 import pytest
 import polars as pl
 from polars.testing import assert_frame_equal
-from pathlib import Path
 import gzip
-import io
 
 # Import the functions to be tested
 # Adjust the import path based on your project structure

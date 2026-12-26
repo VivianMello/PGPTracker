@@ -10,42 +10,20 @@ File originally named metagenome_pipeline.py
 """
 
 from pathlib import Path
-from typing import Dict, List, Any
+from typing import Dict
 from pgptracker.utils.env_manager import run_command
-import subprocess # Keep subprocess for CalledProcessError
-from pgptracker.utils.validator import validate_output_file as _validate_output
+from pgptracker.utils.validator import (
+    ASV_ID_CANDIDATES,
+    count_leading_comment_rows as _count_leading_comment_rows,
+    validate_output_file as _validate_output,
+)
 import polars as pl
 import gzip
 import gc # For explicit memory management
 import logging
-# No longer importing find_asv_column, logic is in main function
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 logger = logging.getLogger(__name__)
-
-ASV_ID_CANDIDATES: List[str] = [
-    'ASV_ID', '#ASV_ID', 'feature-id', '#OTU ID', '#OTU/ASV_ID', 'Feature ID', 'sequence', 'normalized'
-]
-
-
-def _count_leading_comment_rows(path: Path) -> int:
-    """
-    Counts leading '#' comment lines in a TSV file (e.g., BIOM's
-    '# Constructed from biom file') without swallowing a header line
-    that starts with '#' (e.g., '#OTU ID\\tS1\\tS2') or a plain TSV header.
-    """
-    opener = gzip.open if path.suffix == ".gz" else open
-    skip_rows = 0
-    with opener(path, "rt", encoding="utf-8") as fh:
-        for line in fh:
-            if not line.startswith("#"):
-                break
-            if "\t" in line:
-                first_col = line.split("\t", 1)[0].strip()
-                if first_col in ASV_ID_CANDIDATES:
-                    break
-            skip_rows += 1
-    return skip_rows
 
 @profile_memory
 def _filter_by_nsti_polars(

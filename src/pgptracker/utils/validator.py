@@ -6,11 +6,95 @@ checking existence, format compatibility, and output verification.
 """
 
 from dataclasses import dataclass, field
+import gzip
 import hashlib
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Set, Union
 import numpy as np
 import polars as pl
+
+ASV_ID_CANDIDATES: List[str] = [
+    "OTU/ASV_ID",
+    "#OTU/ASV_ID",
+    "ASV_ID",
+    "#ASV_ID",
+    "OTU_ID",
+    "#OTU ID",
+    "Feature ID",
+    "feature-id",
+    "sequence",
+    "normalized",
+]
+
+_HASH_HEADER_CANDIDATES: Set[str] = set(ASV_ID_CANDIDATES) | {
+    "#SampleID",
+    "#Sample_ID",
+    "#sample-id",
+    "#sample_id",
+}
+
+
+def count_leading_comment_rows(path: Path, separator: str = "\t") -> int:
+    """
+    Count leading '#' comment lines in a tabular file (e.g., BIOM's
+    '# Constructed from biom file') without swallowing a header line
+    that starts with '#' (e.g., '#OTU ID\\tS1\\tS2' or '#SampleID\\tGroup')
+    or a plain TSV/CSV header.
+    """
+    path = Path(path)
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    skip_rows = 0
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not line.startswith("#"):
+                break
+            if separator in line:
+                first_col = line.split(separator, 1)[0].strip()
+                if first_col in _HASH_HEADER_CANDIDATES:
+                    break
+            skip_rows += 1
+    return skip_rows
+
+
+_count_leading_comment_rows = count_leading_comment_rows
+
+
+def _detect_separator(path: Path) -> str:
+    """Detect ',' vs '\\t' for .csv(.gz) files; default to '\\t' for TSV/other files."""
+    name_lower = path.name.lower()
+    if not (name_lower.endswith(".csv") or name_lower.endswith(".csv.gz")):
+        return "\t"
+    opener = gzip.open if name_lower.endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                first_tab = line.split("\t", 1)[0].strip()
+                first_comma = line.split(",", 1)[0].strip()
+                if first_tab in _HASH_HEADER_CANDIDATES:
+                    return "\t"
+                if first_comma in _HASH_HEADER_CANDIDATES:
+                    return ","
+                continue
+            return "\t" if line.count("\t") > line.count(",") else ","
+    return ","
+
+
+def _read_tabular_file(path: Path) -> pl.DataFrame:
+    """Read a TSV/CSV (optionally .gz) while safely skipping leading '#' comment lines."""
+    sep = _detect_separator(path)
+    skip_rows = count_leading_comment_rows(path, separator=sep)
+    return pl.read_csv(
+        path,
+        separator=sep,
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        infer_schema_length=10000,
+        null_values=["NA", "nan", "NaN", "null", ""],
+    )
+
 
 class ValidationError(Exception):
     """Custom exception for input validation errors."""
@@ -129,9 +213,6 @@ def validate_inputs(
     }
 
 def find_asv_column(df: Union[pl.DataFrame, pl.LazyFrame]) -> str:
-    # Candidates for ASV ID column names (common in QIIME2/PICRUSt2)
-    ASV_ID_CANDIDATES = ['OTU/ASV_ID', 'ASV_ID', 'OTU_ID', '#OTU ID', 'sequence', 'feature-id', 'Feature ID']
-    
     # Handle both DataFrame and LazyFrame
     if isinstance(df, pl.LazyFrame):
         cols = df.collect_schema().names()
@@ -294,6 +375,30 @@ def _check_proportion_warning(
                     )
 
 
+def _extract_numeric_matrix(
+    df: pl.DataFrame,
+    cols: List[str],
+    orientation: str,
+    report: ValidationReport,
+) -> Optional[np.ndarray]:
+    """Convert abundance columns to a float64 numpy matrix, recording a structured error if non-numeric."""
+    non_numeric = [c for c in cols if not df[c].dtype.is_numeric()]
+    if non_numeric:
+        preview = ", ".join(non_numeric[:10])
+        suffix = f" (+{len(non_numeric) - 10} more)" if len(non_numeric) > 10 else ""
+        report.errors.append(
+            f"Input table (wide {orientation}) contains non-numeric abundance column(s): {preview}{suffix}"
+        )
+        return None
+    try:
+        return df.select(cols).to_numpy().astype(float, copy=False)
+    except (ValueError, TypeError) as exc:
+        report.errors.append(
+            f"Input table (wide {orientation}) could not be converted to numeric abundances: {exc}"
+        )
+        return None
+
+
 def validate_dataset(
     *,
     input_table: Optional[Union[str, Path]] = None,
@@ -320,7 +425,7 @@ def validate_dataset(
     Objective errors (fail in ``--strict`` mode):
       - Missing or empty file
       - Invalid MD5 checksum (when ``expected_md5`` or ``md5_file`` is provided)
-      - Missing required columns
+      - Missing required columns or non-numeric abundance columns
       - Zero ID intersection between feature table and metadata
 
     Informational warnings (always non-blocking, even in ``--strict`` mode):
@@ -349,19 +454,14 @@ def validate_dataset(
                 _check_md5_if_expected(p, md5_map, report)
                 report.info.append(f"{label} OK: {p.name} ({p.stat().st_size} bytes)")
 
-    # Feature table (TSV/CSV)
+    # Feature table (TSV/CSV, handles BIOM leading '#' comments)
     table_samples: Optional[Set[str]] = None
     if input_table is not None:
         t_path = Path(input_table)
         if _check_file_exists_nonempty(t_path, "Input table", report):
             _check_md5_if_expected(t_path, md5_map, report)
             try:
-                df_tbl = pl.read_csv(
-                    t_path,
-                    separator="\t",
-                    infer_schema_length=10000,
-                    null_values=["NA", "nan", "NaN", "null", ""],
-                )
+                df_tbl = _read_tabular_file(t_path)
             except Exception as exc:
                 report.errors.append(f"Failed to parse input table {t_path.name}: {exc}")
                 df_tbl = None
@@ -405,15 +505,16 @@ def validate_dataset(
                                 report.info.append(
                                     f"Input table (wide D_N): {df_tbl.height} features x {len(table_samples)} samples"
                                 )
-                                mat = df_tbl.select(sample_cols).to_numpy().astype(float, copy=False)
-                                col_sums = np.nansum(mat, axis=0)
-                                _check_proportion_warning(mat, col_sums, report)
-                                zero_samples = int(np.sum(col_sums == 0))
-                                if zero_samples > 0:
-                                    report.warnings.append(
-                                        f"Read retention notice: {zero_samples}/{len(sample_cols)} sample(s) "
-                                        "have zero total abundance."
-                                    )
+                                mat = _extract_numeric_matrix(df_tbl, sample_cols, "D_N", report)
+                                if mat is not None:
+                                    col_sums = np.nansum(mat, axis=0)
+                                    _check_proportion_warning(mat, col_sums, report)
+                                    zero_samples = int(np.sum(col_sums == 0))
+                                    if zero_samples > 0:
+                                        report.warnings.append(
+                                            f"Read retention notice: {zero_samples}/{len(sample_cols)} sample(s) "
+                                            "have zero total abundance."
+                                        )
                     else:
                         # Wide N_D
                         id_col = sample_col if sample_col in df_tbl.columns else df_tbl.columns[0]
@@ -425,15 +526,16 @@ def validate_dataset(
                             report.info.append(
                                 f"Input table (wide N_D): {len(table_samples)} samples x {len(feat_cols)} features"
                             )
-                            mat = df_tbl.select(feat_cols).to_numpy().astype(float, copy=False)
-                            row_sums = np.nansum(mat, axis=1)
-                            _check_proportion_warning(mat, row_sums, report)
-                            zero_samples = int(np.sum(row_sums == 0))
-                            if zero_samples > 0:
-                                report.warnings.append(
-                                    f"Read retention notice: {zero_samples}/{mat.shape[0]} sample(s) "
-                                    "have zero total abundance."
-                                )
+                            mat = _extract_numeric_matrix(df_tbl, feat_cols, "N_D", report)
+                            if mat is not None:
+                                row_sums = np.nansum(mat, axis=1)
+                                _check_proportion_warning(mat, row_sums, report)
+                                zero_samples = int(np.sum(row_sums == 0))
+                                if zero_samples > 0:
+                                    report.warnings.append(
+                                        f"Read retention notice: {zero_samples}/{mat.shape[0]} sample(s) "
+                                        "have zero total abundance."
+                                    )
 
     # Metadata table
     meta_samples: Optional[Set[str]] = None
@@ -443,12 +545,7 @@ def validate_dataset(
         if _check_file_exists_nonempty(m_path, "Metadata", report):
             _check_md5_if_expected(m_path, md5_map, report)
             try:
-                df_meta = pl.read_csv(
-                    m_path,
-                    separator="\t",
-                    infer_schema_length=10000,
-                    null_values=["NA", "nan", "NaN", "null", ""],
-                )
+                df_meta = _read_tabular_file(m_path)
             except Exception as exc:
                 report.errors.append(f"Failed to parse metadata {m_path.name}: {exc}")
                 df_meta = None
@@ -517,18 +614,13 @@ def validate_dataset(
                     "Informational only."
                 )
 
-    # Optional NSTI file check (purely informational warning, no hard cutoff)
+    # Optional NSTI file check (purely informational warning, handles '#' comments)
     if marker_nsti is not None:
         n_path = Path(marker_nsti)
         if _check_file_exists_nonempty(n_path, "Marker NSTI", report):
             _check_md5_if_expected(n_path, md5_map, report)
             try:
-                df_nsti = pl.read_csv(
-                    n_path,
-                    separator="\t",
-                    infer_schema_length=10000,
-                    null_values=["NA", "nan", "NaN", "null", ""],
-                )
+                df_nsti = _read_tabular_file(n_path)
                 nsti_col = next(
                     (c for c in df_nsti.columns if "nsti" in c.lower()), None
                 )

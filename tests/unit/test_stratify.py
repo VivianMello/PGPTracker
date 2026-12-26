@@ -26,11 +26,9 @@ import pytest
 
 from pgptracker.stage1_processing.gen_ko_abun import _unstrat_funcs_only_by_samples_polars
 from pgptracker.stage1_processing.strat_pgpt import (
-    TAXONOMY_COLS,
     collapse_ko_to_pgpt_by_asv,
     generate_stratified_analysis,
     identify_sample_columns,
-    join_and_calculate_batched,
     prepare_asv_abundances,
 )
 from pgptracker.stage1_processing.unstrat_pgpt import generate_unstratified_pgpt
@@ -229,6 +227,37 @@ class TestCollapseKoToPgptByAsv:
         ).sort(["ASV_ID", "Lv3"])
 
         pl_testing.assert_frame_equal(res_from_file, res_from_df, check_dtypes=False)
+
+    def test_preserve_hash_otu_id_header_with_leading_comment(self, tmp_path, ftable_mock, ko_mock, pathways_mock, tax_level):
+        """Verifies strat_pgpt skips leading '#' comments without swallowing '#OTU ID' header lines."""
+        ftable_path = tmp_path / "merged_hash_header.tsv"
+        ko_path = tmp_path / "ko_hash_header.tsv"
+
+        ftable_renamed = ftable_mock.rename({"ASV_ID": "#OTU ID"})
+        ko_renamed = ko_mock.rename({"sequence": "#OTU ID"})
+        with open(ftable_path, "w", encoding="utf-8") as fh:
+            fh.write("# Constructed from biom file\n")
+            ftable_renamed.write_csv(fh, separator="\t")
+        with open(ko_path, "w", encoding="utf-8") as fh:
+            fh.write("# PICRUSt2 KO comment\n")
+            ko_renamed.write_csv(fh, separator="\t")
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways_mock,
+        ):
+            out_path = generate_stratified_analysis(
+                merged_table_path=ftable_path,
+                ko_predicted_path=ko_path,
+                output_dir=tmp_path / "out_hash",
+                taxonomic_level=tax_level,
+                pgpt_level="Lv3",
+                keep_unclassified=True,
+            )
+
+        res = pl.read_csv(out_path, separator="\t")
+        assert res.height > 0
+        assert "Total_PGPT_Abundance" in res.columns
 
 
 # --- Mandatory Mathematical Correctness & Invariant Tests ---

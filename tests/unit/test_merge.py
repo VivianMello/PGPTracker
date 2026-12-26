@@ -9,7 +9,6 @@ Run with: pytest tests/unit/test_merge.py -v
 """
 
 import gzip
-from pathlib import Path
 from unittest.mock import patch
 
 import polars as pl

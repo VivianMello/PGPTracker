@@ -7,7 +7,6 @@ Run with: pytest tests/unit/test_validators.py -v
 import pytest
 from pathlib import Path
 import tempfile
-import os
 from pgptracker.utils.validator import validate_inputs, ValidationError
 
 @pytest.fixture
@@ -486,3 +485,67 @@ class TestValidateDatasetAndCLI:
 
         args_strict = parser.parse_args(["validate", "-i", str(missing), "--strict"])
         assert args_strict.func(args_strict) == 1
+
+    def test_validate_dataset_biom_comment_header_csv_nsti_and_non_numeric_guard(self, tmp_path):
+        """
+        Verifies validate_dataset handles:
+        - BIOM '# Constructed from biom file' + '#OTU ID' header lines
+        - Comma-separated .csv feature tables and metadata
+        - '#' comment lines in marker_nsti files
+        - Non-numeric abundance columns recorded as structured validation errors (no crash)
+        """
+        from pgptracker.utils.validator import validate_dataset
+
+        # 1. BIOM-converted TSV with '# Constructed from biom file' and '#OTU ID'
+        biom_tsv = tmp_path / "biom_table.tsv"
+        biom_tsv.write_text(
+            "# Constructed from biom file\n"
+            "#OTU ID\tS1\tS2\n"
+            "ASV1\t10\t20\n"
+            "ASV2\t30\t40\n",
+            encoding="utf-8",
+        )
+        meta_csv = tmp_path / "meta.csv"
+        meta_csv.write_text("#SampleID,Group\nS1,Control\nS2,Treated\n", encoding="utf-8")
+        nsti_tsv = tmp_path / "marker_nsti.tsv"
+        nsti_tsv.write_text(
+            "# PICRUSt2 marker NSTI predictions\n"
+            "sequence\t16S_rRNA_Count\tmetadata_NSTI\n"
+            "ASV1\t2\t0.15\n"
+            "ASV2\t1\t0.42\n",
+            encoding="utf-8",
+        )
+
+        rep_biom = validate_dataset(
+            input_table=biom_tsv,
+            metadata=meta_csv,
+            marker_nsti=nsti_tsv,
+            group_col="Group",
+            strict=True,
+        )
+        assert rep_biom.passed is True
+        assert rep_biom.errors == []
+
+        # 2. Comma-delimited .csv wide table
+        tbl_csv = tmp_path / "pgpt.csv"
+        tbl_csv.write_text("Lv3,S1,S2\nP1,12,24\nP2,18,36\n", encoding="utf-8")
+        rep_csv = validate_dataset(
+            input_table=tbl_csv,
+            metadata=meta_csv,
+            group_col="Group",
+            strict=True,
+        )
+        assert rep_csv.passed is True
+        assert rep_csv.errors == []
+
+        # 3. Non-numeric column in wide D_N must produce a structured error, not crash
+        bad_tbl = tmp_path / "bad_wide.tsv"
+        bad_tbl.write_text("Lv3\tS1\tS2\nP1\t10\tnot_a_number\n", encoding="utf-8")
+        rep_bad = validate_dataset(
+            input_table=bad_tbl,
+            metadata=meta_csv,
+            group_col="Group",
+            strict=True,
+        )
+        assert rep_bad.passed is False
+        assert any("non-numeric" in err.lower() for err in rep_bad.errors)

@@ -25,7 +25,7 @@ import polars as pl
 
 from pgptracker.stage1_processing.unstrat_pgpt import load_pathways_db
 from pgptracker.utils.profiling_tools.profiler import profile_memory
-from pgptracker.utils.validator import find_asv_column
+from pgptracker.utils.validator import count_leading_comment_rows, find_asv_column
 
 TAXONOMY_COLS = ['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']
 
@@ -197,11 +197,13 @@ def collapse_ko_to_pgpt_by_asv(
 
     # Open KO predictions lazily when given a file path
     if isinstance(ko_predicted, (str, Path)):
+        ko_path = Path(ko_predicted)
         lf_ko = pl.scan_csv(
-            ko_predicted,
+            ko_path,
             separator='\t',
             has_header=True,
-            comment_prefix='#',
+            skip_rows=count_leading_comment_rows(ko_path),
+            comment_prefix=None,
             try_parse_dates=False,
         )
     elif isinstance(ko_predicted, pl.DataFrame):
@@ -461,11 +463,13 @@ def generate_stratified_analysis(
     print(f"\n  Starting stratified analysis for selected level: '{taxonomic_level}'")
 
     # 1. Load normalized feature table with taxonomy (norm_wt_feature_table.tsv)
+    merged_table_path = Path(merged_table_path)
     ftable = pl.read_csv(
         merged_table_path,
         separator='\t',
         has_header=True,
-        comment_prefix='#',
+        skip_rows=count_leading_comment_rows(merged_table_path),
+        comment_prefix=None,
     )
 
     # 2. Identify sample columns
