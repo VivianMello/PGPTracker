@@ -151,7 +151,24 @@ def merge_taxonomy_to_table(
         separator='\t',
         has_header=True,
         skip_rows=0
-    ).rename({"#OTU/ASV_ID": "OTU/ASV_ID"}) # Rename the ID column
+    )
+    tax_cols = df_tax.collect_schema().names()
+    tax_id_candidates = ["#OTU/ASV_ID", "Feature ID", "OTU/ASV_ID", "ASV_ID", "#OTU ID", "feature-id"]
+    tax_id_col = next((c for c in tax_id_candidates if c in tax_cols), None)
+    if tax_id_col is None:
+        raise ValueError(
+            f"Could not find a valid ID column in taxonomy file '{taxonomy_tsv}'. "
+            f"Expected one of: {tax_id_candidates}, found: {tax_cols}"
+        )
+    rename_map = {}
+    if tax_id_col != "OTU/ASV_ID":
+        rename_map[tax_id_col] = "OTU/ASV_ID"
+    if "Taxon" in tax_cols and "taxonomy" not in tax_cols:
+        rename_map["Taxon"] = "taxonomy"
+    if "Confidence" in tax_cols and "confidence" not in tax_cols:
+        rename_map["Confidence"] = "confidence"
+    if rename_map:
+        df_tax = df_tax.rename(rename_map)
     
     # Step 3: Join the two lazyframes
     print(" \n -> Merging taxonomy and normalized table using Polars...")

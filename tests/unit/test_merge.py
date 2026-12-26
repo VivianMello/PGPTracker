@@ -177,3 +177,41 @@ def test_merge_taxonomy_polars_failure_propagates(tmp_path):
     ):
         with pytest.raises(RuntimeError, match="Polars failed"):
             merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, output_dir)
+
+
+@pytest.mark.parametrize(
+    "header_line",
+    [
+        "Feature ID\ttaxonomy\tconfidence\n",
+        "Feature ID\tTaxon\tConfidence\n",
+    ],
+)
+def test_merge_taxonomy_accepts_feature_id_header(tmp_path, header_line):
+    """Verifies merge_taxonomy_to_table accepts 'Feature ID' (both QIIME2 and custom headers)."""
+    seqtab_norm_gz = tmp_path / "seqtab_norm.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy.tsv"
+    output_dir = tmp_path / "out"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    df_norm = pl.DataFrame({
+        "normalized": ["ASV_1", "ASV_2"],
+        "SampleA": [10.0, 5.0],
+        "SampleB": [20.0, 15.0],
+    })
+    with gzip.open(seqtab_norm_gz, "wb") as f:
+        df_norm.write_csv(f, separator="\t")
+
+    taxonomy_tsv.write_text(
+        header_line
+        + "ASV_1\tk__Bacteria; p__Proteobacteria; c__Gammaproteobacteria; o__Enterobacterales; f__Enterobacteriaceae; g__Escherichia; s__coli\t0.99\n"
+        + "ASV_2\tk__Bacteria; p__Firmicutes; c__Bacilli; o__Lactobacillales; f__Lactobacillaceae; g__Lactobacillus; s__\t0.95\n",
+        encoding="utf-8",
+    )
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, output_dir)
+    merged = pl.read_csv(result_path, separator="\t")
+
+    assert merged.height == 2
+    assert "OTU/ASV_ID" in merged.columns
+    assert merged.filter(pl.col("OTU/ASV_ID") == "ASV_1")["Genus"].item() == "Escherichia"
+    assert merged.filter(pl.col("OTU/ASV_ID") == "ASV_2")["Genus"].item() == "Lactobacillus"
