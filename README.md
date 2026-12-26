@@ -1,6 +1,6 @@
 # PGPTracker: Integration of soil metagenomic data for correlation of microbial markers with plant biochemical indicators
 
-> **PT-BR:** PGPTracker: [INSERIR TÍTULO OFICIAL EM PORTUGUÊS]
+> **PT-BR:** PGPTracker: desenvolvimento de uma pipeline bioinformática para predição funcional de promotores de crescimento vegetal
 >
 > Bachelor's thesis (Trabalho de Conclusão de Curso) — Universidade Federal do Paraná (UFPR), 2025.
 
@@ -227,7 +227,7 @@ PGPTracker is built upon the work of many others. Please cite the core tools and
 ### PGPTracker Software
 
   * Mello, Vivian. **PGPTracker: Integration of soil metagenomic data for correlation of microbial markers with plant biochemical indicators.** Bachelor's thesis (TCC), Universidade Federal do Paraná (UFPR), Palotina, 2025.
-    * PT-BR: Mello, Vivian. **PGPTracker: [INSERIR TÍTULO OFICIAL EM PORTUGUÊS].** Trabalho de Conclusão de Curso, Universidade Federal do Paraná (UFPR), Palotina, 2025.
+    * PT-BR: Mello, Vivian. **PGPTracker: desenvolvimento de uma pipeline bioinformática para predição funcional de promotores de crescimento vegetal.** Trabalho de Conclusão de Curso, Universidade Federal do Paraná (UFPR), Palotina, 2025.
 
 ### PLaBAse & mgPGPT
 * Patz, S., Rauh, M., Gautam, A., Huson, D.H. **mgPGPT: Metagenomic analysis of plant growth-promoting traits.** (submitted, 2024, preprint)

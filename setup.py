@@ -30,7 +30,7 @@ setup(
     # Official Bachelor's thesis title (UFPR, 2025).
     # EN: "PGPTracker: Integration of soil metagenomic data for correlation of
     #      microbial markers with plant biochemical indicators"
-    # PT: [INSERIR TÍTULO OFICIAL EM PORTUGUÊS]
+    # PT: "PGPTracker: desenvolvimento de uma pipeline bioinformática para predição funcional de promotores de crescimento vegetal"
     description=(
         "PGPTracker: Integration of soil metagenomic data for correlation of "
         "microbial markers with plant biochemical indicators (Bachelor's thesis, UFPR, 2025)"
