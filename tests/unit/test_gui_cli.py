@@ -264,3 +264,93 @@ def test_exploration_wide_stratified_without_pipes_stops():
     assert any("Invalid WIDE-STRATIFIED" in e.value for e in at.error)
     # Execution stopped before the plot controls were rendered
     assert len(at.selectbox) == 0
+
+
+def test_exploration_continuous_does_not_offer_kruskal_wallis():
+    """Continuous metadata must NOT repopulate Kruskal-Wallis in radio test options."""
+    rng = np.random.default_rng(7)
+    n = 15
+    ph = np.round(np.linspace(5.0, 8.0, n), 2)
+    df = pl.DataFrame({
+        "Sample": [f"S{i}" for i in range(n)],
+        "pH": ph,
+        "Feat_A": ph * 2 + rng.normal(0, 0.1, n),
+        "Feat_B": rng.normal(0, 1, n),
+        "Feat_C": -ph + rng.normal(0, 0.1, n),
+    })
+    at = _make_app({
+        "data_loaded": True,
+        "df_merged": df,
+        "metadata_cols": ["pH"],
+        "feature_cols": ["Feat_A", "Feat_B", "Feat_C"],
+        "format_type": "wide",
+        "is_clr": False,
+    })
+    at.run()
+
+    assert not _exception_messages(at), _exception_messages(at)
+    all_radio_options = [opt for r in at.radio for opt in r.options]
+    assert not any("Kruskal-Wallis" in opt for opt in all_radio_options)
+    assert any("Spearman" in opt for opt in all_radio_options)
+
+
+def test_gui_upload_discover_clr_and_long_sample_count(tmp_path):
+    """Verify _discover_clr_file search priority and unique sample count in long mode."""
+    from pgptracker.gui.views.upload import _discover_clr_file, _count_samples
+
+    # 1. Glob fallback normalization/clr_wide_N_D_*.tsv
+    norm_dir = tmp_path / "normalization"
+    norm_dir.mkdir()
+    custom_clr = norm_dir / "clr_wide_N_D_custom.tsv"
+    custom_clr.write_text("Sample\tF1\nS1\t0.0\n", encoding="utf-8")
+    assert _discover_clr_file(tmp_path) == custom_clr
+
+    # 2. Root clr_wide_N_D.tsv takes priority over glob
+    root_clr = tmp_path / "clr_wide_N_D.tsv"
+    root_clr.write_text("Sample\tF1\nS1\t0.0\n", encoding="utf-8")
+    assert _discover_clr_file(tmp_path) == root_clr
+
+    # 3. normalization/clr_wide_N_D_data.tsv takes highest priority
+    data_clr = norm_dir / "clr_wide_N_D_data.tsv"
+    data_clr.write_text("Sample\tF1\nS1\t0.0\n", encoding="utf-8")
+    assert _discover_clr_file(tmp_path) == data_clr
+
+    # 4. _count_samples counts unique samples in long mode, rows in wide mode
+    df_long = pl.DataFrame({
+        "Sample": ["S1", "S1", "S1", "S2", "S2"],
+        "Taxon": ["T1", "T2", "T3", "T1", "T2"],
+        "Total_PGPT_Abundance": [1.0, 2.0, 3.0, 4.0, 5.0],
+    })
+    assert _count_samples(df_long, "long") == 2
+    assert _count_samples(df_long, "wide") == 5
+
+
+def test_gui_is_clr_transformed_uses_negatives_and_row_mean_not_max_100():
+    """Small raw counts (< 100) must NOT be misclassified as CLR; negatives and ~0 row mean must be CLR."""
+    from pgptracker.gui.utils import is_clr_transformed
+
+    # Small raw counts (max < 100): must be False (raw)
+    df_small_raw = pl.DataFrame({
+        "Sample": ["S1", "S2", "S3"],
+        "F1": [1.0, 5.0, 12.0],
+        "F2": [3.0, 8.0, 20.0],
+        "F3": [2.0, 4.0, 15.0],
+    })
+    assert is_clr_transformed(df_small_raw, "wide") is False
+
+    # Negative values: CLR -> True
+    df_neg_clr = pl.DataFrame({
+        "Sample": ["S1", "S2"],
+        "F1": [-0.5, 0.25],
+        "F2": [0.5, -0.25],
+    })
+    assert is_clr_transformed(df_neg_clr, "wide") is True
+
+    # Non-negative all-zero row mean (e.g. uniform CLR = 0.0): |mean(row)| < 1e-3 -> True
+    df_zero_mean = pl.DataFrame({
+        "Sample": ["S1", "S2"],
+        "F1": [0.0, 0.0],
+        "F2": [0.0, 0.0],
+    })
+    assert is_clr_transformed(df_zero_mean, "wide") is True
+

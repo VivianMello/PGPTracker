@@ -8,6 +8,36 @@ from pathlib import Path
 from pgptracker.gui import utils
 
 
+def _discover_clr_file(results_dir: Path) -> Path | None:
+    """
+    Locate CLR wide table in a Stage 2 results directory.
+
+    Search order:
+      1. ``normalization/clr_wide_N_D_data.tsv``
+      2. ``clr_wide_N_D.tsv``
+      3. ``normalization/clr_wide_N_D_*.tsv`` (sorted, first match)
+    """
+    candidates = [
+        results_dir / "normalization" / "clr_wide_N_D_data.tsv",
+        results_dir / "clr_wide_N_D.tsv",
+    ]
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return cand
+
+    glob_matches = sorted((results_dir / "normalization").glob("clr_wide_N_D_*.tsv"))
+    if glob_matches:
+        return glob_matches[0]
+    return None
+
+
+def _count_samples(df_merged: pl.DataFrame, format_type: str) -> int:
+    """Count unique samples accurately for both wide and long formats."""
+    if format_type == "long" and "Sample" in df_merged.columns:
+        return int(df_merged["Sample"].n_unique())
+    return int(df_merged.shape[0])
+
+
 def auto_load_from_directory(results_dir: Path):
     """
     Automatically load CLR data and metadata from results directory.
@@ -23,10 +53,10 @@ def auto_load_from_directory(results_dir: Path):
     st.session_state.auto_load_attempted = True
 
     # Look for expected files
-    clr_file = results_dir / "clr_wide_N_D.tsv"
+    clr_file = _discover_clr_file(results_dir)
     metadata_file = results_dir / "metadata.tsv"
 
-    if clr_file.exists() and metadata_file.exists():
+    if clr_file is not None and metadata_file.exists():
         try:
             # Load files with caching
             df_clr = utils.load_tsv_file(clr_file)
@@ -43,7 +73,7 @@ def auto_load_from_directory(results_dir: Path):
 
             # Merge data
             df_merged, metadata_cols, feature_cols, format_type, is_clr = utils.merge_data(
-                df_clr, df_metadata, metadata_sample_col, clr_filename="clr_wide_N_D.tsv"
+                df_clr, df_metadata, metadata_sample_col, clr_filename=clr_file.name
             )
 
             # Store in session state
@@ -52,7 +82,7 @@ def auto_load_from_directory(results_dir: Path):
             st.session_state.feature_cols = feature_cols
             st.session_state.format_type = format_type
             st.session_state.is_clr = is_clr
-            st.session_state.n_samples = df_merged.shape[0]
+            st.session_state.n_samples = _count_samples(df_merged, format_type)
             st.session_state.n_features = len(feature_cols)
             st.session_state.n_metadata_cols = len(metadata_cols)
             st.session_state.data_loaded = True
@@ -181,7 +211,7 @@ def render():
                         st.session_state.feature_cols = feature_cols
                         st.session_state.format_type = format_type
                         st.session_state.is_clr = is_clr
-                        st.session_state.n_samples = df_merged.shape[0]
+                        st.session_state.n_samples = _count_samples(df_merged, format_type)
                         st.session_state.n_features = len(feature_cols)
                         st.session_state.n_metadata_cols = len(metadata_cols)
                         st.session_state.data_loaded = True

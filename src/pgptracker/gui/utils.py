@@ -139,10 +139,10 @@ def is_clr_transformed(df: pl.DataFrame, format_type: str, filename: Optional[st
     Detect if data is CLR-transformed or raw counts.
 
     Detection strategy:
-    1. Filename contains 'clr' -> CLR
-    2. Has negative values -> CLR (raw counts are never negative)
-    3. All values are small floats (< 100) and has negatives -> CLR
-    4. Otherwise -> Raw
+    1. Filename contains 'clr' -> CLR; filename contains 'raw' -> Raw.
+    2. Numeric values contain any negative entry -> CLR (raw counts are never negative).
+    3. Per-sample row mean is close to zero (``|mean(row)| < 1e-3``) -> CLR.
+    4. Otherwise -> Raw.
 
     Args:
         df: DataFrame to check
@@ -152,50 +152,65 @@ def is_clr_transformed(df: pl.DataFrame, format_type: str, filename: Optional[st
     Returns:
         True if CLR-transformed, False if raw counts
     """
+    import numpy as np
+
     # Check filename first (most reliable)
     if filename and 'clr' in filename.lower():
         return True
     if filename and 'raw' in filename.lower():
         return False
 
-    # Get numeric columns to check
     if format_type == "long":
-        # For long format, check the abundance column
-        abundance_cols = [col for col in df.columns
-                         if col.lower() in ['abundance', 'count', 'value', 'total_pgpt_abundance']]
+        abundance_cols = [
+            col for col in df.columns
+            if col.lower() in ['abundance', 'count', 'value', 'total_pgpt_abundance']
+        ]
         if not abundance_cols:
-            return False  # Can't determine, assume raw
+            return False
         check_col = abundance_cols[0]
-        values = df[check_col].drop_nulls()
-    else:
-        # For wide/wide-stratified, check feature columns (skip Sample column)
-        feature_cols = [col for col in df.columns if col.lower() != 'sample']
-        if not feature_cols:
+        values = df[check_col].cast(pl.Float64, strict=False).drop_nulls()
+        if len(values) == 0:
             return False
-        # Sample first numeric column
-        check_col = feature_cols[0]
-        values = df[check_col].drop_nulls()
-
-    # If we have values to check
-    if len(values) > 0:
-        # Check for negative values (CLR can be negative, raw counts cannot)
-        has_negative = (values < 0).any()
-        if has_negative:
+        if (values < 0).any():
             return True
 
-        # Check typical value range
-        max_val = values.max()
-        min_val = values.min()
+        sample_col = auto_detect_sample_column(df.columns)
+        if sample_col and sample_col in df.columns:
+            sample_means = (
+                df.group_by(sample_col)
+                .agg(pl.col(check_col).cast(pl.Float64, strict=False).mean().alias("_mean"))["_mean"]
+                .drop_nulls()
+                .to_numpy()
+            )
+            if sample_means.size > 0 and np.all(np.abs(sample_means) < 1e-3):
+                return True
+        return False
 
-        # CLR typically ranges from -10 to +10, raw counts can be thousands
-        if max_val < 100 and min_val >= -100:
-            # Likely CLR (small range)
+    # Wide / wide-stratified format: inspect all numeric feature columns
+    sample_col = auto_detect_sample_column(df.columns)
+    feature_cols = [
+        col for col in df.columns
+        if col != sample_col and col.lower() != 'sample' and df[col].dtype.is_numeric()
+    ]
+    if not feature_cols:
+        return False
+
+    mat = df.select(feature_cols).to_numpy().astype(float, copy=False)
+    finite = mat[np.isfinite(mat)]
+    if finite.size == 0:
+        return False
+
+    # 1. Negative values are impossible in raw counts
+    if bool(np.any(finite < 0)):
+        return True
+
+    # 2. CLR rows sum/average to 0 (|mean(row)| < 1e-3)
+    valid_rows = np.any(np.isfinite(mat), axis=1)
+    if np.any(valid_rows):
+        row_means = np.nanmean(mat[valid_rows], axis=1)
+        if np.all(np.abs(row_means) < 1e-3):
             return True
-        elif max_val > 1000:
-            # Likely raw counts (large values)
-            return False
 
-    # Default: assume raw if can't determine
     return False
 
 

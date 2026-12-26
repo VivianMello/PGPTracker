@@ -758,14 +758,14 @@ def render():
             else:
                 st.info(f"🔢 Detected **{num_groups}** groups in **{group_col}**: {', '.join(map(str, unique_groups[:10]))}{' ...' if num_groups > 10 else ''}")
 
-            # Select test type
-            if num_groups >= 3:
-                test_options = ["Kruskal-Wallis H-test (3+ groups)", "Mann-Whitney U-test (2 groups)"]
-            elif num_groups == 2:
-                test_options = ["Mann-Whitney U-test (2 groups)"]
-            else:
-                st.warning("⚠️ Need at least 2 groups to run statistical tests.")
-                test_options = []
+                # Select test type
+                if num_groups >= 3:
+                    test_options = ["Kruskal-Wallis H-test (3+ groups)", "Mann-Whitney U-test (2 groups)"]
+                elif num_groups == 2:
+                    test_options = ["Mann-Whitney U-test (2 groups)"]
+                else:
+                    st.warning("⚠️ Need at least 2 groups to run statistical tests.")
+                    test_options = []
 
             if test_options:
                 selected_test = st.radio("Select test:", test_options)
