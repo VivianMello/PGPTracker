@@ -109,15 +109,16 @@ def classify_command(args: argparse.Namespace) -> int:
         output_dir = get_output_dir(args.output)
         threads = get_threads(args.threads)
         seq_path = Path(args.rep_seqs)
-        
+
         seq_format = 'qza' if seq_path.suffix == '.qza' else 'fasta'
-        
+
         classify_taxonomy(
             rep_seqs_path=seq_path,
             seq_format=seq_format,
             classifier_qza_path=Path(args.classifier_qza) if args.classifier_qza else None,
             output_dir=output_dir,
-            threads=threads
+            threads=threads,
+            classifier_preset=getattr(args, "classifier_preset", "v4"),
         )
         return 0
     except Exception as e:
@@ -225,6 +226,57 @@ def validate_command(args: argparse.Namespace) -> int:
         print(f"[ERROR] Validation failed: {e}", file=sys.stderr)
         return 1
 
+
+def fetch_command(args: argparse.Namespace) -> int:
+    """Fetch, audit, and format public ENA/NCBI BioProjects or local FASTQ directories."""
+    from pgptracker.fetch import run_fetch
+
+    try:
+        output_dir = get_output_dir(getattr(args, "output", None))
+        download = bool(getattr(args, "download", False))
+
+        result = run_fetch(
+            bioproject=getattr(args, "bioproject", None),
+            local_dir=getattr(args, "local_dir", None),
+            output_dir=output_dir,
+            download=download,
+            assay=getattr(args, "assay", "all"),
+            layout=getattr(args, "layout", "all"),
+            max_samples=getattr(args, "max_samples", None),
+            include_regex=getattr(args, "include_regex", None),
+            exclude_regex=getattr(args, "exclude_regex", None),
+            api_key=getattr(args, "api_key", None),
+            skip_md5=bool(getattr(args, "skip_md5", False)),
+            no_cache=bool(getattr(args, "no_cache", False)),
+        )
+
+        if getattr(args, "local_dir", None):
+            print(
+                f"Local FASTQ scan complete: {result['sample_count']} sample(s) "
+                f"-> {result['manifest']}"
+            )
+            print(f"Metadata template: {result['metadata_template']}")
+            return 0
+
+        report = result["report"]
+        mode_str = "DOWNLOAD" if download else "DRY-RUN"
+        print(f"\nPGPTracker Fetch [{mode_str}] — {result['accession']}")
+        print(f"  Output directory: {output_dir}")
+        print(f"  Total runs:       {report['total_runs']} (selected: {len(result['selected_runs'])})")
+        print(f"  Assay breakdown:  {report['assay_counts']}")
+        print(f"  Layout breakdown: {report['layout_counts']}")
+        print(f"  Estimated size:   {report['estimated_gb']:.4f} GB")
+        if report["sisgen_review_required"]:
+            print("  [SISGEN] Brazilian origin detected (Brazil/Brasil): SisGen review required.")
+        for w in report.get("warnings", []):
+            print(f"  [WARN] {w}")
+        if result.get("sra_fallback_script"):
+            print(f"  SRA fallback script: {result['sra_fallback_script']}")
+        return 0
+    except Exception as e:
+        print(f"[ERROR] Fetch failed: {e}", file=sys.stderr)
+        return 1
+
 # --- Registration ---
 
 parent_parser = argparse.ArgumentParser(add_help=False)
@@ -266,7 +318,13 @@ def register_classify_command(subparsers):
     p.add_argument("--rep-seqs", required=True)
     p.add_argument("-o", "--output")
     p.add_argument("-t", "--threads", type=int)
-    p.add_argument("--classifier-qza")
+    p.add_argument("--classifier-qza", help="Custom classifier path (overrides --classifier-preset)")
+    p.add_argument(
+        "--classifier-preset",
+        default="v4",
+        choices=["v4", "full-length", "v3-v4", "v1-v3"],
+        help="Greengenes2 2024.09 classifier preset (default: v4)",
+    )
     p.set_defaults(func=classify_command)
 
 def register_merge_command(subparsers):
@@ -376,3 +434,25 @@ def register_validate_command(subparsers):
         help="Fail (exit 1) on objective errors (missing/empty files, invalid MD5, zero ID overlap, missing required columns)",
     )
     p.set_defaults(func=validate_command)
+
+
+def register_fetch_command(subparsers):
+    p = subparsers.add_parser(
+        "fetch",
+        parents=[parent_parser],
+        help="Fetch, audit, and format public ENA/NCBI BioProjects or local FASTQ folders",
+    )
+    p.add_argument("--bioproject", default=None, help="INSDC/ENA BioProject or Study accession (PRJNA*, PRJDB*, PRJEB*, ERP*, SRP*)")
+    p.add_argument("--local-dir", default=None, help="Local directory of .fastq.gz files to scan into manifest + metadata template")
+    p.add_argument("-o", "--output", default=None, help="Output directory")
+    p.add_argument("--dry-run", action="store_true", default=True, help="Audit and generate plan/manifests without downloading FASTQs (default)")
+    p.add_argument("--download", action="store_true", default=False, help="Download FASTQ files over HTTPS with MD5 verification")
+    p.add_argument("--assay", default="all", choices=["16S", "WGS", "all"], help="Filter runs by detected assay class (default: all)")
+    p.add_argument("--layout", default="all", choices=["PAIRED", "SINGLE", "all"], help="Filter runs by library layout (default: all)")
+    p.add_argument("--max-samples", type=int, default=None, help="Maximum number of filtered runs to include")
+    p.add_argument("--include-regex", default=None, help="Regex to include matching runs (accession/name/metadata)")
+    p.add_argument("--exclude-regex", default=None, help="Regex to exclude matching runs")
+    p.add_argument("--api-key", default=None, help="Optional NCBI API key (or set NCBI_API_KEY env var; never logged)")
+    p.add_argument("--skip-md5", action="store_true", default=False, help="Skip MD5 verification during download")
+    p.add_argument("--no-cache", action="store_true", default=False, help="Bypass local JSON cache under <output>/.fetch_cache/")
+    p.set_defaults(func=fetch_command)

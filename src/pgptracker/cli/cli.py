@@ -115,6 +115,7 @@ def create_parser() -> argparse.ArgumentParser:
     subcommands.register_clr_command(subparsers)
     subcommands.register_analysis_command(subparsers)
     subcommands.register_validate_command(subparsers)
+    subcommands.register_fetch_command(subparsers)
 
     return parser
 
@@ -122,7 +123,13 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
     input_group = parser.add_argument_group("input files")
     input_group.add_argument("--rep-seqs", metavar="PATH", help="Input sequences (.qza/.fna)")
     input_group.add_argument("--feature-table", metavar="PATH", help="Input table (.qza/.biom)")
-    input_group.add_argument("--classifier-qza", metavar="PATH", help="Custom classifier path")
+    input_group.add_argument("--classifier-qza", metavar="PATH", help="Custom classifier path (overrides --classifier-preset)")
+    input_group.add_argument(
+        "--classifier-preset",
+        default="v4",
+        choices=["v4", "full-length", "v3-v4", "v1-v3"],
+        help="Greengenes2 2024.09 classifier preset (default: v4)",
+    )
 
     params_group = parser.add_argument_group("parameters")
     params_group.add_argument("--max-nsti", type=float, default=1.7)

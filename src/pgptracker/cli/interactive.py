@@ -14,7 +14,7 @@ from pgptracker.stage1_processing.pipeline_st1 import run_pipeline
 from pgptracker.cli.subcommands import (export_command, place_seqs_command,
     hsp_command, metagenome_command, classify_command, merge_command,
     unstratify_pgpt_command, stratify_pgpt_command, clr_command, analysis_command,
-    validate_command)
+    validate_command, fetch_command)
 from pgptracker.utils.env_manager import detect_available_cores, detect_available_memory
 
 # --- Input Helper Functions ---
@@ -144,6 +144,7 @@ def _prompt_process() -> argparse.Namespace:
         args.feature_table = _ask_path("feature_table.biom path")
     
     args.classifier_qza = _ask_path("Custom classifier.qza path (optional, press Enter to use default)", must_exist=True, optional=True)
+    args.classifier_preset = "v4"
 
     # 2. Parameters
     print("\n[2/4] Parameters")
@@ -228,6 +229,7 @@ def _prompt_classify() -> argparse.Namespace:
     args.output = _ask_path("Output directory (press Enter for default)", must_exist=False, optional=True)
     args.threads = _display_and_ask_resources()
     args.classifier_qza = _ask_path("Custom classifier.qza path (optional, press Enter for default)", must_exist=True, optional=True)
+    args.classifier_preset = "v4"
     return args
 
 def _prompt_merge() -> argparse.Namespace:
@@ -417,6 +419,49 @@ def _prompt_validate() -> argparse.Namespace:
     args.strict = _ask_yes_no("Enable strict mode (fail on objective errors)?", default=False)
     return args
 
+
+def _prompt_fetch() -> argparse.Namespace:
+    """Prompts for 'fetch' command (Public BioProject / Local FASTQ Fetch & Audit)."""
+    print("\n=== FETCH: Public BioProject / Local FASTQ Fetch & Audit ===\n")
+    args = argparse.Namespace()
+    mode = _ask_choice(
+        "Data source:",
+        choices=["bioproject", "local_dir"],
+        default="bioproject",
+    )
+    if mode == "bioproject":
+        args.bioproject = _ask_string("BioProject/Study accession (e.g., PRJNA123456)")
+        args.local_dir = None
+        args.download = _ask_yes_no("Download FASTQ files now? (No = safe dry-run audit)", default=False)
+        args.dry_run = not args.download
+        args.assay = _ask_choice("Assay filter:", choices=["all", "16S", "WGS"], default="all")
+        args.layout = _ask_choice("Layout filter:", choices=["all", "PAIRED", "SINGLE"], default="all")
+        max_raw = input("  Max samples to include (optional, press Enter for all): ").strip()
+        args.max_samples = int(max_raw) if max_raw.isdigit() else None
+        inc_raw = input("  Include regex (optional, press Enter to skip): ").strip()
+        args.include_regex = inc_raw or None
+        exc_raw = input("  Exclude regex (optional, press Enter to skip): ").strip()
+        args.exclude_regex = exc_raw or None
+        args.skip_md5 = False
+        args.no_cache = _ask_yes_no("Bypass local .fetch_cache?", default=False)
+        args.api_key = None
+    else:
+        args.bioproject = None
+        args.local_dir = _ask_path("Path to local FASTQ directory", must_exist=True, optional=False)
+        args.download = False
+        args.dry_run = True
+        args.assay = "all"
+        args.layout = "all"
+        args.max_samples = None
+        args.include_regex = None
+        args.exclude_regex = None
+        args.skip_md5 = False
+        args.no_cache = False
+        args.api_key = None
+
+    args.output = _ask_path("Output directory (press Enter for default)", must_exist=False, optional=True)
+    return args
+
 # --- Main Interactive Loop ---
 
 def run_interactive_mode() -> int:
@@ -442,6 +487,7 @@ def run_interactive_mode() -> int:
         '11': ('clr', 'Manual CLR Normalization', _prompt_clr, clr_command),
         # Utilities
         '12': ('validate', 'Validate input files & metadata (QC)', _prompt_validate, validate_command),
+        '13': ('fetch', 'Fetch/audit BioProject or scan local FASTQs', _prompt_fetch, fetch_command),
     }
     
     try:
@@ -459,7 +505,7 @@ def run_interactive_mode() -> int:
              print(f"  [{key}] {description}")
 
         print("\n [Utilities]")
-        for key in ['12']:
+        for key in ['12', '13']:
              cmd_name, description, _, _ = SUBCOMMANDS[key]
              print(f"  [{key}] {description}")
              
@@ -469,7 +515,7 @@ def run_interactive_mode() -> int:
         
         # Get user choice
         while True:
-            choice = input("\nSelect a command [1-12, q]: ").strip().lower()
+            choice = input("\nSelect a command [1-13, q]: ").strip().lower()
             
             if choice == 'q':
                 print("Exiting PGPTracker Interactive Mode.")
@@ -479,7 +525,7 @@ def run_interactive_mode() -> int:
                 cmd_name, description, prompt_func, handler_func = SUBCOMMANDS[choice]
                 break
             
-            print("  Invalid choice. Please select a number 1-12 or 'q' to quit.")
+            print("  Invalid choice. Please select a number 1-13 or 'q' to quit.")
         
         # Collect arguments for selected subcommand
         args = prompt_func()

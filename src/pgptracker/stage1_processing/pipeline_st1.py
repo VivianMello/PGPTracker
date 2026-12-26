@@ -103,13 +103,14 @@ def run_pipeline(args: argparse.Namespace) -> int:
     print("\nStep 6/9: Classifying taxonomy...")
     try:
         taxonomy_path = classify_taxonomy(
-            rep_seqs_path=inputs['sequences'],    
-            seq_format=inputs['seq_format'],     
-            classifier_qza_path=Path(args.classifier_qza) if args.classifier_qza else None, 
+            rep_seqs_path=inputs['sequences'],
+            seq_format=inputs['seq_format'],
+            classifier_qza_path=Path(args.classifier_qza) if args.classifier_qza else None,
             output_dir=inputs['output'],
-            threads=threads
+            threads=threads,
+            classifier_preset=getattr(args, "classifier_preset", "v4"),
         )
-    except (FileNotFoundError, RuntimeError, subprocess.CalledProcessError) as e:
+    except (FileNotFoundError, ValueError, RuntimeError, subprocess.CalledProcessError) as e:
         print(f"\n[TAXONOMY ERROR] Classification failed: {e}", file=sys.stderr)
         return 1
 
