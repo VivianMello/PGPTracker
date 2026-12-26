@@ -17,8 +17,35 @@ from pgptracker.utils.validator import validate_output_file as _validate_output
 import polars as pl
 import gzip
 import gc # For explicit memory management
+import logging
 # No longer importing find_asv_column, logic is in main function
 from pgptracker.utils.profiling_tools.profiler import profile_memory
+
+logger = logging.getLogger(__name__)
+
+ASV_ID_CANDIDATES: List[str] = [
+    'ASV_ID', '#ASV_ID', 'feature-id', '#OTU ID', '#OTU/ASV_ID', 'Feature ID', 'sequence', 'normalized'
+]
+
+
+def _count_leading_comment_rows(path: Path) -> int:
+    """
+    Counts leading '#' comment lines in a TSV file (e.g., BIOM's
+    '# Constructed from biom file') without swallowing a header line
+    that starts with '#' (e.g., '#OTU ID\\tS1\\tS2') or a plain TSV header.
+    """
+    opener = gzip.open if path.suffix == ".gz" else open
+    skip_rows = 0
+    with opener(path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.startswith("#"):
+                break
+            if "\t" in line:
+                first_col = line.split("\t", 1)[0].strip()
+                if first_col in ASV_ID_CANDIDATES:
+                    break
+            skip_rows += 1
+    return skip_rows
 
 @profile_memory
 def _filter_by_nsti_polars(
@@ -241,8 +268,13 @@ def run_metagenome_pipeline(
     print("     -> Loading tables with Polars (Lazy)...")
     # 3. Load Data (Lazy)
     # Use 'try_parse_dates=False' for performance and to avoid schema errors
+    table_skip_rows = _count_leading_comment_rows(table_path_to_load)
     lf_table = pl.scan_csv(
-        table_path_to_load, separator='\t', skip_rows=1, comment_prefix=None, try_parse_dates=False
+        table_path_to_load,
+        separator='\t',
+        skip_rows=table_skip_rows,
+        comment_prefix=None,
+        try_parse_dates=False,
     )
     lf_marker = pl.scan_csv(
         marker_path, separator='\t', comment_prefix='#', try_parse_dates=False
@@ -257,9 +289,6 @@ def run_metagenome_pipeline(
     marker_schema = lf_marker.collect_schema()
     func_schema = lf_func.collect_schema()
 
-    ASV_ID_CANDIDATES: List[str] = ['ASV_ID', '#ASV_ID', 'feature-id', 
-                                    '#OTU ID', 'sequence', 'normalized']
-    
     id_cols = []
     # Create a list of tuples (schema, file_description) to loop over
     schema_info = [
@@ -331,6 +360,20 @@ def run_metagenome_pipeline(
     # CRITICAL: Collect the normalized table ONCE to prevent re-computation.
     # This materializes the result of the normalization plan.
     df_norm = lf_norm_plan.collect(engine="streaming")
+
+    # Alert when marker_copies == 0 produces inf/NaN normalized abundances
+    if sample_cols and df_norm.height > 0:
+        non_finite_mask = pl.any_horizontal(
+            [pl.col(s).is_infinite() | pl.col(s).is_nan() for s in sample_cols]
+        )
+        n_non_finite = int(df_norm.select(non_finite_mask.sum()).item() or 0)
+        if n_non_finite > 0:
+            msg = (
+                f"Detected {n_non_finite} ASV(s) with inf/NaN normalized abundances "
+                f"caused by marker_copies == 0."
+            )
+            logger.warning(msg)
+            print(f"     -> [Warning] {msg}")
     
     # Free memory from large lazy dependencies (Rule 10)
     del lf_table_common, lf_marker_common, lf_norm_plan, common_asvs_lf

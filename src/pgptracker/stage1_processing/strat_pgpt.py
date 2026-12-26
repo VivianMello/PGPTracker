@@ -201,6 +201,7 @@ def collapse_ko_to_pgpt_by_asv(
             ko_predicted,
             separator='\t',
             has_header=True,
+            comment_prefix='#',
             try_parse_dates=False,
         )
     elif isinstance(ko_predicted, pl.DataFrame):

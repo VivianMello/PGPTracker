@@ -278,3 +278,61 @@ def test_run_metagenome_pipeline_integration(
     assert_frame_equal(df_unstrat.fill_nan(None), 
                        expected_unstrat_df.fill_nan(None), 
                        check_dtypes=False)
+
+
+def test_run_metagenome_pipeline_plain_tsv_without_comment_header(
+    tmp_path, mock_lf_table, mock_lf_marker, mock_lf_func
+):
+    """Ensures a plain .tsv without a leading '#' comment line does not lose its header."""
+    output_dir = tmp_path / "out_plain"
+    table_path = tmp_path / "plain_table.tsv"
+    marker_path = tmp_path / "marker.tsv.gz"
+    ko_path = tmp_path / "ko.tsv.gz"
+
+    # Plain TSV: first line is header (ASV_ID\tSampleA\tSampleB), NO '#' comment
+    mock_lf_table.collect().write_csv(table_path, separator="\t")
+    with gzip.open(marker_path, "wb") as f:
+        mock_lf_marker.collect().write_csv(f, separator="\t")
+    with gzip.open(ko_path, "wb") as f:
+        mock_lf_func.collect().write_csv(f, separator="\t")
+
+    result_paths = run_metagenome_pipeline(
+        table_path=table_path,
+        marker_path=marker_path,
+        ko_predicted_path=ko_path,
+        output_dir=output_dir,
+        max_nsti=2.0,
+    )
+
+    df_norm = pl.read_csv(result_paths["seqtab_norm"], separator="\t").sort("normalized")
+    assert df_norm["normalized"].to_list() == ["ASV1", "ASV2", "ASV3"]
+    assert df_norm.filter(pl.col("normalized") == "ASV1")["SampleA"].item() == pytest.approx(50.0)
+
+
+def test_run_metagenome_pipeline_logs_warning_on_zero_marker_copies(
+    tmp_path, mock_lf_table, mock_lf_marker, mock_lf_func, caplog
+):
+    """Verifies a warning is logged when marker_copies == 0 generates inf/NaN."""
+    import logging
+
+    output_dir = tmp_path / "out_warn"
+    table_path = tmp_path / "table.tsv"
+    marker_path = tmp_path / "marker.tsv.gz"
+    ko_path = tmp_path / "ko.tsv.gz"
+
+    mock_lf_table.collect().write_csv(table_path, separator="\t")
+    with gzip.open(marker_path, "wb") as f:
+        mock_lf_marker.collect().write_csv(f, separator="\t")
+    with gzip.open(ko_path, "wb") as f:
+        mock_lf_func.collect().write_csv(f, separator="\t")
+
+    with caplog.at_level(logging.WARNING, logger="pgptracker.stage1_processing.gen_ko_abun"):
+        run_metagenome_pipeline(
+            table_path=table_path,
+            marker_path=marker_path,
+            ko_predicted_path=ko_path,
+            output_dir=output_dir,
+            max_nsti=2.0,
+        )
+
+    assert any("marker_copies == 0" in rec.message for rec in caplog.records)

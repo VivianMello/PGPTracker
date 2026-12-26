@@ -211,6 +211,25 @@ class TestCollapseKoToPgptByAsv:
         pl_testing.assert_frame_equal(res_default, expected, check_dtypes=False)
         pl_testing.assert_frame_equal(res_small_chunks, expected, check_dtypes=False)
 
+    def test_collapse_ko_to_pgpt_by_asv_skips_hash_comments(self, tmp_path, ftable_mock, ko_mock, pathways_mock, tax_level):
+        """Verifies collapse_ko_to_pgpt_by_asv ignores '#' comment lines in KO_predicted files."""
+        _, tax_map, _ = prepare_asv_abundances(
+            ftable_mock, tax_level, ["Sample_1", "Sample_2"], keep_unclassified=True
+        )
+        ko_path = tmp_path / "KO_predicted_commented.tsv"
+        with open(ko_path, "w", encoding="utf-8") as fh:
+            fh.write("# PICRUSt2 KO predictions header comment\n")
+            ko_mock.write_csv(fh, separator="\t")
+
+        res_from_df = collapse_ko_to_pgpt_by_asv(
+            ko_mock, tax_map, pathways_mock, tax_level, "Lv3"
+        ).sort(["ASV_ID", "Lv3"])
+        res_from_file = collapse_ko_to_pgpt_by_asv(
+            ko_path, tax_map, pathways_mock, tax_level, "Lv3"
+        ).sort(["ASV_ID", "Lv3"])
+
+        pl_testing.assert_frame_equal(res_from_file, res_from_df, check_dtypes=False)
+
 
 # --- Mandatory Mathematical Correctness & Invariant Tests ---
 
