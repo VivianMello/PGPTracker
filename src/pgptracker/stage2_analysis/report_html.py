@@ -15,11 +15,104 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import polars as pl
 
 logger = logging.getLogger(__name__)
+
+_PROFILING_FIELDS: Tuple[Tuple[str, str], ...] = (
+    ("total_functions", "Profiled Functions"),
+    ("total_duration", "Total Duration (s)"),
+    ("max_peak_mb", "Peak RAM (MB)"),
+    ("os_high_water_mark_mb", "OS High-Water Mark (MB)"),
+    ("host_cpu_cores", "Host Logical CPUs"),
+    ("host_ram_gb", "Host Total RAM (GB)"),
+    ("recommended_ram_gb", "Recommended RAM (GB)"),
+)
+_INT_PROFILING_KEYS = frozenset(
+    {"total_functions", "host_cpu_cores", "min_ram_gb", "recommended_ram_gb"}
+)
+_ALPHA_PREFERRED_STEMS: Tuple[str, ...] = (
+    "alpha_observed_features",
+    "alpha_shannon",
+    "alpha_pielou_e",
+    "alpha_simpson",
+    "pca_biplot",
+    "tsne_plot",
+)
+
+_REPORT_CSS = """
+  :root {
+    --bg: #f7f9fc; --card: #ffffff; --ink: #1b2430;
+    --muted: #5c6b7a; --accent: #1d6f5c; --border: #dfe6ee;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--ink); line-height: 1.5;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  header {
+    background: var(--card); border: 1px solid var(--border);
+    border-left: 6px solid var(--accent); border-radius: 8px;
+    padding: 20px 24px; margin-bottom: 20px;
+  }
+  header h1 { margin: 0 0 6px 0; font-size: 1.6rem; }
+  header p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px; margin-bottom: 24px;
+  }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .kpi-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .kpi-value { font-size: 1.3rem; font-weight: 700; color: var(--accent); margin-top: 4px; word-break: break-word; }
+  section {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 8px; padding: 20px 24px; margin-bottom: 20px;
+  }
+  h2 { margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 8px; font-size: 1.25rem; }
+  h3 { font-size: 1.02rem; margin-top: 18px; color: var(--ink); }
+  .muted { color: var(--muted); font-size: 0.9rem; }
+  .table-wrap { overflow-x: auto; margin: 10px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.88rem; }
+  th, td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+  thead th { background: #eef3f7; font-weight: 600; }
+  tbody tr:nth-child(even) { background: #fafcfe; }
+  .kv-table th { width: 260px; background: #eef3f7; }
+  .code-box {
+    background: #101820; color: #e6edf3; padding: 12px 14px;
+    border-radius: 6px; overflow-x: auto; font-size: 0.84rem;
+  }
+  .fig-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; margin-top: 12px; }
+  .fig-card { margin: 0; border: 1px solid var(--border); border-radius: 6px; padding: 10px; background: #fff; }
+  .fig-card img { width: 100%; height: auto; display: block; }
+  .fig-card figcaption { margin-top: 8px; font-size: 0.85rem; color: var(--muted); text-align: center; }
+  footer { text-align: center; color: var(--muted); font-size: 0.82rem; margin-top: 24px; }
+""".strip()
+
+
+def _safe_read_tsv(path: Path, label: str) -> Optional[pl.DataFrame]:
+    """Read a TSV file if present, logging a warning and returning None on failure."""
+    if not path.exists():
+        return None
+    try:
+        return pl.read_csv(path, separator="\t")
+    except Exception as exc:
+        logger.warning("Could not read %s (%s): %s", label, path, exc)
+        return None
+
+
+def _format_profiling_value(key: str, value: Any) -> str:
+    """Format profiling metric values cleanly, keeping integer counters as ints."""
+    if key in _INT_PROFILING_KEYS:
+        return str(int(round(float(value))))
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f"{value:.2f}"
+    return str(value)
 
 
 def _encode_image_base64(img_path: Path) -> Optional[str]:
@@ -110,12 +203,18 @@ def _render_figure_grid(figures: Sequence[Path]) -> str:
 
 
 def _collect_profiling_info(profiling_summary: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """Collect active psutil/MemoryProfiler summary if available."""
+    """
+    Collect active psutil/MemoryProfiler summary if available.
+
+    Uses non-overlapping duration accounting so calling report generation before
+    ``run_stage2_pipeline`` exits never double-counts nested parent/child calls.
+    """
     if profiling_summary is not None:
         return profiling_summary
     try:
         from pgptracker.utils.profiling_tools.profiler import (
             MemoryProfiler,
+            compute_non_overlapping_duration,
             get_profiling_summary,
         )
         from pgptracker.utils.profiling_tools.profile_reporter import format_pretty_report
@@ -123,10 +222,12 @@ def _collect_profiling_info(profiling_summary: Optional[Dict[str, Any]] = None) 
         profiles = MemoryProfiler.get_profiles()
         if not profiles:
             return None
-        summary = get_profiling_summary()
+        summary = dict(get_profiling_summary())
+        summary["total_duration"] = round(compute_non_overlapping_duration(profiles), 2)
         summary["pretty_text"] = format_pretty_report()
         return summary
-    except Exception:
+    except Exception as exc:
+        logger.debug("Profiling summary unavailable for Stage 2 report: %s", exc)
         return None
 
 
@@ -164,67 +265,37 @@ def generate_stage2_html_report(
     if n_samples is None or n_features is None:
         clr_candidates = sorted(norm_dir.glob("clr_wide_N_D*.tsv")) if norm_dir.exists() else []
         if clr_candidates:
-            try:
-                df_clr_head = pl.read_csv(clr_candidates[0], separator="\t")
+            df_clr_head = _safe_read_tsv(clr_candidates[0], "CLR table")
+            if df_clr_head is not None:
                 if n_samples is None:
                     n_samples = df_clr_head.height
                 if n_features is None:
                     n_features = max(0, len(df_clr_head.columns) - 1)
-            except Exception as exc:
-                logger.warning(f"Could not infer dimensions from {clr_candidates[0]}: {exc}")
 
-    # Load tables if present
-    alpha_df: Optional[pl.DataFrame] = None
-    alpha_path = div_dir / "alpha_diversity.tsv"
-    if alpha_path.exists():
-        try:
-            alpha_df = pl.read_csv(alpha_path, separator="\t")
-        except Exception as exc:
-            logger.warning(f"Could not read alpha diversity table: {exc}")
+    alpha_df = _safe_read_tsv(div_dir / "alpha_diversity.tsv", "alpha diversity table")
 
     permanova_text = ""
     perm_path = div_dir / "permanova_results.txt"
     if perm_path.exists():
         permanova_text = perm_path.read_text(encoding="utf-8", errors="replace").strip()
 
-    stats_df: Optional[pl.DataFrame] = None
+    stats_df = _safe_read_tsv(
+        stats_dir / "differential_abundance_results.tsv",
+        "differential abundance table",
+    )
     n_sig = 0
-    stats_path = stats_dir / "differential_abundance_results.tsv"
-    if stats_path.exists():
-        try:
-            stats_df = pl.read_csv(stats_path, separator="\t")
-            if "q_value" in stats_df.columns:
-                n_sig = stats_df.filter(pl.col("q_value") < 0.05).height
-                stats_df = stats_df.sort("q_value")
-        except Exception as exc:
-            logger.warning(f"Could not read differential abundance table: {exc}")
+    if stats_df is not None and "q_value" in stats_df.columns:
+        n_sig = stats_df.filter(pl.col("q_value") < 0.05).height
+        stats_df = stats_df.sort("q_value", nulls_last=True)
 
-    rf_df: Optional[pl.DataFrame] = None
-    rf_path = ml_dir / "random_forest_importance.tsv"
-    if rf_path.exists():
-        try:
-            rf_df = pl.read_csv(rf_path, separator="\t")
-        except Exception as exc:
-            logger.warning(f"Could not read RF importance table: {exc}")
-
-    lasso_df: Optional[pl.DataFrame] = None
-    lasso_path = ml_dir / "lasso_coefficients.tsv"
-    if lasso_path.exists():
-        try:
-            lasso_df = pl.read_csv(lasso_path, separator="\t")
-        except Exception as exc:
-            logger.warning(f"Could not read Lasso table: {exc}")
-
-    boruta_df: Optional[pl.DataFrame] = None
-    boruta_confirmed = 0
-    boruta_path = ml_dir / "boruta_selection.tsv"
-    if boruta_path.exists():
-        try:
-            boruta_df = pl.read_csv(boruta_path, separator="\t")
-            if "Decision" in boruta_df.columns:
-                boruta_confirmed = boruta_df.filter(pl.col("Decision") == "Confirmed").height
-        except Exception as exc:
-            logger.warning(f"Could not read Boruta table: {exc}")
+    rf_df = _safe_read_tsv(ml_dir / "random_forest_importance.tsv", "RF importance table")
+    lasso_df = _safe_read_tsv(ml_dir / "lasso_coefficients.tsv", "Lasso table")
+    boruta_df = _safe_read_tsv(ml_dir / "boruta_selection.tsv", "Boruta table")
+    boruta_confirmed = (
+        boruta_df.filter(pl.col("Decision") == "Confirmed").height
+        if boruta_df is not None and "Decision" in boruta_df.columns
+        else 0
+    )
 
     cv_summary: Optional[Dict[str, Any]] = None
     cv_path = ml_dir / "supervised_cv_summary.json"
@@ -232,7 +303,7 @@ def generate_stage2_html_report(
         try:
             cv_summary = json.loads(cv_path.read_text(encoding="utf-8"))
         except Exception as exc:
-            logger.warning(f"Could not read supervised CV summary: {exc}")
+            logger.warning("Could not read supervised CV summary (%s): %s", cv_path, exc)
 
     prof_info = _collect_profiling_info(profiling_summary)
 
@@ -247,7 +318,7 @@ def generate_stage2_html_report(
     if boruta_df is not None:
         kpis.append(("Boruta Confirmed", str(boruta_confirmed)))
     if prof_info and "max_peak_mb" in prof_info:
-        kpis.append(("Peak RAM (psutil)", f"{prof_info['max_peak_mb']:.1f} MB"))
+        kpis.append(("Peak RAM (psutil)", f"{float(prof_info['max_peak_mb']):.1f} MB"))
 
     kpi_html = "".join(
         "<div class='kpi'>"
@@ -258,33 +329,27 @@ def generate_stage2_html_report(
     )
 
     # Figures per section
-    div_figs = _find_figures(div_dir, ["alpha_diversity", "pca_biplot", "tsne_plot"])
+    div_figs = _find_figures(div_dir, _ALPHA_PREFERRED_STEMS)
     stats_figs = _find_figures(stats_dir, ["volcano_plot", "heatmap_significant"])
     ml_figs = _find_figures(ml_dir, ["rf_importance", "lasso_importance", "heatmap_ml_top20"])
 
     # Build optional profiling section
     profiling_section = ""
     if prof_info:
-        prof_rows = []
-        for k, label in (
-            ("total_functions", "Profiled Functions"),
-            ("total_duration", "Total Duration (s)"),
-            ("max_peak_mb", "Peak RAM (MB)"),
-            ("os_high_water_mark_mb", "OS High-Water Mark (MB)"),
-            ("host_cpu_cores", "Host Logical CPUs"),
-            ("host_ram_gb", "Host Total RAM (GB)"),
-            ("recommended_ram_gb", "Recommended RAM (GB)"),
-        ):
-            if k in prof_info and prof_info[k] is not None:
-                v = prof_info[k]
-                v_str = f"{v:.2f}" if isinstance(v, float) else str(v)
-                prof_rows.append(f"<tr><th>{html.escape(label)}</th><td>{html.escape(v_str)}</td></tr>")
-        pretty_block = ""
-        if prof_info.get("pretty_text"):
-            pretty_block = f"<pre class='code-box'>{html.escape(str(prof_info['pretty_text']))}</pre>"
+        prof_rows = [
+            f"<tr><th>{html.escape(label)}</th>"
+            f"<td>{html.escape(_format_profiling_value(k, prof_info[k]))}</td></tr>"
+            for k, label in _PROFILING_FIELDS
+            if k in prof_info and prof_info[k] is not None
+        ]
+        pretty_block = (
+            f"<pre class='code-box'>{html.escape(str(prof_info['pretty_text']))}</pre>"
+            if prof_info.get("pretty_text")
+            else ""
+        )
         profiling_section = (
             "<section id='profiling'>"
-            "<h2>5. Resource &amp; Memory Profiling (psutil)</h2>"
+            "<h2>4. Resource &amp; Memory Profiling (psutil)</h2>"
             f"<div class='table-wrap'><table class='kv-table'><tbody>{''.join(prof_rows)}</tbody></table></div>"
             f"{pretty_block}"
             "</section>"
@@ -293,8 +358,10 @@ def generate_stage2_html_report(
     # Build ML sub-blocks
     ml_blocks: List[str] = []
     if cv_summary:
-        cv_pretty = json.dumps(cv_summary, indent=2)
-        ml_blocks.append(f"<h3>Supervised Nested-CV Summary</h3><pre class='code-box'>{html.escape(cv_pretty)}</pre>")
+        ml_blocks.append(
+            f"<h3>Supervised Nested-CV Summary</h3>"
+            f"<pre class='code-box'>{html.escape(json.dumps(cv_summary, indent=2))}</pre>"
+        )
     if rf_df is not None:
         ml_blocks.append(f"<h3>Random Forest Top Features</h3>{_df_to_html_table(rf_df, max_rows=20)}")
     if lasso_df is not None:
@@ -317,87 +384,7 @@ def generate_stage2_html_report(
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PGPTracker Stage 2 Analysis Report</title>
 <style>
-  :root {{
-    --bg: #f7f9fc;
-    --card: #ffffff;
-    --ink: #1b2430;
-    --muted: #5c6b7a;
-    --accent: #1d6f5c;
-    --border: #dfe6ee;
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0;
-    padding: 24px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    background: var(--bg);
-    color: var(--ink);
-    line-height: 1.5;
-  }}
-  header {{
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-left: 6px solid var(--accent);
-    border-radius: 8px;
-    padding: 20px 24px;
-    margin-bottom: 20px;
-  }}
-  header h1 {{ margin: 0 0 6px 0; font-size: 1.6rem; }}
-  header p {{ margin: 0; color: var(--muted); font-size: 0.92rem; }}
-  .kpi-grid {{
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-    gap: 12px;
-    margin-bottom: 24px;
-  }}
-  .kpi {{
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 14px 16px;
-  }}
-  .kpi-label {{ font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
-  .kpi-value {{ font-size: 1.3rem; font-weight: 700; color: var(--accent); margin-top: 4px; word-break: break-word; }}
-  section {{
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 20px 24px;
-    margin-bottom: 20px;
-  }}
-  h2 {{ margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 8px; font-size: 1.25rem; }}
-  h3 {{ font-size: 1.02rem; margin-top: 18px; color: var(--ink); }}
-  .muted {{ color: var(--muted); font-size: 0.9rem; }}
-  .table-wrap {{ overflow-x: auto; margin: 10px 0; }}
-  table {{ border-collapse: collapse; width: 100%; font-size: 0.88rem; }}
-  th, td {{ border: 1px solid var(--border); padding: 6px 10px; text-align: left; }}
-  thead th {{ background: #eef3f7; font-weight: 600; }}
-  tbody tr:nth-child(even) {{ background: #fafcfe; }}
-  .kv-table th {{ width: 260px; background: #eef3f7; }}
-  .code-box {{
-    background: #101820;
-    color: #e6edf3;
-    padding: 12px 14px;
-    border-radius: 6px;
-    overflow-x: auto;
-    font-size: 0.84rem;
-  }}
-  .fig-grid {{
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-    gap: 16px;
-    margin-top: 12px;
-  }}
-  .fig-card {{
-    margin: 0;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 10px;
-    background: #fff;
-  }}
-  .fig-card img {{ width: 100%; height: auto; display: block; }}
-  .fig-card figcaption {{ margin-top: 8px; font-size: 0.85rem; color: var(--muted); text-align: center; }}
-  footer {{ text-align: center; color: var(--muted); font-size: 0.82rem; margin-top: 24px; }}
+{_REPORT_CSS}
 </style>
 </head>
 <body>
@@ -437,7 +424,7 @@ def generate_stage2_html_report(
 </html>
 """
     report_path.write_text(html_doc, encoding="utf-8")
-    logger.info(f"Offline Stage 2 HTML report saved to: {report_path}")
+    logger.info("Offline Stage 2 HTML report saved to: %s", report_path)
     return report_path
 
 
@@ -482,9 +469,8 @@ def export_multiqc_tables(
 
     exported: List[Path] = []
 
-    alpha_path = output_dir / "diversity" / "alpha_diversity.tsv"
-    if alpha_path.exists():
-        df_alpha = pl.read_csv(alpha_path, separator="\t")
+    df_alpha = _safe_read_tsv(output_dir / "diversity" / "alpha_diversity.tsv", "alpha diversity table")
+    if df_alpha is not None:
         exported.append(
             _write_mqc_tsv(
                 df_alpha,
@@ -495,11 +481,13 @@ def export_multiqc_tables(
             )
         )
 
-    stats_path = output_dir / "statistics" / "differential_abundance_results.tsv"
-    if stats_path.exists():
-        df_stats = pl.read_csv(stats_path, separator="\t")
+    df_stats = _safe_read_tsv(
+        output_dir / "statistics" / "differential_abundance_results.tsv",
+        "differential abundance table",
+    )
+    if df_stats is not None:
         if "q_value" in df_stats.columns:
-            df_stats = df_stats.sort("q_value").head(100)
+            df_stats = df_stats.sort("q_value", nulls_last=True).head(100)
         exported.append(
             _write_mqc_tsv(
                 df_stats,
@@ -510,12 +498,14 @@ def export_multiqc_tables(
             )
         )
 
-    rf_path = output_dir / "machine_learning" / "random_forest_importance.tsv"
-    if rf_path.exists():
-        df_rf = pl.read_csv(rf_path, separator="\t").head(100)
+    df_rf = _safe_read_tsv(
+        output_dir / "machine_learning" / "random_forest_importance.tsv",
+        "RF importance table",
+    )
+    if df_rf is not None:
         exported.append(
             _write_mqc_tsv(
-                df_rf,
+                df_rf.head(100),
                 mqc_dir / "pgptracker_rf_importance_mqc.tsv",
                 section_id="pgptracker_rf_importance",
                 section_name="PGPTracker Random Forest Importance",
@@ -525,37 +515,18 @@ def export_multiqc_tables(
 
     prof_info = _collect_profiling_info(profiling_summary)
     if prof_info:
-        prof_df = pl.DataFrame(
-            {
-                "Metric": [
-                    k
-                    for k in (
-                        "total_functions",
-                        "total_duration",
-                        "max_peak_mb",
-                        "os_high_water_mark_mb",
-                        "host_cpu_cores",
-                        "host_ram_gb",
-                        "recommended_ram_gb",
-                    )
-                    if k in prof_info and prof_info[k] is not None
-                ],
-                "Value": [
-                    float(prof_info[k])
-                    for k in (
-                        "total_functions",
-                        "total_duration",
-                        "max_peak_mb",
-                        "os_high_water_mark_mb",
-                        "host_cpu_cores",
-                        "host_ram_gb",
-                        "recommended_ram_gb",
-                    )
-                    if k in prof_info and prof_info[k] is not None
-                ],
-            }
-        )
-        if not prof_df.is_empty():
+        prof_metrics = [
+            (k, _format_profiling_value(k, prof_info[k]))
+            for k, _ in _PROFILING_FIELDS
+            if k in prof_info and prof_info[k] is not None
+        ]
+        if prof_metrics:
+            prof_df = pl.DataFrame(
+                {
+                    "Metric": [k for k, _ in prof_metrics],
+                    "Value": [v for _, v in prof_metrics],
+                }
+            )
             exported.append(
                 _write_mqc_tsv(
                     prof_df,
@@ -566,5 +537,5 @@ def export_multiqc_tables(
                 )
             )
 
-    logger.info(f"Exported {len(exported)} MultiQC custom-content table(s) to: {mqc_dir}")
+    logger.info("Exported %d MultiQC custom-content table(s) to: %s", len(exported), mqc_dir)
     return exported

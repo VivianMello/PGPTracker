@@ -110,3 +110,127 @@ def test_export_multiqc_tables(tmp_path):
         assert "# section_name:" in txt
         assert "# format: 'tsv'" in txt
         assert "# plot_type: 'table'" in txt
+
+
+def test_report_html_mid_run_profiling_duration_no_double_counting(tmp_path):
+    """
+    Calling report generation / MultiQC export inside an active outer @profile_memory
+    scope (before run_stage2_pipeline exits) must NOT double-count nested child durations.
+    """
+    import time
+    import pytest
+    from pgptracker.utils.profiling_tools.profile_config import ProfilerConfig, set_config
+    from pgptracker.utils.profiling_tools.profiler import MemoryProfiler, profile_memory
+    from pgptracker.stage2_analysis.report_html import _collect_profiling_info
+
+    _populate_mock_stage2_dir(tmp_path)
+
+    MemoryProfiler.disable()
+    MemoryProfiler.clear_profiles()
+    set_config(ProfilerConfig(enabled=True))
+    MemoryProfiler.enable(sample_interval_s=0.02)
+
+    @profile_memory
+    def nested_substep():
+        time.sleep(0.06)
+
+    @profile_memory
+    def step_with_child():
+        nested_substep()
+
+    @profile_memory
+    def step_leaf():
+        time.sleep(0.05)
+
+    captured = {}
+
+    @profile_memory
+    def outer_pipeline():
+        step_with_child()
+        step_leaf()
+        # Called BEFORE outer_pipeline exits (depth=0 not yet recorded)
+        captured["info"] = _collect_profiling_info()
+        captured["report"] = generate_stage2_html_report(tmp_path, group_col="Treatment")
+
+    try:
+        outer_pipeline()
+        profiles = MemoryProfiler.get_profiles()
+        step1_dur = next(p.duration_seconds for p in profiles if p.function_name == "step_with_child")
+        sub_dur = next(p.duration_seconds for p in profiles if p.function_name == "nested_substep")
+        step2_dur = next(p.duration_seconds for p in profiles if p.function_name == "step_leaf")
+
+        expected_no_double = round(step1_dur + step2_dur, 2)
+        double_counted = round(step1_dur + sub_dur + step2_dur, 2)
+
+        assert captured["info"] is not None
+        assert captured["info"]["total_duration"] == pytest.approx(expected_no_double, abs=0.02)
+        assert captured["info"]["total_duration"] < double_counted - 0.02
+        assert captured["report"].exists()
+    finally:
+        MemoryProfiler.disable()
+        MemoryProfiler.clear_profiles()
+        set_config(ProfilerConfig())
+
+
+def test_report_html_q_value_nulls_last_alpha_stems_and_int_cpu_cores(tmp_path):
+    """
+    Verifies:
+    - q_value sorting places null/NaN rows last in both HTML report and MultiQC table.
+    - Alpha plots (alpha_observed_features, alpha_shannon, alpha_pielou_e, alpha_simpson)
+      follow preferred stem order ahead of pca_biplot.
+    - host_cpu_cores is formatted as an integer (e.g. '8', not '8.0') in MultiQC profiling output.
+    """
+    _populate_mock_stage2_dir(tmp_path)
+
+    # Overwrite differential abundance with null and NaN q_values first
+    pl.DataFrame(
+        {
+            "Feature": ["F_null", "F_nan", "F_high", "F_sig"],
+            "p_value": [None, float("nan"), 0.4, 0.001],
+            "q_value": [None, float("nan"), 0.5, 0.004],
+        }
+    ).write_csv(tmp_path / "statistics" / "differential_abundance_results.tsv", separator="\t")
+
+    # Add alpha diversity plots matching visualizations.py filenames
+    for stem in ("alpha_simpson", "alpha_pielou_e", "alpha_shannon", "alpha_observed_features"):
+        _write_dummy_png(tmp_path / "diversity" / f"{stem}.png")
+
+    prof = {
+        "total_functions": 3,
+        "total_duration": 4.25,
+        "max_peak_mb": 120.5,
+        "host_cpu_cores": 8,
+        "host_ram_gb": 16.0,
+        "recommended_ram_gb": 4,
+    }
+
+    report_path = generate_stage2_html_report(tmp_path, group_col="Treatment", profiling_summary=prof)
+    html_text = report_path.read_text(encoding="utf-8")
+
+    # F_sig must appear before F_high, F_nan, and F_null in the statistics table
+    stats_section = html_text.split("id=\"statistics\"")[1].split("</section>")[0]
+    assert stats_section.index("F_sig") < stats_section.index("F_high")
+    assert stats_section.index("F_high") < stats_section.index("F_null")
+
+    # Alpha plots must appear in preferred order ahead of pca_biplot
+    div_section = html_text.split("id=\"diversity\"")[1].split("</section>")[0]
+    order = [
+        div_section.index("alpha_observed_features.png"),
+        div_section.index("alpha_shannon.png"),
+        div_section.index("alpha_pielou_e.png"),
+        div_section.index("alpha_simpson.png"),
+        div_section.index("pca_biplot.png"),
+    ]
+    assert order == sorted(order)
+
+    # MultiQC tables: q_value nulls last AND host_cpu_cores formatted as int
+    files = export_multiqc_tables(tmp_path, profiling_summary=prof)
+    diff_mqc = next(p for p in files if p.name == "pgptracker_diff_abundance_mqc.tsv")
+    diff_lines = [l for l in diff_mqc.read_text(encoding="utf-8").splitlines() if not l.startswith("#")]
+    assert diff_lines[1].startswith("F_sig\t")
+
+    prof_mqc = next(p for p in files if p.name == "pgptracker_profiling_mqc.tsv")
+    prof_lines = prof_mqc.read_text(encoding="utf-8").splitlines()
+    assert "host_cpu_cores\t8" in prof_lines
+    assert "host_cpu_cores\t8.0" not in prof_lines
+    assert "total_functions\t3" in prof_lines

@@ -18,7 +18,7 @@ import math
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import polars as pl
 import psutil
@@ -499,17 +499,79 @@ def _extract_shapes(args: tuple, kwargs: dict) -> str:
     return ", ".join(shapes) if shapes else ""
 
 
+def compute_non_overlapping_duration(profiles: Sequence[Any]) -> float:
+    """
+    Compute total wall-clock duration from completed profiles without summing
+    overlapping parent/child calls.
+
+    Works both after top-level scopes finish (depth == 0 present) and mid-run
+    when invoked inside an active outer scope (e.g. report generation before
+    ``run_stage2_pipeline`` exits).
+    """
+    if not profiles:
+        return 0.0
+
+    has_order_and_depth = all(
+        isinstance(getattr(p, "depth", None), int)
+        and isinstance(getattr(p, "start_order", None), int)
+        and getattr(p, "start_order", 0) > 0
+        for p in profiles
+    )
+    if has_order_and_depth:
+        # Profiles are appended on function exit (post-order): a call `p` is nested
+        # inside a completed ancestor `q` iff `q` exited later with lower depth and
+        # an earlier start_order.
+        min_start_by_depth: Dict[int, int] = {}
+        total = 0.0
+        for p in reversed(profiles):
+            depth = p.depth
+            start_order = p.start_order
+            is_covered = any(
+                anc_start < start_order
+                for anc_depth, anc_start in min_start_by_depth.items()
+                if anc_depth < depth
+            )
+            if not is_covered:
+                dur = getattr(p, "duration_seconds", 0.0)
+                if isinstance(dur, (int, float)):
+                    total += float(dur)
+            prev_min = min_start_by_depth.get(depth)
+            if prev_min is None or start_order < prev_min:
+                min_start_by_depth[depth] = start_order
+        return total
+
+    # Fallback for synthetic/mock profiles without start_order: sum shallowest depth only.
+    valid_depths = [
+        p.depth for p in profiles if isinstance(getattr(p, "depth", None), int)
+    ]
+    if valid_depths:
+        min_depth = min(valid_depths)
+        duration_source = [
+            p for p in profiles
+            if isinstance(getattr(p, "depth", None), int) and p.depth == min_depth
+        ]
+    else:
+        duration_source = list(profiles)
+
+    return sum(
+        float(getattr(p, "duration_seconds", 0.0))
+        if isinstance(getattr(p, "duration_seconds", 0.0), (int, float))
+        else 0.0
+        for p in duration_source
+    )
+
+
 def get_profiling_summary() -> Dict[str, Any]:
     """
     Get summary statistics of all profiled functions.
 
-    Avoids double-counting nested function durations by summing only top-level
-    (`depth == 0`) calls when nesting metadata is available.
+    Avoids double-counting nested function durations both post-run and when
+    called mid-run inside an active outer profiled scope.
 
     Returns:
         Dictionary with summary metrics:
         - total_functions: Number of functions profiled
-        - total_duration: True top-level wall-clock execution time (seconds)
+        - total_duration: True non-overlapping wall-clock execution time (seconds)
         - max_peak_mb: Highest scoped peak RSS across profiled functions (MB)
         - max_peak_gb: Highest scoped peak RSS in GB
         - os_high_water_mark_mb: OS-reported process peak RSS (ru_maxrss, MB)
@@ -535,13 +597,7 @@ def get_profiling_summary() -> Dict[str, Any]:
             'host_cpu_cores': host_cpu_cores,
         }
 
-    # Avoid double-counting nested sub-steps in total wall-clock duration
-    top_level = [
-        p for p in profiles
-        if isinstance(getattr(p, 'depth', None), int) and p.depth == 0
-    ]
-    duration_source = top_level if top_level else profiles
-    total_duration = round(sum(p.duration_seconds for p in duration_source), 2)
+    total_duration = round(compute_non_overlapping_duration(profiles), 2)
 
     max_peak_mb = max(p.peak_mb for p in profiles)
     min_ram_gb, recommended_ram_gb = recommend_system_ram_gb(max_peak_mb)

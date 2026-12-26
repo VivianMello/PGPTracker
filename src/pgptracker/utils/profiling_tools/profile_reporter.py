@@ -16,6 +16,7 @@ from pgptracker.utils.profiling_tools.profile_config import get_config
 from pgptracker.utils.profiling_tools.profiler import (
     FunctionProfile,
     MemoryProfiler,
+    compute_non_overlapping_duration,
     get_profiling_summary,
     recommend_system_ram_gb,
 )
@@ -43,10 +44,8 @@ def _safe_float_attr(obj: Any, attr: str, default: float = 0.0) -> float:
 
 
 def _compute_total_wall_seconds(profiles: Sequence[Any]) -> float:
-    """Compute top-level wall-clock duration without double-counting nested calls."""
-    top_level = [p for p in profiles if _safe_int_attr(p, "depth", -1) == 0]
-    src = top_level if top_level else profiles
-    return sum(_safe_float_attr(p, "duration_seconds", 0.0) for p in src)
+    """Compute non-overlapping wall-clock duration without double-counting nested calls."""
+    return compute_non_overlapping_duration(profiles)
 
 
 def generate_tsv_report(output_path: Path) -> Path:
