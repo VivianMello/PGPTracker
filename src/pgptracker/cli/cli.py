@@ -61,7 +61,7 @@ def setup_command(args: argparse.Namespace) -> int:
     return 0
 
 def gui_command(args: argparse.Namespace) -> int:
-    """Launch Stage 2 GUI."""
+    """Launch Stage 2 GUI (Streamlit)."""
     try:
         from pgptracker.gui import run_app
         run_app(port=args.port)
@@ -70,9 +70,20 @@ def gui_command(args: argparse.Namespace) -> int:
         print(f"Failed to start GUI: {e}")
         return 1
 
+def get_version() -> str:
+    """Return the installed pgptracker version, or 'dev' if not installed."""
+    try:
+        from importlib.metadata import version, PackageNotFoundError
+    except ImportError:  # pragma: no cover
+        return "dev"
+    try:
+        return version("pgptracker")
+    except PackageNotFoundError:
+        return "dev"
+
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pgptracker", description="PGPTracker CLI")
-    parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {get_version()}")
     
     subparsers = parser.add_subparsers(dest="command", required=True)
     
@@ -88,7 +99,8 @@ def create_parser() -> argparse.ArgumentParser:
 
     # GUI
     gui_parser = subparsers.add_parser("gui", help="Launch Data Explorer")
-    gui_parser.add_argument("--port", type=int, default=8050)
+    gui_parser.add_argument("--port", type=int, default=8501,
+                            help="Port for the Streamlit server (default: 8501)")
     gui_parser.set_defaults(func=gui_command)
 
     # Subcommands registration
