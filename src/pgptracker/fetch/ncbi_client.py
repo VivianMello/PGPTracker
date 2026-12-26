@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
+import warnings
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -30,6 +32,9 @@ REGION_HINT_PATTERNS: Dict[str, re.Pattern[str]] = {
     "V1-V3": re.compile(r"\bv1[\s_\-–/]*v?3\b|\b27f\b|\b534r\b", re.IGNORECASE),
 }
 
+# Used when V3-V4 is already detected so 806R in 341F/806R does not trigger a false V4 hint
+_V4_WITHOUT_806R_RE = re.compile(r"(?<!v3-)(?<!v3_)\bv4\b(?!-v5)|\b515f\b", re.IGNORECASE)
+
 
 def extract_region_hints(text: str) -> List[str]:
     """Extract standardized marker/region hints (16S, ITS, 18S, V3-V4, V4, V1-V3) from text."""
@@ -39,10 +44,10 @@ def extract_region_hints(text: str) -> List[str]:
     for label, pattern in REGION_HINT_PATTERNS.items():
         if pattern.search(text):
             found.append(label)
-    # If V3-V4 matched, avoid spurious standalone V4 unless 515F/806R or standalone V4 is present
+    # When V3-V4 is detected (including 341F/806R), keep V4 only if 515F or a standalone V4 token remains
     if "V3-V4" in found and "V4" in found:
         cleaned = REGION_HINT_PATTERNS["V3-V4"].sub(" ", text)
-        if not REGION_HINT_PATTERNS["V4"].search(cleaned):
+        if not _V4_WITHOUT_806R_RE.search(cleaned):
             found.remove("V4")
     return found
 
@@ -123,14 +128,56 @@ class NCBIClient:
 
         raise RuntimeError(f"NCBI E-utilities request failed for {endpoint}") from last_exc
 
-    def esearch(self, db: str, term: str, retmax: int = 500) -> List[str]:
-        """Run esearch and return a list of NCBI numeric IDs."""
-        text = self._request(
-            "esearch.fcgi",
-            {"db": db, "term": term, "retmode": "json", "retmax": retmax},
-        )
-        payload = json.loads(text)
-        return list(payload.get("esearchresult", {}).get("idlist", []))
+    def esearch(
+        self,
+        db: str,
+        term: str,
+        retmax: int = 500,
+        max_total: int = 5000,
+    ) -> List[str]:
+        """Run esearch with retstart pagination until all reported count IDs (up to max_total) are fetched."""
+        all_ids: List[str] = []
+        retstart = 0
+        page_size = max(1, retmax)
+
+        while len(all_ids) < max_total:
+            batch_size = min(page_size, max_total - len(all_ids))
+            text = self._request(
+                "esearch.fcgi",
+                {
+                    "db": db,
+                    "term": term,
+                    "retmode": "json",
+                    "retstart": retstart,
+                    "retmax": batch_size,
+                },
+            )
+            result = json.loads(text).get("esearchresult", {})
+            batch_ids = list(result.get("idlist", []))
+            try:
+                total_count = int(result.get("count", len(batch_ids)))
+            except (TypeError, ValueError):
+                total_count = len(batch_ids)
+
+            if not batch_ids:
+                break
+
+            all_ids.extend(batch_ids)
+            retstart += len(batch_ids)
+
+            if retstart >= total_count:
+                break
+
+            if len(all_ids) >= max_total and total_count > max_total:
+                msg = (
+                    f"NCBI esearch({db!r}) returned count={total_count}, exceeding max_total={max_total}; "
+                    f"truncating to first {max_total} IDs."
+                )
+                warnings.warn(msg, UserWarning, stacklevel=2)
+                print(f"  [WARNING] {msg}", file=sys.stderr)
+                break
+
+        return all_ids
 
     def esummary(self, db: str, ids: Sequence[str]) -> Dict[str, Any]:
         """Run esummary and return the parsed JSON result dictionary."""
@@ -235,8 +282,12 @@ def parse_bioproject_xml(xml_text: str) -> Dict[str, str]:
     except ET.ParseError:
         return info
 
-    title_el = root.find(".//ProjectDescr/Title") or root.find(".//Title")
-    desc_el = root.find(".//ProjectDescr/Description") or root.find(".//Description")
+    title_el = root.find(".//ProjectDescr/Title")
+    if title_el is None:
+        title_el = root.find(".//Title")
+    desc_el = root.find(".//ProjectDescr/Description")
+    if desc_el is None:
+        desc_el = root.find(".//Description")
     if title_el is not None and title_el.text:
         info["title"] = title_el.text.strip()
     if desc_el is not None and desc_el.text:

@@ -638,3 +638,81 @@ def test_cli_classifier_preset_flags_for_process_and_classify():
 
     c_args = parser.parse_args(["classify", "--rep-seqs", "a.qza", "--classifier-preset", "v3-v4"])
     assert c_args.classifier_preset == "v3-v4"
+
+
+# ---------------------------------------------------------------------------
+# 9. Targeted ncbi_client.py Bug Fixes (Pagination, 341F/806R, XML Truthiness)
+# ---------------------------------------------------------------------------
+
+def test_ncbi_esearch_pagination_and_max_total_cap(tmp_path):
+    from pgptracker.fetch.ncbi_client import parse_bioproject_xml
+
+    session = MagicMock()
+    # Page 1: 3 IDs out of count=5; Page 2: remaining 2 IDs
+    session.get.side_effect = [
+        _make_mock_response(text=json.dumps({"esearchresult": {"count": "5", "idlist": ["1", "2", "3"]}})),
+        _make_mock_response(text=json.dumps({"esearchresult": {"count": "5", "idlist": ["4", "5"]}})),
+    ]
+    client = NCBIClient(
+        cache_dir=tmp_path / ".fetch_cache",
+        session=session,
+        sleep_fn=lambda _: None,
+        clock_fn=lambda: 0.0,
+    )
+    ids = client.esearch("biosample", "PRJNA435634[BioProject]", retmax=3, max_total=10)
+    assert ids == ["1", "2", "3", "4", "5"]
+    assert session.get.call_count == 2
+    assert session.get.call_args_list[0].kwargs["params"]["retstart"] == 0
+    assert session.get.call_args_list[1].kwargs["params"]["retstart"] == 3
+
+    # Test max_total cap emits warning when NCBI count exceeds max_total
+    session_cap = MagicMock()
+    session_cap.get.side_effect = [
+        _make_mock_response(text=json.dumps({"esearchresult": {"count": "12", "idlist": ["1", "2", "3"]}})),
+        _make_mock_response(text=json.dumps({"esearchresult": {"count": "12", "idlist": ["4", "5"]}})),
+    ]
+    client_cap = NCBIClient(
+        cache_dir=tmp_path / ".fetch_cache",
+        session=session_cap,
+        sleep_fn=lambda _: None,
+        clock_fn=lambda: 0.0,
+    )
+    with pytest.warns(UserWarning, match="max_total=5"):
+        capped = client_cap.esearch("sra", "PRJNA369551[BioProject]", retmax=3, max_total=5)
+    assert capped == ["1", "2", "3", "4", "5"]
+    assert parse_bioproject_xml is not None
+
+
+def test_extract_region_hints_341f_806r_does_not_keep_spurious_v4():
+    # 341F/806R is a V3-V4 primer pair -> should NOT emit V4
+    assert extract_region_hints("16S rRNA V3-V4 amplicon using 341F and 806R primers") == ["16S", "V3-V4"]
+    assert extract_region_hints("Bacterial 16S 341F/806R") == ["16S", "V3-V4"]
+    # Pure V4 (515F/806R) still detects V4
+    assert extract_region_hints("16S rRNA 515F/806R") == ["16S", "V4"]
+    # Explicit dual V3-V4 + V4 (515F) keeps both
+    assert extract_region_hints("16S V3-V4 (341F/806R) and V4 (515F/806R)") == ["16S", "V3-V4", "V4"]
+
+
+def test_parse_bioproject_xml_uses_explicit_is_not_none():
+    from pgptracker.fetch.ncbi_client import parse_bioproject_xml
+
+    # ProjectDescr/Title and ProjectDescr/Description are childless (falsy in ElementTree!)
+    # while an earlier unrelated <Title> / <Description> exists in the document.
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <RecordSet>
+      <DocumentSummary>
+        <Title>WRONG_FALLBACK_TITLE</Title>
+        <Description>WRONG_FALLBACK_DESC</Description>
+        <Project>
+          <ProjectDescr>
+            <Title>Real BioProject Title</Title>
+            <Description>Real BioProject Description</Description>
+          </ProjectDescr>
+        </Project>
+      </DocumentSummary>
+    </RecordSet>
+    """
+    parsed = parse_bioproject_xml(xml)
+    assert parsed["title"] == "Real BioProject Title"
+    assert parsed["description"] == "Real BioProject Description"
+
