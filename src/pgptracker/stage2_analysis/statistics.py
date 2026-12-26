@@ -2,56 +2,9 @@
 import polars as pl
 import numpy as np
 import scipy.stats as ss
-from typing import List, Optional, Literal, Tuple
+from typing import List, Tuple
 from statsmodels.stats.multitest import multipletests
 from pgptracker.utils.profiling_tools.profiler import profile_memory
-
-def _prepare_stats_long_df(
-    df_wide_N_D: pl.DataFrame,
-    metadata: pl.DataFrame,
-    sample_id_col: str,
-    feature_col: str,
-    group_col: str,
-    value_col: str
-) -> pl.DataFrame:
-    """
-    Prepares the long-format DataFrame needed for statistical tests.
-    
-    1. Reads N×D wide table (e.g., CLR-transformed).
-    2. Reads metadata table.
-    3. Joins them on Sample ID.
-    4. Unpivots (melts) the N×D table to long format.
-    
-    Returns:
-        A long DataFrame: [sample_id_col, group_col, feature_col, value_col]
-    """
-    if sample_id_col not in df_wide_N_D.columns:
-        raise KeyError(f"Sample ID column '{sample_id_col}' not in wide data.")
-    if sample_id_col not in metadata.columns:
-        raise KeyError(f"Sample ID column '{sample_id_col}' not in metadata.")
-    if group_col not in metadata.columns:
-        raise KeyError(f"Group column '{group_col}' not in metadata.")
-
-    # Select only the necessary columns from metadata
-    md_subset = metadata.select([sample_id_col, group_col])
-    
-    # Join wide data with metadata
-    df_joined = df_wide_N_D.join(md_subset, on=sample_id_col, how="inner")
-    
-    if df_joined.height == 0:
-        raise ValueError(
-            f"No samples matched between data and metadata on column '{sample_id_col}'.")
-
-    # Unpivot (melt) to long format
-    feature_cols = [c for c in df_wide_N_D.columns if c != sample_id_col]
-    
-    df_long = df_joined.unpivot(
-        index=[sample_id_col, group_col],
-        on=feature_cols,
-        variable_name=feature_col,
-        value_name=value_col)
-    
-    return df_long
 
 
 def _prepare_stats_matrix(
@@ -317,16 +270,12 @@ def mann_whitney_u_test(
 
 
 def cliffs_delta(g1: np.ndarray, g2: np.ndarray) -> float:
-    """Calculates scalar Cliff's Delta effect size between two 1D arrays."""
-    g1_arr = np.asarray(g1, dtype=np.float64)
-    g2_arr = np.asarray(g2, dtype=np.float64)
+    """Calculates scalar Cliff's Delta effect size between two 1D arrays via rank-sum identity."""
+    g1_arr = np.asarray(g1, dtype=np.float64).ravel()
+    g2_arr = np.asarray(g2, dtype=np.float64).ravel()
     if g1_arr.size == 0 or g2_arr.size == 0:
-        return np.nan
-
-    diff = g1_arr[:, None] - g2_arr[None, :]
-    n_gt = int(np.sum(diff > 0))
-    n_lt = int(np.sum(diff < 0))
-    return float((n_gt - n_lt) / (g1_arr.size * g2_arr.size))
+        return float(np.nan)
+    return float(cliffs_delta_matrix(g1_arr, g2_arr)[0])
 
 
 def cliffs_delta_matrix(g1: np.ndarray, g2: np.ndarray) -> np.ndarray:

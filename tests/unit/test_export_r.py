@@ -54,7 +54,10 @@ def test_export_for_r_phyloseq_unstratified(tmp_path):
     r_code = outputs["r_script"].read_text(encoding="utf-8")
     assert "phyloseq::otu_table" in r_code
     assert "ps_raw" in r_code and "ps_clr" in r_code
-    assert "rpy2" not in r_code.lower() or "no rpy2" in r_code.lower()
+    non_comment_lines = [
+        line for line in r_code.splitlines() if not line.lstrip().startswith("#")
+    ]
+    assert all("rpy2" not in line.lower() for line in non_comment_lines)
 
 
 def test_export_for_r_phyloseq_stratified_splits_taxon_and_pgpt(tmp_path):
@@ -88,3 +91,28 @@ def test_export_for_r_phyloseq_zero_overlap_raises(tmp_path):
 
     with pytest.raises(ValueError, match="zero overlapping samples"):
         export_for_r_phyloseq(df_raw, df_clr, df_meta, tmp_path)
+
+
+def test_export_for_r_phyloseq_duplicate_metadata_ids_warns_and_keeps_1_to_1(tmp_path, caplog):
+    """Duplicate Sample IDs in metadata must warn and deduplicate to stay 1:1 with otu_table.tsv."""
+    import logging
+
+    df_raw = pl.DataFrame({"Sample": ["S1", "S2"], "F1": [10.0, 20.0], "F2": [30.0, 40.0]})
+    df_clr = pl.DataFrame({"Sample": ["S1", "S2"], "F1": [-0.5, -0.3], "F2": [0.5, 0.3]})
+    df_meta = pl.DataFrame(
+        {
+            "Sample": ["S1", "S1", "S2"],
+            "Group": ["Control", "DuplicateIgnored", "Treated"],
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger="pgptracker.stage2_analysis.export_r"):
+        outputs = export_for_r_phyloseq(df_raw, df_clr, df_meta, tmp_path)
+
+    assert any("Duplicate Sample ID" in rec.message for rec in caplog.records)
+    otu = pl.read_csv(outputs["otu_table"], separator="\t")
+    meta = pl.read_csv(outputs["sample_data"], separator="\t")
+    assert otu.columns[1:] == ["S1", "S2"]
+    assert meta.height == len(otu.columns) - 1
+    assert meta["Sample"].to_list() == ["S1", "S2"]
+    assert meta["Group"].to_list() == ["Control", "Treated"]

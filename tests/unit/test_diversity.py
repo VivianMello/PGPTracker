@@ -1,7 +1,6 @@
 import pytest
 import polars as pl
 import numpy as np
-import skbio
 from typing import cast, List
 from pgptracker.stage2_analysis.diversity import (
     calculate_alpha_diversity,

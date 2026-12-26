@@ -16,7 +16,6 @@ Covers:
 
 import importlib.util
 import inspect
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -353,4 +352,37 @@ def test_gui_is_clr_transformed_uses_negatives_and_row_mean_not_max_100():
         "F2": [0.0, 0.0],
     })
     assert is_clr_transformed(df_zero_mean, "wide") is True
+
+
+def test_gui_is_clr_transformed_long_mode():
+    """Verify is_clr_transformed behavior in long format across raw counts, negatives, zero means, and filenames."""
+    from pgptracker.gui.utils import is_clr_transformed
+
+    # 1. Positive raw counts -> False
+    df_long_raw = pl.DataFrame({
+        "Sample": ["S1", "S1", "S2", "S2"],
+        "Family": ["FamA", "FamB", "FamA", "FamB"],
+        "Total_PGPT_Abundance": [5.0, 12.0, 8.0, 15.0],
+    })
+    assert is_clr_transformed(df_long_raw, "long") is False
+
+    # 2. Negative values in long format -> True
+    df_long_neg = pl.DataFrame({
+        "Sample": ["S1", "S1", "S2", "S2"],
+        "Family": ["FamA", "FamB", "FamA", "FamB"],
+        "Total_PGPT_Abundance": [-0.5, 0.5, -0.2, 0.2],
+    })
+    assert is_clr_transformed(df_long_neg, "long") is True
+
+    # 3. Non-negative values with per-sample mean == 0.0 -> True
+    df_long_zero = pl.DataFrame({
+        "Sample": ["S1", "S1", "S2", "S2"],
+        "Family": ["FamA", "FamB", "FamA", "FamB"],
+        "Total_PGPT_Abundance": [0.0, 0.0, 0.0, 0.0],
+    })
+    assert is_clr_transformed(df_long_zero, "long") is True
+
+    # 4. Filename hints take precedence
+    assert is_clr_transformed(df_long_raw, "long", filename="clr_long_data.tsv") is True
+    assert is_clr_transformed(df_long_neg, "long", filename="raw_long_data.tsv") is False
 

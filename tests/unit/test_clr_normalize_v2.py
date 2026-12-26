@@ -5,7 +5,6 @@ import polars as pl
 from polars.testing import assert_frame_equal
 import numpy as np
 from pathlib import Path
-import shutil
 
 # Import functions to be tested
 from pgptracker.stage2_analysis.clr_normalize import (
@@ -360,12 +359,12 @@ def test_long_to_sparse_csr_duplicates_and_explicit_zeros():
         "FeatureID": [
             "Fam1|N", "Fam1|N",  # Duplicate in S1: 4.0 + 6.0 = 10.0
             "Fam1|N",            # Explicit zero in S2
-            "Fam2|P",            # Explicit zero in S1
+            "Fam2|P",            # Explicit NaN in S1 -> treated as 0.0
             "Fam2|P",            # Positive in S2
             "Fam3|FE", "Fam3|FE" # Canceling duplicates in S1: 5.0 + (-5.0) = 0.0
         ],
         "Sample": ["S1", "S1", "S2", "S1", "S2", "S1", "S1"],
-        "Total_PGPT_Abundance": [4.0, 6.0, 0.0, 0.0, 12.0, 5.0, -5.0],
+        "Total_PGPT_Abundance": [4.0, 6.0, 0.0, float("nan"), 12.0, 5.0, -5.0],
     })
 
     csr, samples, features = _long_to_sparse_csr(
@@ -374,8 +373,9 @@ def test_long_to_sparse_csr_duplicates_and_explicit_zeros():
 
     assert samples == ["S1", "S2"]
     assert features == ["Fam1|N", "Fam2|P", "Fam3|FE"]
-    # Only (S1, Fam1|N)=10.0 and (S2, Fam2|P)=12.0 are non-zero
+    # Only (S1, Fam1|N)=10.0 and (S2, Fam2|P)=12.0 are non-zero (NaN and zeros eliminated)
     assert csr.nnz == 2
+    assert not np.isnan(csr.data).any()
     np.testing.assert_allclose(
         csr.toarray(),
         np.array([[10.0, 0.0, 0.0], [0.0, 12.0, 0.0]]),

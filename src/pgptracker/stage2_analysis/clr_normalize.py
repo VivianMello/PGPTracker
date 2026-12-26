@@ -4,7 +4,7 @@ from skbio.stats.composition import clr, multi_replace
 from scipy import sparse
 import polars as pl
 import numpy as np
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 import shutil
 import gc
@@ -295,7 +295,7 @@ def _long_to_sparse_csr(
 
     rows = indexed.get_column("_row_idx").to_numpy()
     cols = indexed.get_column("_col_idx").to_numpy()
-    vals = indexed.get_column(value_col).fill_null(0.0).to_numpy()
+    vals = indexed.get_column(value_col).fill_null(0.0).fill_nan(0.0).to_numpy()
 
     coo = sparse.coo_matrix(
         (vals, (rows, cols)),
@@ -320,6 +320,18 @@ def _sparse_feature_prevalence(csr_matrix: sparse.csr_matrix) -> np.ndarray:
     return csr_matrix.getnnz(axis=0).astype(np.float64) / float(n_samples)
 
 
+def _format_tsv_line(label: str, values: np.ndarray) -> str:
+    """Format a row identifier and 1D numeric array as a single TSV line."""
+    if values.size == 0:
+        return f"{label}\n"
+    return label + "\t" + "\t".join(f"{v:.15g}" for v in values) + "\n"
+
+
+def _write_tsv_header(fh, lead_cols: List[str], trailing_cols: List[str]) -> None:
+    """Write a tab-separated header line from leading and trailing column names."""
+    fh.write("\t".join(lead_cols + trailing_cols) + "\n")
+
+
 def _stream_csr_N_D_tsv(
     csr_matrix: sparse.csr_matrix,
     sample_ids: List[str],
@@ -331,16 +343,13 @@ def _stream_csr_N_D_tsv(
     row_buf = np.zeros(n_features, dtype=np.float64)
 
     with open(output_path, "w", encoding="utf-8") as fh:
-        fh.write("Sample\t" + "\t".join(feature_names) + "\n" if n_features > 0 else "Sample\n")
+        _write_tsv_header(fh, ["Sample"], feature_names)
         for i in range(n_samples):
             row_buf.fill(0.0)
             start, end = csr_matrix.indptr[i], csr_matrix.indptr[i + 1]
             if start < end:
                 row_buf[csr_matrix.indices[start:end]] = csr_matrix.data[start:end]
-            if n_features > 0:
-                fh.write(sample_ids[i] + "\t" + "\t".join(f"{v:.15g}" for v in row_buf) + "\n")
-            else:
-                fh.write(sample_ids[i] + "\n")
+            fh.write(_format_tsv_line(sample_ids[i], row_buf))
 
 
 def _stream_csc_D_N_tsv(
@@ -355,16 +364,91 @@ def _stream_csc_D_N_tsv(
     col_buf = np.zeros(n_samples, dtype=np.float64)
 
     with open(output_path, "w", encoding="utf-8") as fh:
-        fh.write("FeatureID\t" + "\t".join(sample_ids) + "\n" if n_samples > 0 else "FeatureID\n")
+        _write_tsv_header(fh, ["FeatureID"], sample_ids)
         for j in range(n_features):
             col_buf.fill(0.0)
             start, end = csc.indptr[j], csc.indptr[j + 1]
             if start < end:
                 col_buf[csc.indices[start:end]] = csc.data[start:end]
-            if n_samples > 0:
-                fh.write(feature_names[j] + "\t" + "\t".join(f"{v:.15g}" for v in col_buf) + "\n")
+            fh.write(_format_tsv_line(feature_names[j], col_buf))
+
+
+def _validate_split_features(feature_names: List[str]) -> Tuple[bool, List[List[str]]]:
+    """Validate that all pipe-delimited FeatureIDs share the same number of levels."""
+    has_pipe = any("|" in f for f in feature_names)
+    if not has_pipe or not feature_names:
+        return False, []
+    split_parts = [f.split("|") for f in feature_names]
+    split_lengths = sorted({len(p) for p in split_parts})
+    if len(split_lengths) > 1:
+        raise ValueError(
+            f"Inconsistent FeatureID levels detected. "
+            f"Found features with {split_lengths} parts. "
+            f"All features must have the same number of '|' separators."
+        )
+    return True, split_parts
+
+
+def _stream_clr_N_D_tsv(
+    csr_matrix: sparse.csr_matrix,
+    sample_ids: List[str],
+    feature_names: List[str],
+    output_path: Path,
+    keep_clr_matrix: bool = False,
+) -> Optional[np.ndarray]:
+    """
+    Compute CLR row-by-row from a canonical CSR matrix and stream to ``clr_wide_N_D``.
+
+    Returns the dense N×D CLR array only when ``keep_clr_matrix=True`` (for
+    subsequent D×N split export); otherwise returns None to keep peak RAM minimal.
+    """
+    n_samples, n_features = csr_matrix.shape
+    row_buf = np.zeros(n_features, dtype=np.float64)
+    clr_buf = (
+        np.zeros((n_samples, n_features), dtype=np.float64)
+        if keep_clr_matrix and n_samples > 0 and n_features > 0
+        else None
+    )
+
+    with open(output_path, "w", encoding="utf-8") as fh:
+        _write_tsv_header(fh, ["Sample"], feature_names)
+        for i in range(n_samples):
+            start, end = csr_matrix.indptr[i], csr_matrix.indptr[i + 1]
+            if n_features > 1 and start < end:
+                row_buf.fill(0.0)
+                row_buf[csr_matrix.indices[start:end]] = csr_matrix.data[start:end]
+                clr_row = clr(multi_replace(row_buf))
             else:
-                fh.write(feature_names[j] + "\n")
+                clr_row = np.zeros(n_features, dtype=np.float64)
+
+            if clr_buf is not None:
+                clr_buf[i, :] = clr_row
+            fh.write(_format_tsv_line(sample_ids[i], clr_row))
+
+    return clr_buf
+
+
+def _stream_clr_split_D_N_tsv(
+    clr_buf: Optional[np.ndarray],
+    sample_ids: List[str],
+    feature_names: List[str],
+    has_pipe: bool,
+    split_parts: List[List[str]],
+    output_path: Path,
+) -> None:
+    """Stream the transposed D×N CLR table with split feature level columns."""
+    with open(output_path, "w", encoding="utf-8") as fh:
+        if clr_buf is None or not feature_names or not sample_ids:
+            return
+        if has_pipe:
+            level_cols = [f"Feature_Level_{k + 1}" for k in range(len(split_parts[0]))]
+            _write_tsv_header(fh, level_cols, sample_ids)
+            for j in range(len(feature_names)):
+                fh.write(_format_tsv_line("\t".join(split_parts[j]), clr_buf[:, j]))
+        else:
+            _write_tsv_header(fh, ["FeatureID"], sample_ids)
+            for j, feat in enumerate(feature_names):
+                fh.write(_format_tsv_line(feat, clr_buf[:, j]))
 
 
 @profile_memory
@@ -378,82 +462,40 @@ def _process_and_export_sparse_N_D(
     keep_feature_cols_separate: bool,
 ) -> Dict[str, Path]:
     """
-    Processes a sparse N×D CSR matrix, computes CLR using a dense buffer only
-    during CLR transformation, and streams all requested TSV outputs to disk.
+    Processes a canonical N×D CSR matrix (produced by ``_long_to_sparse_csr``),
+    computes CLR row-by-row, and streams all requested TSV outputs to disk.
     """
     output_paths: Dict[str, Path] = {}
-    n_samples, n_features = csr_matrix.shape
 
-    # Ensure canonical CSR state before prevalence / streaming
-    csr_matrix.sum_duplicates()
-    csr_matrix.eliminate_zeros()
-    _ = _sparse_feature_prevalence(csr_matrix)
+    # Validate split consistency early if keep_feature_cols_separate is requested
+    has_pipe, split_parts = (
+        _validate_split_features(feature_names)
+        if keep_feature_cols_separate
+        else (False, [])
+    )
 
     # 1. Stream raw_wide_N_D directly from CSR
     raw_wide_N_D_path = output_dir / f"raw_wide_N_D_{base_name}.tsv"
     _stream_csr_N_D_tsv(csr_matrix, sample_ids, feature_names, raw_wide_N_D_path)
     output_paths['raw_wide_N_D'] = raw_wide_N_D_path
 
-    # Validate split consistency early if keep_feature_cols_separate is requested
-    has_pipe = any("|" in f for f in feature_names)
-    split_parts: List[List[str]] = []
-    if keep_feature_cols_separate and n_features > 0 and has_pipe:
-        split_parts = [f.split("|") for f in feature_names]
-        split_lengths = sorted({len(p) for p in split_parts})
-        if len(split_lengths) > 1:
-            raise ValueError(
-                f"Inconsistent FeatureID levels detected. "
-                f"Found features with {split_lengths} parts. "
-                f"All features must have the same number of '|' separators."
-            )
-
-    # 2. Apply CLR using a dense buffer only for CLR and stream clr_wide_N_D
+    # 2. Stream clr_wide_N_D (retaining dense CLR buffer only if split D×N is requested)
     clr_wide_N_D_path = output_dir / f"clr_wide_N_D_{base_name}.tsv"
-    row_buf = np.zeros(n_features, dtype=np.float64)
-    clr_buf = (
-        np.zeros((n_samples, n_features), dtype=np.float64)
-        if keep_feature_cols_separate and n_samples > 0 and n_features > 0
-        else None
+    clr_buf = _stream_clr_N_D_tsv(
+        csr_matrix,
+        sample_ids,
+        feature_names,
+        clr_wide_N_D_path,
+        keep_clr_matrix=keep_feature_cols_separate,
     )
-
-    with open(clr_wide_N_D_path, "w", encoding="utf-8") as fh:
-        fh.write("Sample\t" + "\t".join(feature_names) + "\n" if n_features > 0 else "Sample\n")
-        for i in range(n_samples):
-            start, end = csr_matrix.indptr[i], csr_matrix.indptr[i + 1]
-            if n_features > 1 and start < end:
-                row_buf.fill(0.0)
-                row_buf[csr_matrix.indices[start:end]] = csr_matrix.data[start:end]
-                clr_row = clr(multi_replace(row_buf))
-            else:
-                clr_row = np.zeros(n_features, dtype=np.float64)
-
-            if clr_buf is not None:
-                clr_buf[i, :] = clr_row
-
-            if n_features > 0:
-                fh.write(sample_ids[i] + "\t" + "\t".join(f"{v:.15g}" for v in clr_row) + "\n")
-            else:
-                fh.write(sample_ids[i] + "\n")
-
     output_paths['clr_wide_N_D'] = clr_wide_N_D_path
 
     # 3. Optional: Stream clr_wide_D_N_split for Tensor Decomposition
     if keep_feature_cols_separate:
         clr_split_path = output_dir / f"clr_wide_D_N_split_{base_name}.tsv"
-        with open(clr_split_path, "w", encoding="utf-8") as fh:
-            if n_features > 0 and n_samples > 0 and clr_buf is not None:
-                if has_pipe:
-                    n_levels = len(split_parts[0])
-                    level_cols = [f"Feature_Level_{k + 1}" for k in range(n_levels)]
-                    fh.write("\t".join(level_cols + sample_ids) + "\n")
-                    for j in range(n_features):
-                        vals_str = "\t".join(f"{v:.15g}" for v in clr_buf[:, j])
-                        fh.write("\t".join(split_parts[j]) + "\t" + vals_str + "\n")
-                else:
-                    fh.write("\t".join(["FeatureID"] + sample_ids) + "\n")
-                    for j in range(n_features):
-                        vals_str = "\t".join(f"{v:.15g}" for v in clr_buf[:, j])
-                        fh.write(feature_names[j] + "\t" + vals_str + "\n")
+        _stream_clr_split_D_N_tsv(
+            clr_buf, sample_ids, feature_names, has_pipe, split_parts, clr_split_path
+        )
         output_paths['clr_wide_D_N_split'] = clr_split_path
 
     if clr_buf is not None:

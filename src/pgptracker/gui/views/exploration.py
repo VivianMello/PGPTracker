@@ -4,7 +4,6 @@ Data exploration view with interactive visualizations.
 
 import streamlit as st
 import plotly.express as px
-import plotly.graph_objects as go
 import polars as pl
 import numpy as np
 
@@ -857,7 +856,7 @@ def render():
                                 st.metric("q < 0.05 (FDR)", f"{n_q_sig} ({100*n_q_sig/results.height:.1f}%)")
 
                             # Show significant features first
-                            results_sorted = results.sort("p_value")
+                            results_sorted = results.sort("p_value", nulls_last=True)
 
                             st.dataframe(results_sorted, width='stretch', height=400)
 

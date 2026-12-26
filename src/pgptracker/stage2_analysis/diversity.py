@@ -1,13 +1,12 @@
 # src/pgptracker/stage2_analysis/diversity.py
 import polars as pl
 import numpy as np
-import pandas as pd
 import skbio
 from skbio.stats.distance import DistanceMatrix
 import skbio.diversity
 import skbio.stats.distance
 from scipy.spatial.distance import pdist, squareform
-from typing import List, Literal, Dict, Any, Tuple
+from typing import List, Literal, Dict, Any
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 # Define the literal type for Pylance/MyPy

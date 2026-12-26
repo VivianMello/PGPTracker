@@ -147,12 +147,14 @@ def export_for_r_phyloseq(
     export_dir = Path(output_dir) / "exports" / "r_phyloseq"
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    # Align intersecting samples preserving CLR table order
+    # Align intersecting samples preserving CLR table order (unique)
     raw_samples = set(df_raw_N_D[sample_id_col].cast(pl.Utf8).to_list())
     meta_samples = set(df_meta[sample_id_col].cast(pl.Utf8).to_list())
     clr_samples_list = df_clr_N_D[sample_id_col].cast(pl.Utf8).to_list()
 
-    common_samples = [s for s in clr_samples_list if s in raw_samples and s in meta_samples]
+    common_samples = list(
+        dict.fromkeys(s for s in clr_samples_list if s in raw_samples and s in meta_samples)
+    )
     if not common_samples:
         raise ValueError(
             "Cannot export to R/phyloseq: zero overlapping samples across raw table, CLR table, and metadata."
@@ -169,6 +171,27 @@ def export_for_r_phyloseq(
     df_raw_cast = df_raw_N_D.with_columns(pl.col(sample_id_col).cast(pl.Utf8))
     df_clr_cast = df_clr_N_D.with_columns(pl.col(sample_id_col).cast(pl.Utf8))
     df_meta_cast = df_meta.with_columns(pl.col(sample_id_col).cast(pl.Utf8))
+
+    # Guard against duplicate Sample IDs in metadata so sample_data.tsv stays 1:1 with otu_table.tsv
+    dup_meta = (
+        df_meta_cast.filter(pl.col(sample_id_col).is_in(common_samples))
+        .group_by(sample_id_col)
+        .len()
+        .filter(pl.col("len") > 1)
+    )
+    if dup_meta.height > 0:
+        dup_ids = sorted(dup_meta[sample_id_col].to_list())
+        preview = ", ".join(dup_ids[:10])
+        suffix = f" (+{len(dup_ids) - 10} more)" if len(dup_ids) > 10 else ""
+        logger.warning(
+            "Duplicate Sample ID(s) detected in metadata (%s%s); keeping first occurrence "
+            "so sample_data.tsv stays 1:1 with otu_table.tsv columns.",
+            preview,
+            suffix,
+        )
+        df_meta_cast = df_meta_cast.unique(
+            subset=[sample_id_col], keep="first", maintain_order=True
+        )
 
     otu_df = _wide_N_D_to_feature_by_sample(df_raw_cast, sample_id_col, common_samples, common_features)
     clr_df = _wide_N_D_to_feature_by_sample(df_clr_cast, sample_id_col, common_samples, common_features)
