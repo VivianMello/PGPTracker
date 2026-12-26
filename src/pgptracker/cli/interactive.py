@@ -9,9 +9,8 @@ and dispatches them to the appropriate pipeline handlers.
 import argparse
 import sys
 from pathlib import Path
-from typing import Optional, Callable, Dict, Tuple, List, Any
+from typing import Optional, Callable, Dict, Tuple, List
 from pgptracker.stage1_processing.pipeline_st1 import run_pipeline
-from pgptracker.stage2_analysis.pipeline_st2 import run_stage2_pipeline
 from pgptracker.cli.subcommands import (export_command, place_seqs_command,
     hsp_command, metagenome_command, classify_command, merge_command,
     unstratify_pgpt_command, stratify_pgpt_command, clr_command, analysis_command,
@@ -380,6 +379,7 @@ def _prompt_analysis() -> argparse.Namespace:
     args.ml_min_prevalence = 0.1
     args.ml_min_variance = 0.0
     args.ml_max_features = 2000
+    args.lasso_max_features = None
     args.boruta_max_iter = 100
     args.n_jobs = -1
     args.generate_report = True

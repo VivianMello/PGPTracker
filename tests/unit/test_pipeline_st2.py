@@ -12,7 +12,6 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-import pytest
 
 from pgptracker.stage2_analysis.pipeline_st2 import run_stage2_pipeline
 
@@ -290,4 +289,151 @@ def test_run_stage2_exports_and_no_report_flag(tmp_path):
         "load_pgptracker_phyloseq.R",
     ):
         assert (r_dir / fname).exists()
+
+
+def test_ml_feature_caps_lasso_vs_boruta_and_metadata(tmp_path, mocker, monkeypatch):
+    """
+    Verifies:
+    - LassoCV receives ALL prevalence/variance-filtered features by default (not capped
+      by ml_max_features), and honors an explicit lasso_max_features cap consistently across
+      unsupervised and supervised modes.
+    - Boruta receives the ml_max_features-capped feature set consistently in both
+      unsupervised and supervised modes with max_depth=5.
+    - machine_learning/ml_run_metadata.json records max_depth=5 and screening metadata.
+    """
+    import json
+    from pgptracker.stage2_analysis import clustering_ML, pipeline_st2
+
+    # Keep real sklearn RF / nested-CV / Boruta execution fast in CI
+    orig_rfc = clustering_ML.RandomForestClassifier
+    orig_rfr = clustering_ML.RandomForestRegressor
+    monkeypatch.setattr(
+        clustering_ML,
+        "RandomForestClassifier",
+        lambda *a, **kw: orig_rfc(*a, **{**kw, "n_estimators": 20}),
+    )
+    monkeypatch.setattr(
+        clustering_ML,
+        "RandomForestRegressor",
+        lambda *a, **kw: orig_rfr(*a, **{**kw, "n_estimators": 20}),
+    )
+
+    table_path, meta_path = _build_synthetic_stage2_inputs(tmp_path)
+
+    # 1. Regression (unsupervised): ml_max_features=4 caps RF, but NOT LassoCV by default
+    lasso_spy = mocker.spy(pipeline_st2, "run_lasso_cv")
+    rf_spy = mocker.spy(pipeline_st2, "run_random_forest")
+
+    out_reg_default = tmp_path / "reg_unsupervised_default"
+    run_stage2_pipeline(
+        argparse.Namespace(
+            input_table=str(table_path),
+            metadata=str(meta_path),
+            output_dir=str(out_reg_default),
+            group_col="env_feature",
+            target_col="ph",
+            orientation="D_N",
+            feature_col_name="Lv3",
+            input_format="long",
+            metadata_id_col="CustomSampleID",
+            run_stats=False,
+            run_ml=True,
+            ml_type="regression",
+            ml_screen="unsupervised",
+            ml_min_prevalence=0.1,
+            ml_min_variance=0.0,
+            ml_max_features=4,
+            lasso_max_features=None,
+            boruta_max_iter=10,
+            n_jobs=1,
+            generate_report=False,
+            tsne_perplexity=3.0,
+            plot_formats=["png"],
+            verbose=False,
+        )
+    )
+    # RF got capped to 4 features; LassoCV got all 10 prevalence/variance-filtered features
+    rf_input_df = rf_spy.call_args.args[0]
+    lasso_input_df = lasso_spy.call_args.args[0]
+    assert len(rf_input_df.columns) - 1 == 4
+    assert len(lasso_input_df.columns) - 1 == 10
+
+    meta_reg = json.loads((out_reg_default / "machine_learning" / "ml_run_metadata.json").read_text())
+    assert meta_reg["ml_max_features"] == 4
+    assert meta_reg["lasso_max_features"] is None
+    assert meta_reg["n_rf_input_features"] == 4
+    assert meta_reg["n_lasso_input_features"] == 10
+    assert meta_reg["boruta_max_depth"] == 5
+
+    # 2. Regression (supervised) with explicit lasso_max_features=6
+    lasso_spy.reset_mock()
+    out_reg_capped = tmp_path / "reg_supervised_capped"
+    run_stage2_pipeline(
+        argparse.Namespace(
+            input_table=str(table_path),
+            metadata=str(meta_path),
+            output_dir=str(out_reg_capped),
+            group_col="env_feature",
+            target_col="ph",
+            orientation="D_N",
+            feature_col_name="Lv3",
+            input_format="long",
+            metadata_id_col="CustomSampleID",
+            run_stats=False,
+            run_ml=True,
+            ml_type="regression",
+            ml_screen="supervised",
+            ml_min_prevalence=0.1,
+            ml_min_variance=0.0,
+            ml_max_features=4,
+            lasso_max_features=6,
+            boruta_max_iter=10,
+            n_jobs=1,
+            generate_report=False,
+            tsne_perplexity=3.0,
+            plot_formats=["png"],
+            verbose=False,
+        )
+    )
+    assert len(lasso_spy.call_args.args[0].columns) - 1 == 6
+    meta_reg_sup = json.loads((out_reg_capped / "machine_learning" / "ml_run_metadata.json").read_text())
+    assert meta_reg_sup["ml_screen"] == "supervised"
+    assert meta_reg_sup["n_rf_input_features"] == 10
+    assert meta_reg_sup["n_lasso_input_features"] == 6
+
+    # 3. Classification (supervised): Boruta is ALSO capped by ml_max_features=4 (consistent with unsupervised)
+    boruta_spy = mocker.spy(pipeline_st2, "run_boruta")
+    out_cls_sup = tmp_path / "cls_supervised"
+    run_stage2_pipeline(
+        argparse.Namespace(
+            input_table=str(table_path),
+            metadata=str(meta_path),
+            output_dir=str(out_cls_sup),
+            group_col="env_feature",
+            target_col="env_feature",
+            orientation="D_N",
+            feature_col_name="Lv3",
+            input_format="long",
+            metadata_id_col="CustomSampleID",
+            run_stats=False,
+            run_ml=True,
+            ml_type="classification",
+            ml_screen="supervised",
+            ml_min_prevalence=0.1,
+            ml_min_variance=0.0,
+            ml_max_features=4,
+            boruta_max_iter=10,
+            n_jobs=1,
+            generate_report=False,
+            tsne_perplexity=3.0,
+            plot_formats=["png"],
+            verbose=False,
+        )
+    )
+    assert len(boruta_spy.call_args.args[0].columns) - 1 == 4
+    assert boruta_spy.call_args.kwargs["max_depth"] == 5
+    meta_cls = json.loads((out_cls_sup / "machine_learning" / "ml_run_metadata.json").read_text())
+    assert meta_cls["n_boruta_input_features"] == 4
+    assert meta_cls["boruta_max_depth"] == 5
+    assert meta_cls["boruta_max_iter"] == 10
 

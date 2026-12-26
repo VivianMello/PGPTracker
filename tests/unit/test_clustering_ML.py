@@ -256,3 +256,44 @@ class TestMachineLearning:
         assert rf_kwargs["n_jobs"] == 1
         boruta_kwargs = boruta_spy.call_args.kwargs
         assert boruta_kwargs["max_iter"] == 25
+
+    def test_run_supervised_cv_pipeline_scoped_warning_suppression(self, monkeypatch):
+        """
+        Verifies run_supervised_cv_pipeline suppresses known constant-feature warnings
+        from f_classif without swallowing unrelated UserWarnings.
+        """
+        import warnings
+        from pgptracker.stage2_analysis import clustering_ML
+
+        samples = [f"S{i}" for i in range(10)]
+        df_const = pl.DataFrame({
+            "Sample": samples,
+            "ConstFeat": [1.0] * 10,
+            "SignalFeat": [1.0, 1.1, 1.2, 1.0, 1.3, 9.0, 9.1, 8.9, 9.2, 9.0],
+        })
+        meta = pl.DataFrame({"Sample": samples, "Group": ["A"] * 5 + ["B"] * 5})
+
+        # 1. Constant feature warnings from f_classif are suppressed
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            clustering_ML.run_supervised_cv_pipeline(
+                df_const, meta, "Sample", "Group", "classification",
+                max_features=2, n_splits=2, inner_splits=2, random_state=42, n_jobs=1,
+            )
+        assert not any("are constant" in str(w.message) for w in caught)
+
+        # 2. Unrelated UserWarning is NOT suppressed
+        orig_f_classif = clustering_ML.f_classif
+
+        def noisy_f_classif(X, y):
+            warnings.warn("custom unrelated warning", UserWarning)
+            return orig_f_classif(X, y)
+
+        monkeypatch.setattr(clustering_ML, "f_classif", noisy_f_classif)
+        with warnings.catch_warnings(record=True) as caught_custom:
+            warnings.simplefilter("always")
+            clustering_ML.run_supervised_cv_pipeline(
+                df_const, meta, "Sample", "Group", "classification",
+                max_features=2, n_splits=2, inner_splits=2, random_state=42, n_jobs=1,
+            )
+        assert any("custom unrelated warning" in str(w.message) for w in caught_custom)

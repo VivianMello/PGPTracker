@@ -3,7 +3,6 @@ import logging
 import warnings
 import polars as pl
 import numpy as np
-import pandas as pd
 from sklearn.linear_model import LassoCV
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.feature_selection import SelectKBest, f_classif, f_regression
@@ -252,8 +251,19 @@ def run_supervised_cv_pipeline(
     best_k = max_k
 
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        warnings.simplefilter("ignore", UserWarning)
+        # Suppress only known constant-feature warnings from f_classif / f_regression
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Features \[.*\] are constant\.",
+            category=UserWarning,
+            module=r"sklearn\.feature_selection\._univariate_selection",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r"(invalid value|divide by zero) encountered in (true_)?divide",
+            category=RuntimeWarning,
+            module=r"sklearn\.feature_selection\._univariate_selection",
+        )
 
         if outer_cv is not None:
             if len(k_candidates) > 1 and inner_cv is not None:

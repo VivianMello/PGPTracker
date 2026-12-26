@@ -6,7 +6,7 @@ work correctly for all subcommands.
 runs with: pytest tests/unit/test_interactive.py -v
 """
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 from pgptracker.cli.interactive import (
     run_interactive_mode,
     _ask_yes_no,
@@ -296,6 +296,7 @@ def test_interactive_prompt_analysis_sets_ml_defaults_and_matches_cli(tmp_path):
         "ml_min_prevalence",
         "ml_min_variance",
         "ml_max_features",
+        "lasso_max_features",
         "boruta_max_iter",
         "n_jobs",
         "generate_report",

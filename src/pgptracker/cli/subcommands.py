@@ -325,7 +325,9 @@ def register_analysis_command(subparsers):
     p.add_argument("--ml-min-variance", type=float, default=0.0,
                    help="Minimum CLR variance threshold for unsupervised ML pre-filter (default: 0.0)")
     p.add_argument("--ml-max-features", type=int, default=2000,
-                   help="Maximum number of features retained for ML (default: 2000)")
+                   help="Maximum number of features retained for RF/Boruta models (default: 2000)")
+    p.add_argument("--lasso-max-features", type=int, default=None,
+                   help="Optional maximum number of features for LassoCV (default: None, uses all prevalence/variance-filtered features)")
     p.add_argument("--boruta-max-iter", type=int, default=100,
                    help="Maximum Boruta iterations (default: 100)")
     p.add_argument("--n-jobs", type=int, default=-1,

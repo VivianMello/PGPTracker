@@ -186,7 +186,7 @@ def run_stage2_pipeline(args: argparse.Namespace):
             
             # Fallback: If few significant features, take top 500 by q-value anyway
             if candidates.height < 50:
-                 candidates = stats_res.sort("q_value")
+                candidates = stats_res.sort("q_value", nulls_last=True)
 
             top_feats = candidates["Feature"].to_list()
 
@@ -209,27 +209,42 @@ def run_stage2_pipeline(args: argparse.Namespace):
         ml_min_prevalence = getattr(args, "ml_min_prevalence", 0.1)
         ml_min_variance = getattr(args, "ml_min_variance", 0.0)
         ml_max_features = getattr(args, "ml_max_features", 2000)
+        lasso_max_features = getattr(args, "lasso_max_features", None)
         ml_screen = getattr(args, "ml_screen", "unsupervised")
+        boruta_max_depth = 5
         boruta_max_iter = getattr(args, "boruta_max_iter", 100)
         n_jobs = getattr(args, "n_jobs", -1)
 
+        # 4a. Unsupervised prevalence/variance cleanup first (no target leakage, no top-K cap).
+        df_ml_base, base_feats = unsupervised_feature_prefilter(
+            df_clr,
+            sample_id_col="Sample",
+            df_wide_N_D_raw=df_raw,
+            min_prevalence=ml_min_prevalence,
+            min_variance=ml_min_variance,
+            max_features=None,
+        )
+
+        # 4b. Apply variance-ranked cap (`ml_max_features`) specifically for tree-based
+        # models (unsupervised RF and Boruta) consistently across screening modes.
+        df_ml_tree, tree_feats = unsupervised_feature_prefilter(
+            df_ml_base,
+            sample_id_col="Sample",
+            df_wide_N_D_raw=None,
+            min_prevalence=0.0,
+            min_variance=0.0,
+            max_features=ml_max_features,
+        )
+
         if ml_screen == "supervised":
-            # Unsupervised prevalence/variance cleanup first; supervised top-K screening
-            # runs strictly inside a Pipeline with nested CV to prevent data leakage.
-            df_ml, kept_feats = unsupervised_feature_prefilter(
-                df_clr,
-                sample_id_col="Sample",
-                df_wide_N_D_raw=df_raw,
-                min_prevalence=ml_min_prevalence,
-                min_variance=ml_min_variance,
-                max_features=None,
-            )
+            # Supervised top-K screening runs strictly inside a Pipeline with nested CV
+            # over all prevalence/variance-filtered features to prevent data leakage.
             logger.info(
-                f"  -> Running supervised nested-CV Pipeline on {len(kept_feats)} "
+                f"  -> Running supervised nested-CV Pipeline on {len(base_feats)} "
                 f"unsupervised-filtered features (max_features={ml_max_features})."
             )
             rf_res, cv_summary = run_supervised_cv_pipeline(
-                df_ml,
+                df_ml_base,
                 df_meta,
                 'Sample',
                 args.target_col,
@@ -240,21 +255,12 @@ def run_stage2_pipeline(args: argparse.Namespace):
             with open(ml_dir / "supervised_cv_summary.json", "w", encoding="utf-8") as fh:
                 json.dump(cv_summary, fh, indent=2)
         else:
-            # Default: purely unsupervised pre-filter (no target/group leakage and safe
-            # when --group-col != --target-col).
-            df_ml, kept_feats = unsupervised_feature_prefilter(
-                df_clr,
-                sample_id_col="Sample",
-                df_wide_N_D_raw=df_raw,
-                min_prevalence=ml_min_prevalence,
-                min_variance=ml_min_variance,
-                max_features=ml_max_features,
-            )
+            # Default: purely unsupervised pre-filter (safe when --group-col != --target-col).
             logger.info(
-                f"  -> Training ML model using {len(kept_feats)} unsupervised-filtered features."
+                f"  -> Training Random Forest using {len(tree_feats)} unsupervised-filtered features."
             )
             rf_res = run_random_forest(
-                df_ml,
+                df_ml_tree,
                 df_meta,
                 'Sample',
                 args.target_col,
@@ -266,7 +272,7 @@ def run_stage2_pipeline(args: argparse.Namespace):
         
         plot_feature_importance(rf_res, output_dir=ml_dir, base_name="rf_importance", formats=plot_formats)
         
-        # FIX: Remove limit. Send full importance list for diversity filtering.
+        # Send full importance list for diversity filtering.
         top_ml_feats = rf_res["Feature"].to_list()
         
         if top_ml_feats and args.group_col in df_meta.columns:
@@ -277,9 +283,29 @@ def run_stage2_pipeline(args: argparse.Namespace):
                 output_dir=ml_dir, base_name="heatmap_ml_top20",
                 formats=plot_formats)
 
+        lasso_input_count = None
         if args.ml_type == 'regression':
+            # Keep LassoCV on all prevalence/variance-filtered features by default;
+            # only cap if the user explicitly requested --lasso-max-features.
+            if lasso_max_features is not None and lasso_max_features > 0:
+                df_ml_lasso, lasso_feats = unsupervised_feature_prefilter(
+                    df_ml_base,
+                    sample_id_col="Sample",
+                    df_wide_N_D_raw=None,
+                    min_prevalence=0.0,
+                    min_variance=0.0,
+                    max_features=lasso_max_features,
+                )
+            else:
+                df_ml_lasso, lasso_feats = df_ml_base, base_feats
+
+            lasso_input_count = len(lasso_feats)
+            logger.info(
+                f"  -> Running LassoCV on {lasso_input_count} features "
+                f"(lasso_max_features={lasso_max_features})."
+            )
             lasso_res = run_lasso_cv(
-                df_ml, df_meta, 'Sample', args.target_col, n_jobs=n_jobs
+                df_ml_lasso, df_meta, 'Sample', args.target_col, n_jobs=n_jobs
             )
             lasso_res.write_csv(ml_dir / "lasso_coefficients.tsv", separator="\t")
             if not lasso_res.is_empty():
@@ -287,18 +313,44 @@ def run_stage2_pipeline(args: argparse.Namespace):
                                         output_dir=ml_dir, base_name="lasso_importance", formats=plot_formats)
             else:
                 logger.warning("LassoCV returned 0 non-zero coefficients; skipping lasso_importance plot.")
-                                    
+
+        boruta_input_count = None
         if args.ml_type == 'classification':
+            boruta_input_count = len(tree_feats)
+            logger.info(
+                f"  -> Running Boruta on {boruta_input_count} features "
+                f"(max_depth={boruta_max_depth}, max_iter={boruta_max_iter})."
+            )
             boruta_res = run_boruta(
-                df_ml,
+                df_ml_tree,
                 df_meta,
                 'Sample',
                 args.target_col,
-                max_depth=5,
+                max_depth=boruta_max_depth,
                 max_iter=boruta_max_iter,
                 n_jobs=n_jobs,
             )
             boruta_res.write_csv(ml_dir / "boruta_selection.tsv", separator="\t")
+
+        ml_run_metadata = {
+            "ml_type": args.ml_type,
+            "target_col": args.target_col,
+            "ml_screen": ml_screen,
+            "ml_min_prevalence": ml_min_prevalence,
+            "ml_min_variance": ml_min_variance,
+            "ml_max_features": ml_max_features,
+            "lasso_max_features": lasso_max_features,
+            "n_input_features": max(0, len(df_clr.columns) - 1),
+            "n_prefiltered_features": len(base_feats),
+            "n_rf_input_features": len(base_feats) if ml_screen == "supervised" else len(tree_feats),
+            "n_lasso_input_features": lasso_input_count,
+            "n_boruta_input_features": boruta_input_count,
+            "boruta_max_depth": boruta_max_depth,
+            "boruta_max_iter": boruta_max_iter,
+            "n_jobs": n_jobs,
+        }
+        with open(ml_dir / "ml_run_metadata.json", "w", encoding="utf-8") as fh:
+            json.dump(ml_run_metadata, fh, indent=2)
 
     # --- STEP 5: EXPORTS & OFFLINE REPORT ---
     if getattr(args, "export_r", False):
