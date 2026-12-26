@@ -5,8 +5,11 @@ This module provides centralized validation logic for input files,
 checking existence, format compatibility, and output verification.
 """
 
+from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
-from typing import Dict, List, Any, Union
+from typing import Dict, List, Any, Optional, Set, Union
+import numpy as np
 import polars as pl
 
 class ValidationError(Exception):
@@ -141,3 +144,415 @@ def find_asv_column(df: Union[pl.DataFrame, pl.LazyFrame]) -> str:
         raise ValueError(f"ASV column not found. Expected one of: {ASV_ID_CANDIDATES}")
         
     return asv_col
+
+
+def compute_file_md5(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute hexadecimal MD5 digest for a file."""
+    hasher = hashlib.md5()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def parse_md5_file(md5_path: Path) -> Dict[str, str]:
+    """
+    Parse a standard checksum file (``<md5>  <filename>`` per line) into
+    a mapping of ``filename -> md5_hex``.
+    """
+    mapping: Dict[str, str] = {}
+    for raw_line in md5_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(maxsplit=1)
+        if len(parts) == 2:
+            digest, fname = parts[0].strip().lower(), parts[1].strip().lstrip("*")
+            mapping[fname] = digest
+            mapping[Path(fname).name] = digest
+    return mapping
+
+
+@dataclass
+class ValidationReport:
+    """Structured result for ``pgptracker validate``."""
+
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    info: List[str] = field(default_factory=list)
+    strict: bool = False
+
+    @property
+    def passed(self) -> bool:
+        """
+        In default mode (strict=False), validation is non-blocking (warnings only).
+        In --strict mode (strict=True), fails ONLY on objective errors
+        (missing/empty file, invalid MD5, zero ID intersection, missing required columns).
+        """
+        if self.strict:
+            return len(self.errors) == 0
+        return True
+
+    @property
+    def exit_code(self) -> int:
+        return 0 if self.passed else 1
+
+    def format_summary(self) -> str:
+        lines: List[str] = []
+        mode_label = "STRICT" if self.strict else "WARNING (non-blocking)"
+        lines.append(f"PGPTracker Validation Report [{mode_label}]")
+        lines.append("=" * 60)
+
+        if self.info:
+            lines.append("Info:")
+            for msg in self.info:
+                lines.append(f"  [INFO] {msg}")
+
+        if self.warnings:
+            lines.append("Warnings (informational, non-blocking):")
+            for msg in self.warnings:
+                lines.append(f"  [WARN] {msg}")
+
+        if self.errors:
+            tag = "[ERROR]" if self.strict else "[WARN/ISSUE]"
+            header = "Objective Errors (blocking in --strict):" if self.strict else "Issues Detected (non-blocking without --strict):"
+            lines.append(header)
+            for msg in self.errors:
+                lines.append(f"  {tag} {msg}")
+
+        status = "PASSED" if self.passed else "FAILED"
+        lines.append("-" * 60)
+        lines.append(
+            f"Status: {status} | Errors: {len(self.errors)} | Warnings: {len(self.warnings)}"
+        )
+        return "\n".join(lines)
+
+
+def _check_file_exists_nonempty(path: Path, label: str, report: ValidationReport) -> bool:
+    if not path.exists():
+        report.errors.append(f"{label} file not found: {path}")
+        return False
+    if not path.is_file():
+        report.errors.append(f"{label} path is not a file: {path}")
+        return False
+    if path.stat().st_size == 0:
+        report.errors.append(f"{label} file is empty: {path}")
+        return False
+    return True
+
+
+def _check_md5_if_expected(
+    path: Path,
+    expected_md5: Optional[Dict[str, str]],
+    report: ValidationReport,
+) -> None:
+    if not expected_md5:
+        return
+    expected = expected_md5.get(str(path)) or expected_md5.get(path.name)
+    if not expected:
+        return
+    actual = compute_file_md5(path)
+    if actual != expected.strip().lower():
+        report.errors.append(
+            f"MD5 mismatch for {path.name}: expected {expected.strip().lower()}, got {actual}"
+        )
+    else:
+        report.info.append(f"MD5 verified for {path.name} ({actual[:12]}...)")
+
+
+def _check_proportion_warning(
+    numeric_values: np.ndarray,
+    row_sums: Optional[np.ndarray],
+    report: ValidationReport,
+) -> None:
+    """Emit an informational warning if values look like proportions/relative abundances."""
+    finite = numeric_values[np.isfinite(numeric_values)]
+    if finite.size == 0:
+        return
+    min_v = float(np.min(finite))
+    max_v = float(np.max(finite))
+    if min_v >= 0.0:
+        if max_v <= 1.0 and max_v > 0.0:
+            report.warnings.append(
+                f"Values appear to be proportions/relative abundances (min={min_v:.4g}, max={max_v:.4g} <= 1.0). "
+                "Verify whether raw counts or relative abundances were supplied."
+            )
+            return
+        if row_sums is not None and row_sums.size > 0:
+            pos_sums = row_sums[np.isfinite(row_sums) & (row_sums > 0)]
+            if pos_sums.size > 0:
+                if np.all(np.isclose(pos_sums, 1.0, atol=1e-2)):
+                    report.warnings.append(
+                        "Sample totals are all close to 1.0; table may contain proportions rather than raw counts."
+                    )
+                elif np.all(np.isclose(pos_sums, 100.0, atol=1e-1)):
+                    report.warnings.append(
+                        "Sample totals are all close to 100.0; table may contain percentages rather than raw counts."
+                    )
+
+
+def validate_dataset(
+    *,
+    input_table: Optional[Union[str, Path]] = None,
+    metadata: Optional[Union[str, Path]] = None,
+    marker_nsti: Optional[Union[str, Path]] = None,
+    rep_seqs: Optional[Union[str, Path]] = None,
+    feature_table_biom: Optional[Union[str, Path]] = None,
+    input_format: str = "wide",
+    orientation: str = "D_N",
+    feature_col_name: Optional[str] = None,
+    metadata_id_col: str = "#SampleID",
+    group_col: Optional[str] = None,
+    target_col: Optional[str] = None,
+    sample_col: str = "Sample",
+    value_col: str = "Total_PGPT_Abundance",
+    max_nsti: float = 1.7,
+    expected_md5: Optional[Dict[str, str]] = None,
+    md5_file: Optional[Union[str, Path]] = None,
+    strict: bool = False,
+) -> ValidationReport:
+    """
+    Validate PGPTracker inputs and metadata.
+
+    Objective errors (fail in ``--strict`` mode):
+      - Missing or empty file
+      - Invalid MD5 checksum (when ``expected_md5`` or ``md5_file`` is provided)
+      - Missing required columns
+      - Zero ID intersection between feature table and metadata
+
+    Informational warnings (always non-blocking, even in ``--strict`` mode):
+      - Read / sample retention summary (no rigid 50%/60% cutoff)
+      - NSTI distribution summary (no rigid cutoff)
+      - Values that appear to be proportions / percentages
+      - Class imbalance summary for ``group_col`` / ``target_col``
+    """
+    report = ValidationReport(strict=strict)
+
+    md5_map: Dict[str, str] = {}
+    if md5_file is not None:
+        md5_p = Path(md5_file)
+        if _check_file_exists_nonempty(md5_p, "MD5 checksum", report):
+            md5_map.update(parse_md5_file(md5_p))
+    if expected_md5:
+        for k, v in expected_md5.items():
+            md5_map[str(k)] = v
+            md5_map[Path(str(k)).name] = v
+
+    # Stage 1 raw files (optional)
+    for opt_path, label in ((rep_seqs, "Sequences"), (feature_table_biom, "BIOM feature table")):
+        if opt_path is not None:
+            p = Path(opt_path)
+            if _check_file_exists_nonempty(p, label, report):
+                _check_md5_if_expected(p, md5_map, report)
+                report.info.append(f"{label} OK: {p.name} ({p.stat().st_size} bytes)")
+
+    # Feature table (TSV/CSV)
+    table_samples: Optional[Set[str]] = None
+    if input_table is not None:
+        t_path = Path(input_table)
+        if _check_file_exists_nonempty(t_path, "Input table", report):
+            _check_md5_if_expected(t_path, md5_map, report)
+            try:
+                df_tbl = pl.read_csv(
+                    t_path,
+                    separator="\t",
+                    infer_schema_length=10000,
+                    null_values=["NA", "nan", "NaN", "null", ""],
+                )
+            except Exception as exc:
+                report.errors.append(f"Failed to parse input table {t_path.name}: {exc}")
+                df_tbl = None
+
+            if df_tbl is not None:
+                if df_tbl.height == 0 or len(df_tbl.columns) == 0:
+                    report.errors.append(f"Input table has no data rows/columns: {t_path}")
+                elif input_format == "long":
+                    missing_cols = [c for c in (sample_col, value_col) if c not in df_tbl.columns]
+                    if missing_cols:
+                        report.errors.append(
+                            f"Input table (long) missing required column(s): {', '.join(missing_cols)}"
+                        )
+                    else:
+                        table_samples = set(df_tbl[sample_col].drop_nulls().cast(pl.Utf8).to_list())
+                        report.info.append(
+                            f"Input table (long): {df_tbl.height} rows, {len(table_samples)} unique samples"
+                        )
+                        vals = df_tbl[value_col].cast(pl.Float64, strict=False).drop_nulls().to_numpy()
+                        sample_totals = (
+                            df_tbl.group_by(sample_col)
+                            .agg(pl.col(value_col).cast(pl.Float64, strict=False).sum().alias("_sum"))["_sum"]
+                            .drop_nulls()
+                            .to_numpy()
+                        )
+                        _check_proportion_warning(vals, sample_totals, report)
+                else:
+                    # Wide format
+                    if orientation == "D_N":
+                        id_col = feature_col_name or df_tbl.columns[0]
+                        if id_col not in df_tbl.columns:
+                            report.errors.append(
+                                f"Input table (wide D_N) missing required feature ID column: '{id_col}'"
+                            )
+                        else:
+                            sample_cols = [c for c in df_tbl.columns if c != id_col]
+                            if not sample_cols:
+                                report.errors.append("Input table (wide D_N) contains no sample columns.")
+                            else:
+                                table_samples = set(str(c) for c in sample_cols)
+                                report.info.append(
+                                    f"Input table (wide D_N): {df_tbl.height} features x {len(table_samples)} samples"
+                                )
+                                mat = df_tbl.select(sample_cols).to_numpy().astype(float, copy=False)
+                                col_sums = np.nansum(mat, axis=0)
+                                _check_proportion_warning(mat, col_sums, report)
+                                zero_samples = int(np.sum(col_sums == 0))
+                                if zero_samples > 0:
+                                    report.warnings.append(
+                                        f"Read retention notice: {zero_samples}/{len(sample_cols)} sample(s) "
+                                        "have zero total abundance."
+                                    )
+                    else:
+                        # Wide N_D
+                        id_col = sample_col if sample_col in df_tbl.columns else df_tbl.columns[0]
+                        feat_cols = [c for c in df_tbl.columns if c != id_col]
+                        if not feat_cols:
+                            report.errors.append("Input table (wide N_D) contains no feature columns.")
+                        else:
+                            table_samples = set(df_tbl[id_col].drop_nulls().cast(pl.Utf8).to_list())
+                            report.info.append(
+                                f"Input table (wide N_D): {len(table_samples)} samples x {len(feat_cols)} features"
+                            )
+                            mat = df_tbl.select(feat_cols).to_numpy().astype(float, copy=False)
+                            row_sums = np.nansum(mat, axis=1)
+                            _check_proportion_warning(mat, row_sums, report)
+                            zero_samples = int(np.sum(row_sums == 0))
+                            if zero_samples > 0:
+                                report.warnings.append(
+                                    f"Read retention notice: {zero_samples}/{mat.shape[0]} sample(s) "
+                                    "have zero total abundance."
+                                )
+
+    # Metadata table
+    meta_samples: Optional[Set[str]] = None
+    df_meta: Optional[pl.DataFrame] = None
+    if metadata is not None:
+        m_path = Path(metadata)
+        if _check_file_exists_nonempty(m_path, "Metadata", report):
+            _check_md5_if_expected(m_path, md5_map, report)
+            try:
+                df_meta = pl.read_csv(
+                    m_path,
+                    separator="\t",
+                    infer_schema_length=10000,
+                    null_values=["NA", "nan", "NaN", "null", ""],
+                )
+            except Exception as exc:
+                report.errors.append(f"Failed to parse metadata {m_path.name}: {exc}")
+                df_meta = None
+
+            if df_meta is not None:
+                # Resolve sample ID column
+                resolved_meta_id = None
+                if metadata_id_col in df_meta.columns:
+                    resolved_meta_id = metadata_id_col
+                elif "Sample" in df_meta.columns:
+                    resolved_meta_id = "Sample"
+                elif "#SampleID" in df_meta.columns:
+                    resolved_meta_id = "#SampleID"
+
+                if resolved_meta_id is None:
+                    report.errors.append(
+                        f"Metadata missing required sample ID column '{metadata_id_col}' "
+                        f"(available: {', '.join(df_meta.columns)})"
+                    )
+                else:
+                    meta_samples = set(df_meta[resolved_meta_id].drop_nulls().cast(pl.Utf8).to_list())
+                    report.info.append(f"Metadata: {len(meta_samples)} unique samples")
+
+                for col_req, col_label in ((group_col, "group_col"), (target_col, "target_col")):
+                    if col_req:
+                        if col_req not in df_meta.columns:
+                            report.errors.append(
+                                f"Metadata missing required column '{col_req}' (--{col_label.replace('_', '-')})"
+                            )
+                        else:
+                            series = df_meta[col_req].drop_nulls()
+                            if not series.dtype.is_numeric() or series.n_unique() <= 10:
+                                vc = series.value_counts()
+                                counts = vc["count"].to_list()
+                                if len(counts) >= 2:
+                                    min_c, max_c = min(counts), max(counts)
+                                    ratio = max_c / max(min_c, 1)
+                                    dist_str = ", ".join(
+                                        f"{r[0]}={r[1]}" for r in vc.iter_rows()
+                                    )
+                                    report.info.append(f"Class distribution ({col_req}): {dist_str}")
+                                    if ratio >= 2.0:
+                                        report.warnings.append(
+                                            f"Class imbalance notice for '{col_req}': ratio {ratio:.2f}:1 "
+                                            f"({dist_str}). Informational only."
+                                        )
+
+    # Sample ID intersection check (objective error ONLY if intersection is 0)
+    if table_samples is not None and meta_samples is not None:
+        overlap = table_samples & meta_samples
+        if len(overlap) == 0:
+            report.errors.append(
+                f"Zero sample ID intersection between input table ({len(table_samples)} samples) "
+                f"and metadata ({len(meta_samples)} samples)."
+            )
+        else:
+            retention_pct = 100.0 * len(overlap) / max(len(table_samples), 1)
+            report.info.append(
+                f"Sample ID overlap: {len(overlap)}/{len(table_samples)} table samples matched "
+                f"({retention_pct:.1f}% retention)"
+            )
+            if len(overlap) < len(table_samples) or len(overlap) < len(meta_samples):
+                report.warnings.append(
+                    f"Partial sample retention: {len(overlap)} shared samples "
+                    f"(table={len(table_samples)}, metadata={len(meta_samples)}, retention={retention_pct:.1f}%). "
+                    "Informational only."
+                )
+
+    # Optional NSTI file check (purely informational warning, no hard cutoff)
+    if marker_nsti is not None:
+        n_path = Path(marker_nsti)
+        if _check_file_exists_nonempty(n_path, "Marker NSTI", report):
+            _check_md5_if_expected(n_path, md5_map, report)
+            try:
+                df_nsti = pl.read_csv(
+                    n_path,
+                    separator="\t",
+                    infer_schema_length=10000,
+                    null_values=["NA", "nan", "NaN", "null", ""],
+                )
+                nsti_col = next(
+                    (c for c in df_nsti.columns if "nsti" in c.lower()), None
+                )
+                if nsti_col is None:
+                    report.errors.append(
+                        f"Marker NSTI file missing NSTI column (available: {', '.join(df_nsti.columns)})"
+                    )
+                else:
+                    nsti_vals = df_nsti[nsti_col].cast(pl.Float64, strict=False).drop_nulls().to_numpy()
+                    if nsti_vals.size > 0:
+                        above = int(np.sum(nsti_vals > max_nsti))
+                        pct_above = 100.0 * above / nsti_vals.size
+                        med = float(np.median(nsti_vals))
+                        mean_v = float(np.mean(nsti_vals))
+                        report.info.append(
+                            f"NSTI summary ({nsti_vals.size} ASVs): median={med:.3f}, mean={mean_v:.3f}, "
+                            f"above {max_nsti}: {above} ({pct_above:.1f}%)"
+                        )
+                        if above > 0:
+                            report.warnings.append(
+                                f"NSTI notice: {above}/{nsti_vals.size} ASVs ({pct_above:.1f}%) exceed "
+                                f"max_nsti={max_nsti}. Informational only."
+                            )
+            except Exception as exc:
+                report.errors.append(f"Failed to parse marker NSTI file {n_path.name}: {exc}")
+
+    return report

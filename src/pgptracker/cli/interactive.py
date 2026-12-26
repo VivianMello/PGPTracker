@@ -14,7 +14,8 @@ from pgptracker.stage1_processing.pipeline_st1 import run_pipeline
 from pgptracker.stage2_analysis.pipeline_st2 import run_stage2_pipeline
 from pgptracker.cli.subcommands import (export_command, place_seqs_command,
     hsp_command, metagenome_command, classify_command, merge_command,
-    unstratify_pgpt_command, stratify_pgpt_command, clr_command, analysis_command)
+    unstratify_pgpt_command, stratify_pgpt_command, clr_command, analysis_command,
+    validate_command)
 from pgptracker.utils.env_manager import detect_available_cores, detect_available_memory
 
 # --- Input Helper Functions ---
@@ -381,10 +382,39 @@ def _prompt_analysis() -> argparse.Namespace:
     args.ml_max_features = 2000
     args.boruta_max_iter = 100
     args.n_jobs = -1
+    args.generate_report = True
+    args.export_mqc = False
+    args.export_r = False
     args.tsne_perplexity = 30.0
     args.verbose = True 
     args.plot_formats = ['png', 'pdf', 'svg'] 
     
+    return args
+
+
+def _prompt_validate() -> argparse.Namespace:
+    """Prompts for 'validate' command (QC & Input Validation)."""
+    print("\n=== VALIDATE: Input Files & Metadata QC ===\n")
+    args = argparse.Namespace()
+    args.input_table = _ask_path("Path to Feature Table TSV (optional, press Enter to skip)", must_exist=False, optional=True)
+    args.metadata = _ask_path("Path to Metadata TSV (optional, press Enter to skip)", must_exist=False, optional=True)
+    args.marker_nsti = _ask_path("Path to marker_nsti_predicted.tsv(.gz) (optional, press Enter to skip)", must_exist=False, optional=True)
+    args.rep_seqs = None
+    args.feature_table = None
+    args.input_format = _ask_choice("Input Table Format:", choices=['wide', 'long'], default='wide')
+    args.orientation = 'D_N'
+    args.feature_col_name = None
+    if args.input_format == 'wide':
+        args.orientation = _ask_choice("Table Orientation:", choices=['D_N', 'N_D'], default='D_N')
+    args.metadata_id_col = _ask_string("Metadata Sample ID column", default="#SampleID")
+    group_raw = input("  → Grouping column to check (optional, press Enter to skip): ").strip()
+    args.group_col = group_raw or None
+    args.target_col = None
+    args.sample_col = "Sample"
+    args.value_col = "Total_PGPT_Abundance"
+    args.max_nsti = 1.7
+    args.md5 = _ask_path("Path to MD5 checksum file (optional, press Enter to skip)", must_exist=False, optional=True)
+    args.strict = _ask_yes_no("Enable strict mode (fail on objective errors)?", default=False)
     return args
 
 # --- Main Interactive Loop ---
@@ -410,6 +440,8 @@ def run_interactive_mode() -> int:
         # Stage 2
         '10': ('analysis', 'Run Stage 2 Pipeline (Stats & ML)', _prompt_analysis, analysis_command),
         '11': ('clr', 'Manual CLR Normalization', _prompt_clr, clr_command),
+        # Utilities
+        '12': ('validate', 'Validate input files & metadata (QC)', _prompt_validate, validate_command),
     }
     
     try:
@@ -425,6 +457,11 @@ def run_interactive_mode() -> int:
         for key in ['10', '11']:
              cmd_name, description, _, _ = SUBCOMMANDS[key]
              print(f"  [{key}] {description}")
+
+        print("\n [Utilities]")
+        for key in ['12']:
+             cmd_name, description, _, _ = SUBCOMMANDS[key]
+             print(f"  [{key}] {description}")
              
         print("─" * 60)
         print("  [q] Quit")
@@ -432,7 +469,7 @@ def run_interactive_mode() -> int:
         
         # Get user choice
         while True:
-            choice = input("\nSelect a command [1-11, q]: ").strip().lower()
+            choice = input("\nSelect a command [1-12, q]: ").strip().lower()
             
             if choice == 'q':
                 print("Exiting PGPTracker Interactive Mode.")
@@ -442,7 +479,7 @@ def run_interactive_mode() -> int:
                 cmd_name, description, prompt_func, handler_func = SUBCOMMANDS[choice]
                 break
             
-            print("  Invalid choice. Please select a number 1-11 or 'q' to quit.")
+            print("  Invalid choice. Please select a number 1-12 or 'q' to quit.")
         
         # Collect arguments for selected subcommand
         args = prompt_func()

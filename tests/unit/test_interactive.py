@@ -298,6 +298,9 @@ def test_interactive_prompt_analysis_sets_ml_defaults_and_matches_cli(tmp_path):
         "ml_max_features",
         "boruta_max_iter",
         "n_jobs",
+        "generate_report",
+        "export_mqc",
+        "export_r",
     ):
         assert hasattr(interactive_args, attr), f"Missing attribute {attr} on interactive args"
         assert getattr(interactive_args, attr) == getattr(cli_args, attr)
@@ -337,3 +340,36 @@ def test_interactive_option_10_dispatches_analysis_with_ml_defaults(mock_analysi
     assert dispatched_args.ml_max_features == 2000
     assert dispatched_args.boruta_max_iter == 100
     assert dispatched_args.n_jobs == -1
+    assert dispatched_args.generate_report is True
+    assert dispatched_args.export_mqc is False
+    assert dispatched_args.export_r is False
+
+
+@patch("pgptracker.cli.interactive.validate_command", return_value=0)
+def test_interactive_option_12_dispatches_validate(mock_validate, tmp_path):
+    """Verify option 12 in interactive mode dispatches validate_command."""
+    table_path = tmp_path / "pgpt.tsv"
+    meta_path = tmp_path / "meta.tsv"
+    table_path.write_text("Lv3\tS1\nP1\t10\n", encoding="utf-8")
+    meta_path.write_text("#SampleID\tGroup\nS1\tA\n", encoding="utf-8")
+
+    inputs = [
+        "12",             # select validate
+        str(table_path),  # input_table
+        str(meta_path),   # metadata
+        "",               # marker_nsti (skip)
+        "1",              # wide
+        "1",              # D_N
+        "",               # metadata_id_col (#SampleID)
+        "Group",          # group_col
+        "",               # md5 (skip)
+        "y",              # strict -> True
+    ]
+    with patch("builtins.input", side_effect=inputs):
+        rc = run_interactive_mode()
+
+    assert rc == 0
+    mock_validate.assert_called_once()
+    args = mock_validate.call_args[0][0]
+    assert args.strict is True
+    assert args.group_col == "Group"

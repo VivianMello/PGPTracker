@@ -195,6 +195,36 @@ def analysis_command(args: argparse.Namespace) -> int:
         print(f"[ERROR] Analysis pipeline failed: {e}")
         return 1
 
+
+def validate_command(args: argparse.Namespace) -> int:
+    """Validate Stage 1/2 input files and metadata (warnings by default, --strict for objective errors)."""
+    from pgptracker.utils.validator import validate_dataset
+
+    try:
+        report = validate_dataset(
+            input_table=getattr(args, "input_table", None),
+            metadata=getattr(args, "metadata", None),
+            marker_nsti=getattr(args, "marker_nsti", None),
+            rep_seqs=getattr(args, "rep_seqs", None),
+            feature_table_biom=getattr(args, "feature_table", None),
+            input_format=getattr(args, "input_format", "wide"),
+            orientation=getattr(args, "orientation", "D_N"),
+            feature_col_name=getattr(args, "feature_col_name", None),
+            metadata_id_col=getattr(args, "metadata_id_col", "#SampleID"),
+            group_col=getattr(args, "group_col", None),
+            target_col=getattr(args, "target_col", None),
+            sample_col=getattr(args, "sample_col", "Sample"),
+            value_col=getattr(args, "value_col", "Total_PGPT_Abundance"),
+            max_nsti=getattr(args, "max_nsti", 1.7),
+            md5_file=getattr(args, "md5", None),
+            strict=getattr(args, "strict", False),
+        )
+        print(report.format_summary())
+        return report.exit_code
+    except Exception as e:
+        print(f"[ERROR] Validation failed: {e}", file=sys.stderr)
+        return 1
+
 # --- Registration ---
 
 parent_parser = argparse.ArgumentParser(add_help=False)
@@ -301,6 +331,12 @@ def register_analysis_command(subparsers):
     p.add_argument("--n-jobs", type=int, default=-1,
                    help="Number of parallel worker jobs for ML models (default: -1)")
     p.add_argument("--tsne-perplexity", type=float, default=30.0)
+    p.add_argument("--no-report", dest="generate_report", action="store_false", default=True,
+                   help="Disable offline HTML report generation at the end of Stage 2")
+    p.add_argument("--export-mqc", action="store_true", default=False,
+                   help="Export MultiQC custom-content tables (*_mqc.tsv)")
+    p.add_argument("--export-r", action="store_true", default=False,
+                   help="Export R/phyloseq bundle under exports/r_phyloseq/ (no rpy2 required)")
     
     # Re-added arguments:
     p.add_argument("--plot-formats", nargs="+", default=["png", "pdf"], choices=["png", "pdf", "svg", "html"], 
@@ -308,3 +344,33 @@ def register_analysis_command(subparsers):
     p.add_argument("-v", "--verbose", action="store_true", help="Enable detailed logging")
     
     p.set_defaults(func=analysis_command)
+
+
+def register_validate_command(subparsers):
+    p = subparsers.add_parser(
+        "validate",
+        parents=[parent_parser],
+        help="Validate input tables, metadata, checksums, and QC summaries",
+    )
+    p.add_argument("-i", "--input-table", default=None, help="Feature table TSV (wide or long)")
+    p.add_argument("-m", "--metadata", default=None, help="Sample metadata TSV")
+    p.add_argument("--marker-nsti", default=None, help="Optional PICRUSt2 marker_nsti_predicted.tsv(.gz)")
+    p.add_argument("--rep-seqs", default=None, help="Optional Stage 1 sequences (.qza/.fna)")
+    p.add_argument("--feature-table", default=None, help="Optional Stage 1 feature table (.qza/.biom)")
+    p.add_argument("--input-format", default="wide", choices=["wide", "long"])
+    p.add_argument("--orientation", default="D_N", choices=["D_N", "N_D"])
+    p.add_argument("--feature-col-name", default=None)
+    p.add_argument("--metadata-id-col", default="#SampleID")
+    p.add_argument("--group-col", default=None)
+    p.add_argument("--target-col", default=None)
+    p.add_argument("--sample-col", default="Sample")
+    p.add_argument("--value-col", default="Total_PGPT_Abundance")
+    p.add_argument("--max-nsti", type=float, default=1.7)
+    p.add_argument("--md5", default=None, help="Optional MD5 checksum file to verify inputs")
+    p.add_argument(
+        "--strict",
+        action="store_true",
+        default=False,
+        help="Fail (exit 1) on objective errors (missing/empty files, invalid MD5, zero ID overlap, missing required columns)",
+    )
+    p.set_defaults(func=validate_command)

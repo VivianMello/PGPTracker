@@ -377,3 +377,112 @@ class TestValidateInputsReturnValues:
         # Check format values
         assert result['seq_format'] in ['qza', 'fasta']
         assert result['table_format'] in ['qza', 'biom']
+
+
+class TestValidateDatasetAndCLI:
+    """Tests for validate_dataset and `pgptracker validate` (warning vs --strict)."""
+
+    def test_default_warning_mode_never_blocks_and_strict_blocks_objective_errors(self, tmp_path):
+        from pgptracker.utils.validator import validate_dataset, compute_file_md5
+
+        tbl = tmp_path / "pgpt.tsv"
+        meta = tmp_path / "meta.tsv"
+        tbl.write_text("Lv3\tS1\tS2\nP1\t10\t20\n", encoding="utf-8")
+        # Zero ID overlap with table
+        meta.write_text("#SampleID\tGroup\nS99\tA\nS100\tB\n", encoding="utf-8")
+
+        md5_file = tmp_path / "checksums.md5"
+        md5_file.write_text(f"deadbeef000000000000000000000000  {tbl.name}\n", encoding="utf-8")
+
+        # Default (warning) mode: non-blocking (exit_code == 0)
+        rep_warn = validate_dataset(
+            input_table=tbl,
+            metadata=meta,
+            group_col="MissingCol",
+            md5_file=md5_file,
+            strict=False,
+        )
+        assert rep_warn.passed is True
+        assert rep_warn.exit_code == 0
+        assert len(rep_warn.errors) >= 3  # invalid MD5, missing group_col, zero intersection
+
+        # Strict mode: fails on objective errors (exit_code == 1)
+        rep_strict = validate_dataset(
+            input_table=tbl,
+            metadata=meta,
+            group_col="MissingCol",
+            md5_file=md5_file,
+            strict=True,
+        )
+        assert rep_strict.passed is False
+        assert rep_strict.exit_code == 1
+        summary = rep_strict.format_summary()
+        assert "MD5 mismatch" in summary
+        assert "MissingCol" in summary
+        assert "Zero sample ID intersection" in summary
+
+        # Valid MD5 + matching IDs + valid column passes in strict mode
+        good_meta = tmp_path / "good_meta.tsv"
+        good_meta.write_text("#SampleID\tGroup\nS1\tA\nS2\tB\n", encoding="utf-8")
+        good_md5 = tmp_path / "good.md5"
+        good_md5.write_text(f"{compute_file_md5(tbl)}  {tbl.name}\n", encoding="utf-8")
+        rep_ok = validate_dataset(
+            input_table=tbl,
+            metadata=good_meta,
+            group_col="Group",
+            md5_file=good_md5,
+            strict=True,
+        )
+        assert rep_ok.passed is True
+        assert rep_ok.exit_code == 0
+        assert rep_ok.errors == []
+
+    def test_informational_warnings_never_fail_even_in_strict_mode(self, tmp_path):
+        """Low sample retention (<50%), high NSTI, proportions, and class imbalance are warnings only."""
+        from pgptracker.utils.validator import validate_dataset
+
+        # Proportions (<= 1.0), 10 samples in table, only 3 in metadata (30% retention)
+        tbl = tmp_path / "proportions.tsv"
+        header = "\t".join(["Lv3"] + [f"S{i}" for i in range(1, 11)])
+        row1 = "\t".join(["P1"] + ["0.25"] * 10)
+        row2 = "\t".join(["P2"] + ["0.75"] * 10)
+        tbl.write_text(f"{header}\n{row1}\n{row2}\n", encoding="utf-8")
+
+        # Severe class imbalance (10:1)
+        meta_lines = ["#SampleID\tGroup", "S1\tA", "S2\tA", "S3\tA"] + [
+            f"S_extra_{i}\tA" for i in range(7)
+        ] + ["S_minor\tB"]
+        meta = tmp_path / "meta.tsv"
+        meta.write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
+
+        # High NSTI (100% above 1.7)
+        nsti = tmp_path / "marker_nsti.tsv"
+        nsti.write_text("sequence\t16S_rRNA_Count\tmetadata_NSTI\nASV1\t2\t2.5\nASV2\t1\t3.1\n", encoding="utf-8")
+
+        rep = validate_dataset(
+            input_table=tbl,
+            metadata=meta,
+            marker_nsti=nsti,
+            group_col="Group",
+            strict=True,
+        )
+        assert rep.passed is True
+        assert rep.exit_code == 0
+        assert rep.errors == []
+        joined_warnings = "\n".join(rep.warnings).lower()
+        assert "proportion" in joined_warnings
+        assert "retention" in joined_warnings
+        assert "imbalance" in joined_warnings
+        assert "nsti" in joined_warnings
+
+    def test_cli_validate_subcommand(self, tmp_path):
+        from pgptracker.cli.cli import create_parser
+
+        missing = tmp_path / "does_not_exist.tsv"
+        parser = create_parser()
+
+        args_warn = parser.parse_args(["validate", "-i", str(missing)])
+        assert args_warn.func(args_warn) == 0
+
+        args_strict = parser.parse_args(["validate", "-i", str(missing), "--strict"])
+        assert args_strict.func(args_strict) == 1
