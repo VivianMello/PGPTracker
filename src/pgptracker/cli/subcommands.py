@@ -288,6 +288,18 @@ def register_analysis_command(subparsers):
     p.add_argument("--no-stats", dest="run_stats", action="store_false", default=True)
     p.add_argument("--no-ml", dest="run_ml", action="store_false", default=True)
     p.add_argument("--ml-type", default="classification", choices=["classification", "regression"])
+    p.add_argument("--ml-screen", default="unsupervised", choices=["unsupervised", "supervised"],
+                   help="Feature screening mode for ML: unsupervised pre-filter (default) or supervised nested-CV Pipeline")
+    p.add_argument("--ml-min-prevalence", type=float, default=0.1,
+                   help="Minimum sample prevalence fraction [0, 1] for unsupervised ML pre-filter (default: 0.1)")
+    p.add_argument("--ml-min-variance", type=float, default=0.0,
+                   help="Minimum CLR variance threshold for unsupervised ML pre-filter (default: 0.0)")
+    p.add_argument("--ml-max-features", type=int, default=2000,
+                   help="Maximum number of features retained for ML (default: 2000)")
+    p.add_argument("--boruta-max-iter", type=int, default=100,
+                   help="Maximum Boruta iterations (default: 100)")
+    p.add_argument("--n-jobs", type=int, default=-1,
+                   help="Number of parallel worker jobs for ML models (default: -1)")
     p.add_argument("--tsne-perplexity", type=float, default=30.0)
     
     # Re-added arguments:

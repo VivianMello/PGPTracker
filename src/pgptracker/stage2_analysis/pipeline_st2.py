@@ -1,6 +1,7 @@
 # src/pgptracker/stage2_analysis/pipeline_st2.py
 
 import argparse
+import json
 import sys
 import gc
 from pathlib import Path
@@ -15,7 +16,8 @@ from pgptracker.stage2_analysis.ordination import run_pca, run_tsne
 from pgptracker.stage2_analysis.statistics import (
     kruskal_wallis_test, mann_whitney_u_test, fdr_correction)
 from pgptracker.stage2_analysis.clustering_ML import (
-    run_random_forest, run_lasso_cv, run_boruta)
+    run_random_forest, run_lasso_cv, run_boruta,
+    unsupervised_feature_prefilter, run_supervised_cv_pipeline)
 from pgptracker.stage2_analysis.visualizations import (
     plot_ordination, plot_alpha_diversity, plot_feature_importance,
     plot_volcano, plot_heatmap)
@@ -200,22 +202,62 @@ def run_stage2_pipeline(args: argparse.Namespace):
         logger.info(f"Step 4: Machine Learning (Target: {args.target_col})...")
         ml_dir = output_dir / "machine_learning"
         ml_dir.mkdir(exist_ok=True)
-        stats_dir = output_dir / "statistics"
 
-        df_ml = df_clr 
-        stats_path = stats_dir / "differential_abundance_results.tsv"
-        if stats_path.exists(): 
-            df_stats = pl.read_csv(stats_path, separator="\t")
-            significant_features = df_stats.filter(pl.col("q_value") < 0.05).sort("q_value").head(2000)["Feature"].to_list()
-            
-            if not significant_features:
-                logger.warning("No significant features found. Running ML on full data.")
-            else:
-                logger.info(f"  -> Training ML model using {len(significant_features)} significant features.")
-                df_ml = df_clr.select(["Sample"] + significant_features)
+        ml_min_prevalence = getattr(args, "ml_min_prevalence", 0.1)
+        ml_min_variance = getattr(args, "ml_min_variance", 0.0)
+        ml_max_features = getattr(args, "ml_max_features", 2000)
+        ml_screen = getattr(args, "ml_screen", "unsupervised")
+        boruta_max_iter = getattr(args, "boruta_max_iter", 100)
+        n_jobs = getattr(args, "n_jobs", -1)
 
-        rf_res = run_random_forest(
-            df_ml, df_meta, 'Sample', args.target_col, analysis_type=args.ml_type)
+        if ml_screen == "supervised":
+            # Unsupervised prevalence/variance cleanup first; supervised top-K screening
+            # runs strictly inside a Pipeline with nested CV to prevent data leakage.
+            df_ml, kept_feats = unsupervised_feature_prefilter(
+                df_clr,
+                sample_id_col="Sample",
+                df_wide_N_D_raw=df_raw,
+                min_prevalence=ml_min_prevalence,
+                min_variance=ml_min_variance,
+                max_features=None,
+            )
+            logger.info(
+                f"  -> Running supervised nested-CV Pipeline on {len(kept_feats)} "
+                f"unsupervised-filtered features (max_features={ml_max_features})."
+            )
+            rf_res, cv_summary = run_supervised_cv_pipeline(
+                df_ml,
+                df_meta,
+                'Sample',
+                args.target_col,
+                analysis_type=args.ml_type,
+                max_features=ml_max_features,
+                n_jobs=n_jobs,
+            )
+            with open(ml_dir / "supervised_cv_summary.json", "w", encoding="utf-8") as fh:
+                json.dump(cv_summary, fh, indent=2)
+        else:
+            # Default: purely unsupervised pre-filter (no target/group leakage and safe
+            # when --group-col != --target-col).
+            df_ml, kept_feats = unsupervised_feature_prefilter(
+                df_clr,
+                sample_id_col="Sample",
+                df_wide_N_D_raw=df_raw,
+                min_prevalence=ml_min_prevalence,
+                min_variance=ml_min_variance,
+                max_features=ml_max_features,
+            )
+            logger.info(
+                f"  -> Training ML model using {len(kept_feats)} unsupervised-filtered features."
+            )
+            rf_res = run_random_forest(
+                df_ml,
+                df_meta,
+                'Sample',
+                args.target_col,
+                analysis_type=args.ml_type,
+                n_jobs=n_jobs,
+            )
         
         rf_res.write_csv(ml_dir / "random_forest_importance.tsv", separator="\t")
         
@@ -224,8 +266,8 @@ def run_stage2_pipeline(args: argparse.Namespace):
         # FIX: Remove limit. Send full importance list for diversity filtering.
         top_ml_feats = rf_res["Feature"].to_list()
         
-        if top_ml_feats:
-                plot_heatmap(
+        if top_ml_feats and args.group_col in df_meta.columns:
+            plot_heatmap(
                 df_clr, df_meta, 'Sample', args.group_col,
                 feature_list=top_ml_feats, 
                 top_n_features=20, 
@@ -233,7 +275,9 @@ def run_stage2_pipeline(args: argparse.Namespace):
                 formats=plot_formats)
 
         if args.ml_type == 'regression':
-            lasso_res = run_lasso_cv(df_clr, df_meta, 'Sample', args.target_col)
+            lasso_res = run_lasso_cv(
+                df_ml, df_meta, 'Sample', args.target_col, n_jobs=n_jobs
+            )
             lasso_res.write_csv(ml_dir / "lasso_coefficients.tsv", separator="\t")
             if not lasso_res.is_empty():
                 plot_feature_importance(lasso_res, title="Lasso Coefficients", 
@@ -242,7 +286,15 @@ def run_stage2_pipeline(args: argparse.Namespace):
                 logger.warning("LassoCV returned 0 non-zero coefficients; skipping lasso_importance plot.")
                                     
         if args.ml_type == 'classification':
-            boruta_res = run_boruta(df_clr, df_meta, 'Sample', args.target_col)
+            boruta_res = run_boruta(
+                df_ml,
+                df_meta,
+                'Sample',
+                args.target_col,
+                max_depth=5,
+                max_iter=boruta_max_iter,
+                n_jobs=n_jobs,
+            )
             boruta_res.write_csv(ml_dir / "boruta_selection.tsv", separator="\t")
 
     logger.info("Stage 2 Pipeline Completed Successfully.")

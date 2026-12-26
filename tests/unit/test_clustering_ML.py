@@ -167,3 +167,92 @@ class TestMachineLearning:
                 df_ml_N_D_clr, metadata_class, 'Sample', 
                 'Group', 'regression'
             )
+
+    def test_unsupervised_feature_prefilter(self):
+        """Verifies unsupervised prevalence, variance, and max_features filtering without touching metadata."""
+        from pgptracker.stage2_analysis.clustering_ML import unsupervised_feature_prefilter
+
+        df_raw = pl.DataFrame({
+            "Sample": [f"S{i}" for i in range(10)],
+            "Rare":   [10.0] + [0.0] * 9,                     # prevalence 0.1 < 0.3 -> dropped
+            "Const":  [5.0] * 10,                             # variance 0.0 < 0.01 -> dropped
+            "LowVar": [1.0, 1.3] * 5,                         # variance 0.0225 >= 0.01 -> kept, then dropped by max_features=2
+            "MidVar": [1.0, 2.0] * 5,                         # variance 0.25 -> top 2
+            "HiVar":  [0.0, 10.0] * 5,                        # variance 25.0 -> top 1
+        })
+        df_clr = df_raw.clone()
+
+        df_filt, kept = unsupervised_feature_prefilter(
+            df_clr,
+            sample_id_col="Sample",
+            df_wide_N_D_raw=df_raw,
+            min_prevalence=0.3,
+            min_variance=0.01,
+            max_features=2,
+        )
+
+        assert kept == ["HiVar", "MidVar"]
+        assert df_filt.columns == ["Sample", "HiVar", "MidVar"]
+
+    def test_no_leakage_shuffled_y_supervised_cv_pipeline(self):
+        """
+        Anti-leakage test: on pure high-dimensional Gaussian noise (N=40, D=500)
+        with shuffled balanced binary labels y, supervised screening inside nested CV
+        must remain near chance (~0.5) rather than inflating accuracy via leakage.
+        """
+        from pgptracker.stage2_analysis.clustering_ML import run_supervised_cv_pipeline
+
+        rng = np.random.default_rng(12345)
+        n_samples, n_features = 40, 500
+        X_noise = rng.normal(size=(n_samples, n_features))
+        y_labels = np.array(["A"] * (n_samples // 2) + ["B"] * (n_samples // 2))
+        rng.shuffle(y_labels)
+
+        samples = [f"S{i:02d}" for i in range(n_samples)]
+        df_clr = pl.DataFrame(
+            {"Sample": samples, **{f"F{j:03d}": X_noise[:, j] for j in range(n_features)}}
+        )
+        meta = pl.DataFrame({"Sample": samples, "Group": y_labels.tolist()})
+
+        imp_df, summary = run_supervised_cv_pipeline(
+            df_clr,
+            meta,
+            sample_id_col="Sample",
+            target_col="Group",
+            analysis_type="classification",
+            max_features=20,
+            n_splits=5,
+            inner_splits=3,
+            random_state=42,
+            n_jobs=1,
+        )
+
+        assert imp_df.height == n_features
+        assert summary["mode"] == "supervised_nested_cv"
+        assert len(summary["cv_scores"]) == 5
+        # Without leakage on shuffled y, accuracy stays near 0.5 (well below leaky ~0.95)
+        assert summary["cv_mean"] < 0.75
+
+    def test_run_boruta_max_depth_max_iter_n_jobs(self, df_ml_N_D_clr, metadata_class, mocker):
+        """Verifies run_boruta uses max_depth=5 by default and forwards max_iter and n_jobs."""
+        from pgptracker.stage2_analysis import clustering_ML
+
+        rf_spy = mocker.spy(clustering_ML, "RandomForestClassifier")
+        boruta_spy = mocker.spy(clustering_ML, "BorutaPy")
+
+        res = run_boruta(
+            df_ml_N_D_clr,
+            metadata_class,
+            "Sample",
+            "Group",
+            random_state=42,
+            max_iter=25,
+            n_jobs=1,
+        )
+
+        assert res.height == 3
+        rf_kwargs = rf_spy.call_args.kwargs
+        assert rf_kwargs["max_depth"] == 5
+        assert rf_kwargs["n_jobs"] == 1
+        boruta_kwargs = boruta_spy.call_args.kwargs
+        assert boruta_kwargs["max_iter"] == 25

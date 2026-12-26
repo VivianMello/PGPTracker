@@ -200,3 +200,49 @@ def test_run_stage2_pipeline_regression_end_to_end(tmp_path):
         ["rf_importance", "heatmap_ml_top20", "lasso_importance"],
         ["png", "pdf"],
     )
+
+
+def test_run_stage2_group_col_neq_target_col_and_supervised_screen(tmp_path):
+    """
+    Verifies that when --group-col != --target-col, ML does NOT filter features
+    using differential abundance results from group_col, and supports --ml-screen supervised.
+    """
+    table_path, meta_path = _build_synthetic_stage2_inputs(tmp_path)
+    out_dir = tmp_path / "stage2_supervised"
+
+    args = argparse.Namespace(
+        input_table=str(table_path),
+        metadata=str(meta_path),
+        output_dir=str(out_dir),
+        group_col="env_feature",
+        target_col="ph",
+        orientation="D_N",
+        feature_col_name="Lv3",
+        input_format="long",
+        metadata_id_col="CustomSampleID",
+        run_stats=True,
+        run_ml=True,
+        ml_type="regression",
+        ml_screen="supervised",
+        ml_min_prevalence=0.1,
+        ml_min_variance=0.0,
+        ml_max_features=8,
+        boruta_max_iter=20,
+        n_jobs=1,
+        tsne_perplexity=3.0,
+        plot_formats=["png"],
+        verbose=False,
+    )
+
+    run_stage2_pipeline(args)
+
+    ml_dir = out_dir / "machine_learning"
+    rf_file = ml_dir / "random_forest_importance.tsv"
+    cv_file = ml_dir / "supervised_cv_summary.json"
+    assert rf_file.exists()
+    assert cv_file.exists()
+
+    df_rf = pl.read_csv(rf_file, separator="\t")
+    # All 10 features appear in importance table (not truncated by group_col q < 0.05)
+    assert df_rf.height == 10
+    assert "FamC|PGPT_N" in df_rf["Feature"].to_list()
