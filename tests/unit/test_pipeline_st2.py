@@ -246,3 +246,48 @@ def test_run_stage2_group_col_neq_target_col_and_supervised_screen(tmp_path):
     # All 10 features appear in importance table (not truncated by group_col q < 0.05)
     assert df_rf.height == 10
     assert "FamC|PGPT_N" in df_rf["Feature"].to_list()
+    # Offline HTML report is enabled by default
+    assert (out_dir / "stage2_report.html").exists()
+
+
+def test_run_stage2_exports_and_no_report_flag(tmp_path):
+    """Verify --no-report suppresses HTML report while --export-mqc and --export-r write outputs."""
+    table_path, meta_path = _build_synthetic_stage2_inputs(tmp_path)
+    out_dir = tmp_path / "stage2_exports"
+
+    args = argparse.Namespace(
+        input_table=str(table_path),
+        metadata=str(meta_path),
+        output_dir=str(out_dir),
+        group_col="env_feature",
+        target_col=None,
+        orientation="D_N",
+        feature_col_name="Lv3",
+        input_format="long",
+        metadata_id_col="CustomSampleID",
+        run_stats=True,
+        run_ml=False,
+        ml_type="classification",
+        generate_report=False,
+        export_mqc=True,
+        export_r=True,
+        tsne_perplexity=3.0,
+        plot_formats=["png"],
+        verbose=False,
+    )
+
+    run_stage2_pipeline(args)
+
+    assert not (out_dir / "stage2_report.html").exists()
+    assert (out_dir / "multiqc" / "pgptracker_alpha_diversity_mqc.tsv").exists()
+    assert (out_dir / "multiqc" / "pgptracker_diff_abundance_mqc.tsv").exists()
+    r_dir = out_dir / "exports" / "r_phyloseq"
+    for fname in (
+        "otu_table.tsv",
+        "clr_table.tsv",
+        "tax_table.tsv",
+        "sample_data.tsv",
+        "load_pgptracker_phyloseq.R",
+    ):
+        assert (r_dir / fname).exists()
+

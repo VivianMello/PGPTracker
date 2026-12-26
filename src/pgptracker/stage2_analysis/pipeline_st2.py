@@ -21,6 +21,9 @@ from pgptracker.stage2_analysis.clustering_ML import (
 from pgptracker.stage2_analysis.visualizations import (
     plot_ordination, plot_alpha_diversity, plot_feature_importance,
     plot_volcano, plot_heatmap)
+from pgptracker.stage2_analysis.report_html import (
+    generate_stage2_html_report, export_multiqc_tables)
+from pgptracker.stage2_analysis.export_r import export_for_r_phyloseq
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 # Setup Logger
@@ -296,5 +299,27 @@ def run_stage2_pipeline(args: argparse.Namespace):
                 n_jobs=n_jobs,
             )
             boruta_res.write_csv(ml_dir / "boruta_selection.tsv", separator="\t")
+
+    # --- STEP 5: EXPORTS & OFFLINE REPORT ---
+    if getattr(args, "export_r", False):
+        logger.info("Step 5a: Exporting R/phyloseq bundle...")
+        export_for_r_phyloseq(
+            df_raw, df_clr, df_meta, output_dir, sample_id_col="Sample"
+        )
+
+    if getattr(args, "export_mqc", False):
+        logger.info("Step 5b: Exporting MultiQC custom-content tables...")
+        export_multiqc_tables(output_dir)
+
+    if getattr(args, "generate_report", True):
+        logger.info("Step 5c: Generating offline Stage 2 HTML report...")
+        generate_stage2_html_report(
+            output_dir=output_dir,
+            group_col=args.group_col,
+            target_col=args.target_col if args.run_ml else None,
+            ml_type=args.ml_type if args.run_ml else None,
+            n_samples=df_clr.height,
+            n_features=max(0, len(df_clr.columns) - 1),
+        )
 
     logger.info("Stage 2 Pipeline Completed Successfully.")
