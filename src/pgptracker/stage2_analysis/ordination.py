@@ -1,7 +1,6 @@
 # src/pgptracker/stage2_analysis/ordination.py
 import polars as pl
 import numpy as np
-import skbio
 from skbio.stats.distance import DistanceMatrix
 from skbio.stats.ordination import OrdinationResults, pcoa
 from sklearn.decomposition import PCA as SklearnPCA

@@ -21,7 +21,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from pgptracker.utils.env_manager import run_tool_command
+from pgptracker.utils.env_manager import format_subprocess_error, run_tool_command
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 logger = logging.getLogger(__name__)
@@ -174,42 +174,11 @@ def compute_ref_msa_column_fingerprints(
     return ref_ids, col_hashes
 
 
-def _read_stockholm_rf_string(stockholm_path: Path) -> str:
-    """Stream Stockholm file to extract the concatenated ``#=GC RF`` annotation."""
-    rf_parts: List[str] = []
-    saw_header = False
-    saw_end = False
-
-    with open(stockholm_path, "r", encoding="utf-8") as fh:
-        for line_idx, raw in enumerate(fh):
-            line = raw.rstrip("\r\n")
-            if line_idx == 0:
-                if "# STOCKHOLM" not in line:
-                    raise RuntimeError(
-                        f"Invalid Stockholm file '{stockholm_path}': missing '# STOCKHOLM' header."
-                    )
-                saw_header = True
-                continue
-            if not line:
-                continue
-            if line.startswith("//"):
-                saw_end = True
-                continue
-            if line.startswith("#=GC "):
-                parts = line.split()
-                if len(parts) >= 3 and parts[1] == "RF":
-                    rf_parts.append(parts[2])
-
-    if not saw_header or not saw_end:
-        raise RuntimeError(
-            f"Truncated Stockholm file '{stockholm_path}': missing header or '//' terminator."
-        )
-    rf = "".join(rf_parts)
-    if not rf:
-        raise RuntimeError(
-            f"Stockholm file '{stockholm_path}' did not contain '#=GC RF' match-column annotation."
-        )
-    return rf
+def _extract_rf_x_indices(rf_str: str) -> np.ndarray:
+    """Return 0-based column indices where ``#=GC RF == 'x'`` using vectorized uint8 scan."""
+    return np.flatnonzero(
+        np.frombuffer(rf_str.encode("ascii"), dtype=np.uint8) == 120  # ord('x')
+    ).astype(np.int32)
 
 
 def _resolve_ref_match_columns_from_stockholm(
@@ -235,7 +204,8 @@ def _resolve_ref_match_columns_from_stockholm(
         )
 
     if total_sto_cols is None:
-        total_sto_cols = len(_read_stockholm_rf_string(stockholm_path))
+        rf_str, _ = _scan_stockholm_rf_and_queries(stockholm_path, ())
+        total_sto_cols = len(rf_str)
 
     # Map global Stockholm column -> match column index [0..m-1], -1 for non-match
     sto_to_match = np.full(total_sto_cols, -1, dtype=np.int32)
@@ -509,7 +479,7 @@ def parse_stockholm_queries_streaming(
         stockholm_path=stockholm_path,
         query_ids=list(query_raw_lengths.keys()),
     )
-    rf_x_indices = np.asarray([i for i, ch in enumerate(rf_str) if ch == "x"], dtype=np.int32)
+    rf_x_indices = _extract_rf_x_indices(rf_str)
     kept, poor = _project_stockholm_queries(
         stockholm_path=stockholm_path,
         rf_str=rf_str,
@@ -613,11 +583,8 @@ def run_hmmalign_chunked(
                             tmp_dir=tmp_dir,
                         )
                     except subprocess.CalledProcessError as exc:
-                        detail = (exc.stderr or exc.stdout or "(no stderr/stdout captured)").strip()
-                        if len(detail) > 2000:
-                            detail = "..." + detail[-2000:]
                         raise RuntimeError(
-                            f"hmmalign failed on chunk {chunk_idx} with exit code {exc.returncode}: {detail}"
+                            format_subprocess_error(f"hmmalign (chunk {chunk_idx})", exc)
                         ) from exc
 
                     # Track peak chunk disk usage in tmp_dir before cleanup
@@ -633,10 +600,7 @@ def run_hmmalign_chunked(
                         stockholm_path=chunk_sto,
                         query_ids=list(raw_lengths.keys()),
                     )
-                    rf_x_idx = np.asarray(
-                        [i for i, ch in enumerate(rf_str) if ch == "x"],
-                        dtype=np.int32,
-                    )
+                    rf_x_idx = _extract_rf_x_indices(rf_str)
 
                     # On first chunk only (Pass 2): map #=GC RF=='x' to ref_msa columns
                     if ref_match_cols is None:

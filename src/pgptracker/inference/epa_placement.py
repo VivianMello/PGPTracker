@@ -17,6 +17,7 @@ Key properties:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gzip
 import json
 from pathlib import Path
 import shutil
@@ -27,7 +28,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
 import numpy as np
 
 from pgptracker.inference.ram_guard import get_dir_size_mb
-from pgptracker.utils.env_manager import run_tool_command
+from pgptracker.utils.env_manager import format_subprocess_error, run_tool_command
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 
@@ -416,6 +417,27 @@ def write_placement_summary(
     return output_path
 
 
+def _iter_fasta(path: Path) -> Iterator[Tuple[str, str]]:
+    """Stream (seq_id, seq) records from a plain or gzipped FASTA file."""
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    cur_id: Optional[str] = None
+    parts: List[str] = []
+    with opener(path, "rt", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if cur_id is not None:
+                    yield cur_id, "".join(parts)
+                cur_id = line[1:].strip().split()[0]
+                parts = []
+            else:
+                parts.append(line)
+        if cur_id is not None:
+            yield cur_id, "".join(parts)
+
+
 def _slice_active_alignment_columns(
     ref_msa: Path,
     query_msa: Path,
@@ -441,24 +463,6 @@ def _slice_active_alignment_columns(
     """
     active_mask: Optional[np.ndarray] = None
     total_cols = 0
-
-    def _iter_fasta(path: Path) -> Iterator[Tuple[str, str]]:
-        cur_id: Optional[str] = None
-        parts: List[str] = []
-        with open(path, "r", encoding="utf-8") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                if line.startswith(">"):
-                    if cur_id is not None:
-                        yield cur_id, "".join(parts)
-                    cur_id = line[1:].strip().split()[0]
-                    parts = []
-                else:
-                    parts.append(line)
-            if cur_id is not None:
-                yield cur_id, "".join(parts)
 
     for sid, seq in _iter_fasta(query_msa):
         arr = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
@@ -498,16 +502,6 @@ def _slice_active_alignment_columns(
             fout.write(f">{sid}\n{arr[active_idx].tobytes().decode('ascii')}\n")
 
     return r_sliced, q_sliced, int(active_idx.size), total_cols
-
-
-def _format_subprocess_error(tool_name: str, exc: subprocess.CalledProcessError) -> str:
-    """Format a concise RuntimeError message including captured stderr/stdout."""
-    stderr_txt = (exc.stderr or "").strip()
-    stdout_txt = (exc.stdout or "").strip()
-    detail = stderr_txt or stdout_txt or "(no stderr/stdout captured)"
-    if len(detail) > 2000:
-        detail = "..." + detail[-2000:]
-    return f"{tool_name} failed with exit code {exc.returncode}: {detail}"
 
 
 @profile_memory
@@ -591,7 +585,7 @@ def run_epa_ng_and_graft(
                 extra_env={"OMP_NUM_THREADS": str(int(threads))},
             )
         except subprocess.CalledProcessError as exc:
-            raise RuntimeError(_format_subprocess_error("epa-ng", exc)) from exc
+            raise RuntimeError(format_subprocess_error("epa-ng", exc)) from exc
         epa_seconds = time.perf_counter() - t0
         peak_tmp_mb = max(peak_tmp_mb, get_dir_size_mb(work_dir))
 
@@ -630,7 +624,7 @@ def run_epa_ng_and_graft(
                 tmp_dir=tmp_dir,
             )
         except subprocess.CalledProcessError as exc:
-            raise RuntimeError(_format_subprocess_error("gappa examine graft", exc)) from exc
+            raise RuntimeError(format_subprocess_error("gappa examine graft", exc)) from exc
         gappa_seconds = time.perf_counter() - t1
         peak_tmp_mb = max(peak_tmp_mb, get_dir_size_mb(work_dir))
 

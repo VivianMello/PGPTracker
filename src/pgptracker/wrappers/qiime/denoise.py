@@ -508,6 +508,141 @@ def _write_retention_tsv(path: Path, columns: List[str], rows: List[Dict[str, st
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _build_cutadapt_cmd(
+    *,
+    layout: str,
+    input_qza: Path,
+    output_qza: Path,
+    threads: int,
+    primer_f: Optional[str],
+    primer_r: Optional[str],
+    adapter_f: Optional[str],
+    adapter_r: Optional[str],
+    discard_untrimmed: bool,
+) -> List[str]:
+    """Build the q2-cutadapt trim-paired or trim-single command."""
+    if layout == "paired":
+        cmd = [
+            "qiime", "cutadapt", "trim-paired",
+            "--i-demultiplexed-sequences", str(input_qza),
+            "--p-cores", str(threads),
+            "--o-trimmed-sequences", str(output_qza),
+        ]
+        for flag, val in (
+            ("--p-front-f", primer_f),
+            ("--p-front-r", primer_r),
+            ("--p-adapter-f", adapter_f),
+            ("--p-adapter-r", adapter_r),
+        ):
+            if val:
+                cmd.extend([flag, val])
+    else:
+        cmd = [
+            "qiime", "cutadapt", "trim-single",
+            "--i-demultiplexed-sequences", str(input_qza),
+            "--p-cores", str(threads),
+            "--o-trimmed-sequences", str(output_qza),
+        ]
+        for flag, val in (("--p-front", primer_f), ("--p-adapter", adapter_f)):
+            if val:
+                cmd.extend([flag, val])
+    if discard_untrimmed:
+        cmd.append("--p-discard-untrimmed")
+    return cmd
+
+
+def _build_dada2_cmd(
+    *,
+    layout: str,
+    input_qza: Path,
+    table_qza: Path,
+    rep_seqs_qza: Path,
+    stats_qza: Path,
+    base_transition_qza: Optional[Path],
+    trunc_len_f: int,
+    trunc_len_r: Optional[int],
+    trim_left_f: int,
+    trim_left_r: int,
+    max_ee_f: float,
+    max_ee_r: float,
+    n_reads_learn: int,
+    threads: int,
+) -> List[str]:
+    """Build the q2-dada2 denoise-paired or denoise-single command."""
+    if layout == "paired":
+        cmd = [
+            "qiime", "dada2", "denoise-paired",
+            "--i-demultiplexed-seqs", str(input_qza),
+            "--p-trunc-len-f", str(trunc_len_f),
+            "--p-trunc-len-r", str(trunc_len_r),
+            "--p-trim-left-f", str(trim_left_f),
+            "--p-trim-left-r", str(trim_left_r),
+            "--p-max-ee-f", str(max_ee_f),
+            "--p-max-ee-r", str(max_ee_r),
+        ]
+    else:
+        cmd = [
+            "qiime", "dada2", "denoise-single",
+            "--i-demultiplexed-seqs", str(input_qza),
+            "--p-trunc-len", str(trunc_len_f),
+            "--p-trim-left", str(trim_left_f),
+            "--p-max-ee", str(max_ee_f),
+        ]
+    cmd.extend([
+        "--p-n-reads-learn", str(n_reads_learn),
+        "--p-n-threads", str(threads),
+        "--o-table", str(table_qza),
+        "--o-representative-sequences", str(rep_seqs_qza),
+        "--o-denoising-stats", str(stats_qza),
+    ])
+    if base_transition_qza is not None:
+        cmd.extend(["--o-base-transition-stats", str(base_transition_qza)])
+    return cmd
+
+
+def _export_and_parse_stats(
+    *,
+    denoiser_norm: str,
+    layout: str,
+    stats_qza: Path,
+    work_tmp_dir: Path,
+    output_dir: Path,
+    conda_env: Optional[str],
+    commands_executed: List[List[str]],
+) -> Tuple[Path, Path]:
+    """Export denoising stats artifact and write standardized TSV summaries."""
+    exported_stats_dir = work_tmp_dir / "exported_stats"
+    exported_stats_dir.mkdir(parents=True, exist_ok=True)
+    cmd_export = [
+        "qiime", "tools", "export",
+        "--input-path", str(stats_qza),
+        "--output-path", str(exported_stats_dir),
+    ]
+    commands_executed.append(cmd_export)
+    _run_qiime_command(cmd_export, conda_env=conda_env, tmp_dir=work_tmp_dir)
+
+    if denoiser_norm == "dada2":
+        raw_stats = exported_stats_dir / "stats.tsv"
+        if not raw_stats.is_file():
+            raise FileNotFoundError(f"Expected exported DADA2 stats file not found: {raw_stats}")
+        cols, rows = parse_dada2_stats(raw_stats, layout=layout)
+    else:
+        raw_stats = exported_stats_dir / "stats.csv"
+        if not raw_stats.is_file():
+            raw_stats = exported_stats_dir / "stats.tsv"
+            if not raw_stats.is_file():
+                raise FileNotFoundError(
+                    f"Expected exported Deblur stats file not found in {exported_stats_dir}"
+                )
+        cols, rows = parse_deblur_stats(raw_stats)
+
+    stats_tsv = output_dir / "denoising-stats.tsv"
+    retention_summary_tsv = output_dir / "retention_summary.tsv"
+    _write_retention_tsv(stats_tsv, cols, rows)
+    _write_retention_tsv(retention_summary_tsv, cols, rows)
+    return stats_tsv, retention_summary_tsv
+
+
 def denoise_reads(
     *,
     denoiser: str,
@@ -541,13 +676,9 @@ def denoise_reads(
     """
     denoiser_norm = (denoiser or "").strip().lower()
     if denoiser_norm not in VALID_DENOISERS:
-        raise ValueError(
-            f"Unsupported denoiser '{denoiser}'. Choose from {VALID_DENOISERS}."
-        )
-
+        raise ValueError(f"Unsupported denoiser '{denoiser}'. Choose from {VALID_DENOISERS}.")
     if bool(manifest) == bool(input_dir):
         raise ValueError("Provide exactly one of --manifest or --input-dir.")
-
     if threads < 1:
         raise ValueError(f"--threads must be >= 1, got {threads}.")
 
@@ -571,52 +702,32 @@ def denoise_reads(
             resolved_layout, sample_count = validate_manifest(manifest_path, expected_layout=layout)
         else:
             assert input_dir is not None
-            auto_manifest = work_tmp_dir / "pgptracker_manifest.tsv"
             manifest_path, resolved_layout, sample_count = build_manifest_from_dir(
-                Path(input_dir),
-                layout=layout,
-                out_manifest=auto_manifest,
+                Path(input_dir), layout=layout, out_manifest=work_tmp_dir / "pgptracker_manifest.tsv",
             )
 
         # 2. Validate primer/adapter and explicit truncation parameters
         if resolved_layout == "single" and (primer_r or adapter_r):
-            raise ValueError(
-                "--primer-r and --adapter-r are only valid for paired-end layout."
-            )
-
+            raise ValueError("--primer-r and --adapter-r are only valid for paired-end layout.")
         if denoiser_norm == "dada2":
             if trunc_len_f is None or trunc_len_f < 0:
-                raise ValueError(
-                    "DADA2 requires an explicit --trunc-len-f >= 0 (no hidden default)."
-                )
-            if resolved_layout == "paired":
-                if trunc_len_r is None or trunc_len_r < 0:
-                    raise ValueError(
-                        "Paired-end DADA2 requires an explicit --trunc-len-r >= 0 (no hidden default)."
-                    )
-        else:
-            if trim_length is None or trim_length <= 0:
-                raise ValueError(
-                    "Deblur requires an explicit positive --trim-length > 0 (no hidden default)."
-                )
+                raise ValueError("DADA2 requires an explicit --trunc-len-f >= 0 (no hidden default).")
+            if resolved_layout == "paired" and (trunc_len_r is None or trunc_len_r < 0):
+                raise ValueError("Paired-end DADA2 requires an explicit --trunc-len-r >= 0 (no hidden default).")
+        elif trim_length is None or trim_length <= 0:
+            raise ValueError("Deblur requires an explicit positive --trim-length > 0 (no hidden default).")
 
         commands_executed: List[List[str]] = []
 
         # 3. Import manifest into QIIME 2 artifact
         demux_qza = work_tmp_dir / "demux.qza"
-        if resolved_layout == "paired":
-            qza_type = "SampleData[PairedEndSequencesWithQuality]"
-            input_format = "PairedEndFastqManifestPhred33V2"
-        else:
-            qza_type = "SampleData[SequencesWithQuality]"
-            input_format = "SingleEndFastqManifestPhred33V2"
-
+        is_paired = resolved_layout == "paired"
         cmd_import = [
             "qiime", "tools", "import",
-            "--type", qza_type,
+            "--type", "SampleData[PairedEndSequencesWithQuality]" if is_paired else "SampleData[SequencesWithQuality]",
             "--input-path", str(manifest_path),
             "--output-path", str(demux_qza),
-            "--input-format", input_format,
+            "--input-format", "PairedEndFastqManifestPhred33V2" if is_paired else "SingleEndFastqManifestPhred33V2",
         ]
         commands_executed.append(cmd_import)
         _run_qiime_command(cmd_import, conda_env=conda_env, tmp_dir=work_tmp_dir)
@@ -626,36 +737,11 @@ def denoise_reads(
         cutadapt_used = bool(primer_f or primer_r or adapter_f or adapter_r)
         if cutadapt_used:
             trimmed_qza = work_tmp_dir / "trimmed.qza"
-            if resolved_layout == "paired":
-                cmd_cut = [
-                    "qiime", "cutadapt", "trim-paired",
-                    "--i-demultiplexed-sequences", str(current_qza),
-                    "--p-cores", str(threads),
-                    "--o-trimmed-sequences", str(trimmed_qza),
-                ]
-                if primer_f:
-                    cmd_cut.extend(["--p-front-f", primer_f])
-                if primer_r:
-                    cmd_cut.extend(["--p-front-r", primer_r])
-                if adapter_f:
-                    cmd_cut.extend(["--p-adapter-f", adapter_f])
-                if adapter_r:
-                    cmd_cut.extend(["--p-adapter-r", adapter_r])
-            else:
-                cmd_cut = [
-                    "qiime", "cutadapt", "trim-single",
-                    "--i-demultiplexed-sequences", str(current_qza),
-                    "--p-cores", str(threads),
-                    "--o-trimmed-sequences", str(trimmed_qza),
-                ]
-                if primer_f:
-                    cmd_cut.extend(["--p-front", primer_f])
-                if adapter_f:
-                    cmd_cut.extend(["--p-adapter", adapter_f])
-
-            if discard_untrimmed:
-                cmd_cut.append("--p-discard-untrimmed")
-
+            cmd_cut = _build_cutadapt_cmd(
+                layout=resolved_layout, input_qza=current_qza, output_qza=trimmed_qza,
+                threads=threads, primer_f=primer_f, primer_r=primer_r,
+                adapter_f=adapter_f, adapter_r=adapter_r, discard_untrimmed=discard_untrimmed,
+            )
             commands_executed.append(cmd_cut)
             _run_qiime_command(cmd_cut, conda_env=conda_env, tmp_dir=work_tmp_dir)
             current_qza = trimmed_qza
@@ -668,58 +754,32 @@ def denoise_reads(
         base_transition_detected = False
 
         if denoiser_norm == "dada2":
-            subcmd = "denoise-paired" if resolved_layout == "paired" else "denoise-single"
+            subcmd = "denoise-paired" if is_paired else "denoise-single"
             base_transition_detected = detect_dada2_base_transition_stats(
-                subcmd,
-                conda_env=conda_env,
-                tmp_dir=work_tmp_dir,
+                subcmd, conda_env=conda_env, tmp_dir=work_tmp_dir,
             )
-            if resolved_layout == "paired":
-                cmd_denoise = [
-                    "qiime", "dada2", "denoise-paired",
-                    "--i-demultiplexed-seqs", str(current_qza),
-                    "--p-trunc-len-f", str(trunc_len_f),
-                    "--p-trunc-len-r", str(trunc_len_r),
-                    "--p-trim-left-f", str(trim_left_f),
-                    "--p-trim-left-r", str(trim_left_r),
-                    "--p-max-ee-f", str(max_ee_f),
-                    "--p-max-ee-r", str(max_ee_r),
-                    "--p-n-reads-learn", str(n_reads_learn),
-                    "--p-n-threads", str(threads),
-                    "--o-table", str(table_qza),
-                    "--o-representative-sequences", str(rep_seqs_qza),
-                    "--o-denoising-stats", str(stats_qza),
-                ]
-            else:
-                cmd_denoise = [
-                    "qiime", "dada2", "denoise-single",
-                    "--i-demultiplexed-seqs", str(current_qza),
-                    "--p-trunc-len", str(trunc_len_f),
-                    "--p-trim-left", str(trim_left_f),
-                    "--p-max-ee", str(max_ee_f),
-                    "--p-n-reads-learn", str(n_reads_learn),
-                    "--p-n-threads", str(threads),
-                    "--o-table", str(table_qza),
-                    "--o-representative-sequences", str(rep_seqs_qza),
-                    "--o-denoising-stats", str(stats_qza),
-                ]
-
             if base_transition_detected:
                 base_transition_qza = output_dir / "base-transition-stats.qza"
-                cmd_denoise.extend(["--o-base-transition-stats", str(base_transition_qza)])
-
+            cmd_denoise = _build_dada2_cmd(
+                layout=resolved_layout, input_qza=current_qza, table_qza=table_qza,
+                rep_seqs_qza=rep_seqs_qza, stats_qza=stats_qza,
+                base_transition_qza=base_transition_qza,
+                trunc_len_f=int(trunc_len_f), trunc_len_r=trunc_len_r,
+                trim_left_f=trim_left_f, trim_left_r=trim_left_r,
+                max_ee_f=max_ee_f, max_ee_r=max_ee_r,
+                n_reads_learn=n_reads_learn, threads=threads,
+            )
             commands_executed.append(cmd_denoise)
             _run_qiime_command(cmd_denoise, conda_env=conda_env, tmp_dir=work_tmp_dir)
         else:
-            if resolved_layout == "paired":
+            if is_paired:
                 merged_qza = work_tmp_dir / "merged.qza"
-                unmerged_qza = work_tmp_dir / "unmerged.qza"
                 cmd_merge = [
                     "qiime", "vsearch", "merge-pairs",
                     "--i-demultiplexed-seqs", str(current_qza),
                     "--p-threads", str(threads),
                     "--o-merged-sequences", str(merged_qza),
-                    "--o-unmerged-sequences", str(unmerged_qza),
+                    "--o-unmerged-sequences", str(work_tmp_dir / "unmerged.qza"),
                 ]
                 commands_executed.append(cmd_merge)
                 _run_qiime_command(cmd_merge, conda_env=conda_env, tmp_dir=work_tmp_dir)
@@ -742,43 +802,11 @@ def denoise_reads(
             _run_qiime_command(cmd_denoise, conda_env=conda_env, tmp_dir=work_tmp_dir)
 
         # 6. Export denoising stats and write standardized retention summaries
-        exported_stats_dir = work_tmp_dir / "exported_stats"
-        if exported_stats_dir.exists():
-            shutil.rmtree(exported_stats_dir)
-        exported_stats_dir.mkdir(parents=True, exist_ok=True)
-
-        cmd_export_stats = [
-            "qiime", "tools", "export",
-            "--input-path", str(stats_qza),
-            "--output-path", str(exported_stats_dir),
-        ]
-        commands_executed.append(cmd_export_stats)
-        _run_qiime_command(cmd_export_stats, conda_env=conda_env, tmp_dir=work_tmp_dir)
-
-        stats_tsv = output_dir / "denoising-stats.tsv"
-        retention_summary_tsv = output_dir / "retention_summary.tsv"
-
-        if denoiser_norm == "dada2":
-            raw_stats = exported_stats_dir / "stats.tsv"
-            if not raw_stats.is_file():
-                raise FileNotFoundError(
-                    f"Expected exported DADA2 stats file not found: {raw_stats}"
-                )
-            cols, rows = parse_dada2_stats(raw_stats, layout=resolved_layout)
-        else:
-            raw_stats = exported_stats_dir / "stats.csv"
-            if not raw_stats.is_file():
-                raw_stats_tsv = exported_stats_dir / "stats.tsv"
-                if raw_stats_tsv.is_file():
-                    raw_stats = raw_stats_tsv
-                else:
-                    raise FileNotFoundError(
-                        f"Expected exported Deblur stats file not found in {exported_stats_dir}"
-                    )
-            cols, rows = parse_deblur_stats(raw_stats)
-
-        _write_retention_tsv(stats_tsv, cols, rows)
-        _write_retention_tsv(retention_summary_tsv, cols, rows)
+        stats_tsv, retention_summary_tsv = _export_and_parse_stats(
+            denoiser_norm=denoiser_norm, layout=resolved_layout, stats_qza=stats_qza,
+            work_tmp_dir=work_tmp_dir, output_dir=output_dir,
+            conda_env=conda_env, commands_executed=commands_executed,
+        )
 
         # 7. Write provenance JSON
         provenance_json = output_dir / "denoise_provenance.json"
@@ -792,31 +820,20 @@ def denoise_reads(
             "cutadapt_used": cutadapt_used,
             "base_transition_stats_detected": base_transition_detected,
             "parameters": {
-                "primer_f": primer_f,
-                "primer_r": primer_r,
-                "adapter_f": adapter_f,
-                "adapter_r": adapter_r,
+                "primer_f": primer_f, "primer_r": primer_r,
+                "adapter_f": adapter_f, "adapter_r": adapter_r,
                 "discard_untrimmed": discard_untrimmed,
-                "trunc_len_f": trunc_len_f,
-                "trunc_len_r": trunc_len_r,
-                "trim_left_f": trim_left_f,
-                "trim_left_r": trim_left_r,
-                "max_ee_f": max_ee_f,
-                "max_ee_r": max_ee_r,
-                "n_reads_learn": n_reads_learn,
-                "trim_length": trim_length,
-                "min_reads": min_reads,
-                "min_size": min_size,
-                "threads": threads,
-                "tmp_dir": str(base_tmp_dir),
-                "conda_env": conda_env,
+                "trunc_len_f": trunc_len_f, "trunc_len_r": trunc_len_r,
+                "trim_left_f": trim_left_f, "trim_left_r": trim_left_r,
+                "max_ee_f": max_ee_f, "max_ee_r": max_ee_r,
+                "n_reads_learn": n_reads_learn, "trim_length": trim_length,
+                "min_reads": min_reads, "min_size": min_size,
+                "threads": threads, "tmp_dir": str(base_tmp_dir), "conda_env": conda_env,
             },
             "tool_versions": _collect_tool_versions(conda_env=conda_env, tmp_dir=work_tmp_dir),
             "outputs": {
-                "table_qza": str(table_qza),
-                "rep_seqs_qza": str(rep_seqs_qza),
-                "stats_qza": str(stats_qza),
-                "stats_tsv": str(stats_tsv),
+                "table_qza": str(table_qza), "rep_seqs_qza": str(rep_seqs_qza),
+                "stats_qza": str(stats_qza), "stats_tsv": str(stats_tsv),
                 "retention_summary_tsv": str(retention_summary_tsv),
                 "base_transition_stats_qza": str(base_transition_qza) if base_transition_qza else None,
             },
@@ -825,12 +842,9 @@ def denoise_reads(
         provenance_json.write_text(json.dumps(provenance_payload, indent=2) + "\n", encoding="utf-8")
 
         return DenoiseResult(
-            denoiser=denoiser_norm,
-            layout=resolved_layout,
-            table_qza=table_qza,
-            rep_seqs_qza=rep_seqs_qza,
-            stats_qza=stats_qza,
-            stats_tsv=stats_tsv,
+            denoiser=denoiser_norm, layout=resolved_layout,
+            table_qza=table_qza, rep_seqs_qza=rep_seqs_qza,
+            stats_qza=stats_qza, stats_tsv=stats_tsv,
             retention_summary_tsv=retention_summary_tsv,
             provenance_json=provenance_json,
             base_transition_stats_qza=base_transition_qza,

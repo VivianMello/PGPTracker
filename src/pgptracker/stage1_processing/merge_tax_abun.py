@@ -184,7 +184,7 @@ def merge_taxonomy_to_table(
     _validate_output(final_processed_tsv, "Polars Merge", "final processed table")
 
     # Step 6: Print Snippets
-    cols = processed_lazy.sort(TAXONOMY_COLS, nulls_last=True).collect_schema().names()[:9]
+    cols = processed_lazy.collect_schema().names()[:9]
     snippet_df = pl.read_csv(
         final_processed_tsv,
         separator='\t',

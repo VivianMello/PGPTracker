@@ -26,7 +26,6 @@ import uuid
 
 from pgptracker.inference.base import (
     BackendCapabilities,
-    FunctionalInferenceBackend,
     InferenceRequest,
     InferenceResult,
 )

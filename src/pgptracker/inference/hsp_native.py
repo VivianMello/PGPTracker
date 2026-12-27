@@ -34,6 +34,7 @@ from dataclasses import dataclass
 import gc
 import gzip
 from pathlib import Path
+import shutil
 from typing import Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -885,40 +886,41 @@ def run_ko_hsp_streaming(
         # Stream-merge chunk memmaps in row stripes directly into gzipped TSV
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        memmaps = [np.load(p, mmap_mode="r") for p in chunk_files]
-
-        if output_path.suffix.lower() == ".gz":
-            ctx = gzip.open(output_path, "wb", compresslevel=compresslevel)
-        else:
-            ctx = open(output_path, "wb")
-
-        with ctx as gz_out:
-            for r0 in range(0, n_queries, row_write_batch):
-                r1 = min(r0 + row_write_batch, n_queries)
-                stripe = np.hstack([m[r0:r1, :] for m in memmaps])
-                df_stripe = pl.from_numpy(
-                    stripe,
-                    schema=trait_cols,
-                    orient="row",
-                ).insert_column(0, pl.Series("sequence", q_list[r0:r1]))
-                df_stripe.write_csv(
-                    gz_out,
-                    separator="\t",
-                    include_header=(r0 == 0),
-                )
-                del stripe, df_stripe
-
-        del memmaps
-        gc.collect()
-    finally:
-        for p in chunk_files:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        memmaps: List[np.ndarray] = []
         try:
-            chunk_dir.rmdir()
-        except OSError:
-            pass
+            memmaps = [np.load(p, mmap_mode="r") for p in chunk_files]
+
+            if output_path.suffix.lower() == ".gz":
+                ctx = gzip.open(output_path, "wb", compresslevel=compresslevel)
+            else:
+                ctx = open(output_path, "wb")
+
+            with ctx as gz_out:
+                for r0 in range(0, n_queries, row_write_batch):
+                    r1 = min(r0 + row_write_batch, n_queries)
+                    stripe = np.hstack([m[r0:r1, :] for m in memmaps])
+                    df_stripe = pl.from_numpy(
+                        stripe,
+                        schema=trait_cols,
+                        orient="row",
+                    ).insert_column(0, pl.Series("sequence", q_list[r0:r1]))
+                    df_stripe.write_csv(
+                        gz_out,
+                        separator="\t",
+                        include_header=(r0 == 0),
+                    )
+                    del stripe, df_stripe
+        finally:
+            for mm in memmaps:
+                raw_mm = getattr(mm, "_mmap", None)
+                if raw_mm is not None:
+                    try:
+                        raw_mm.close()
+                    except Exception:
+                        pass
+            memmaps.clear()
+            gc.collect()
+    finally:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
 
     return output_path, n_queries, n_traits, round(peak_chunk_disk_mb, 2)

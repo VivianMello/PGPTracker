@@ -268,19 +268,6 @@ class MemoryProfiler:
         return self_u + live_u + reaped_u, self_s + live_s + reaped_s
 
     @classmethod
-    def _get_current_memory(cls) -> tuple[int, int]:
-        """
-        Get current process-tree RSS and OS high-water mark (in bytes).
-        Retained for backward compatibility with internal callers.
-        """
-        if not cls._enabled:
-            return (0, 0)
-        current_bytes = cls._get_process_tree_rss_bytes()
-        hwm_mb = cls.get_os_high_water_mark_mb()
-        peak_bytes = max(current_bytes, int(hwm_mb * BYTES_PER_MB))
-        return (current_bytes, peak_bytes)
-
-    @classmethod
     def get_os_high_water_mark_mb(cls) -> float:
         """
         Return the OS-reported peak RSS high-water mark (ru_maxrss) for this
@@ -296,18 +283,6 @@ class MemoryProfiler:
             except Exception:
                 pass
         return round(cls._get_process_tree_rss_bytes() / BYTES_PER_MB, 2)
-
-    @classmethod
-    def _get_system_info(cls) -> tuple[float, float]:
-        """
-        Get system memory info.
-
-        Returns:
-            (process_total_mb, system_available_mb)
-        """
-        process_mb = cls._get_process_tree_rss_bytes() / BYTES_PER_MB
-        system_available_mb = psutil.virtual_memory().available / BYTES_PER_MB
-        return process_mb, system_available_mb
 
     @classmethod
     def _enter_scope(cls, rss_bytes: int) -> _ActiveScope:
@@ -659,32 +634,23 @@ def _select_non_overlapping_profiles(profiles: Sequence[Any]) -> List[Any]:
     return list(profiles)
 
 
-def compute_non_overlapping_duration(profiles: Sequence[Any]) -> float:
-    """
-    Compute total wall-clock duration from completed profiles without summing
-    overlapping parent/child calls.
-    """
-    selected = _select_non_overlapping_profiles(profiles)
+def _sum_non_overlapping_attr(profiles: Sequence[Any], attr: str) -> float:
+    """Sum a numeric attribute across non-overlapping top-level profiles."""
     return sum(
-        float(getattr(p, "duration_seconds", 0.0))
-        if isinstance(getattr(p, "duration_seconds", 0.0), (int, float))
-        else 0.0
-        for p in selected
+        float(val)
+        for p in _select_non_overlapping_profiles(profiles)
+        if isinstance((val := getattr(p, attr, 0.0)), (int, float))
     )
+
+
+def compute_non_overlapping_duration(profiles: Sequence[Any]) -> float:
+    """Compute non-overlapping wall-clock duration without summing parent+child calls."""
+    return _sum_non_overlapping_attr(profiles, "duration_seconds")
 
 
 def compute_non_overlapping_cpu_time(profiles: Sequence[Any]) -> float:
-    """
-    Compute total CPU time (seconds) from completed profiles without summing
-    overlapping parent/child calls.
-    """
-    selected = _select_non_overlapping_profiles(profiles)
-    return sum(
-        float(getattr(p, "cpu_time_s", 0.0))
-        if isinstance(getattr(p, "cpu_time_s", 0.0), (int, float))
-        else 0.0
-        for p in selected
-    )
+    """Compute non-overlapping CPU time (seconds) without summing parent+child calls."""
+    return _sum_non_overlapping_attr(profiles, "cpu_time_s")
 
 
 def get_profiling_summary() -> Dict[str, Any]:

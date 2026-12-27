@@ -44,16 +44,8 @@ class FlatTree:
         return self.children_idx[self.children_ptr[node] : self.children_ptr[node + 1]]
 
 
-def _parse_label_and_length(
-    text: str,
-    pos: int,
-    n: int,
-) -> Tuple[str, float, int]:
-    """
-    Parse an optional Newick node label (quoted or unquoted) followed by an
-    optional ``:branch_length`` starting at ``pos``.
-    """
-    # Skip leading whitespace or [...] comments
+def _skip_ws_comments(text: str, pos: int, n: int) -> int:
+    """Advance ``pos`` past ASCII whitespace and Newick ``[...]`` comments."""
     while pos < n:
         ch = text[pos]
         if ch in " \t\r\n":
@@ -65,6 +57,19 @@ def _parse_label_and_length(
             pos = end_c + 1
         else:
             break
+    return pos
+
+
+def _parse_label_and_length(
+    text: str,
+    pos: int,
+    n: int,
+) -> Tuple[str, float, int]:
+    """
+    Parse an optional Newick node label (quoted or unquoted) followed by an
+    optional ``:branch_length`` starting at ``pos``.
+    """
+    pos = _skip_ws_comments(text, pos, n)
 
     label = ""
     if pos < n and text[pos] in ("'", '"'):
@@ -93,18 +98,7 @@ def _parse_label_and_length(
             pos += 1
         label = text[start:pos]
 
-    # Skip whitespace/comments between label and optional ':'
-    while pos < n:
-        ch = text[pos]
-        if ch in " \t\r\n":
-            pos += 1
-        elif ch == "[":
-            end_c = text.find("]", pos + 1)
-            if end_c == -1:
-                raise ValueError("Unterminated Newick comment '[...]'")
-            pos = end_c + 1
-        else:
-            break
+    pos = _skip_ws_comments(text, pos, n)
 
     length = 0.0
     if pos < n and text[pos] == ":":
@@ -132,19 +126,7 @@ def _parse_label_and_length(
             )
         length = val if val > 0.0 else 0.0
 
-    # Skip trailing whitespace/comments
-    while pos < n:
-        ch = text[pos]
-        if ch in " \t\r\n":
-            pos += 1
-        elif ch == "[":
-            end_c = text.find("]", pos + 1)
-            if end_c == -1:
-                raise ValueError("Unterminated Newick comment '[...]'")
-            pos = end_c + 1
-        else:
-            break
-
+    pos = _skip_ws_comments(text, pos, n)
     return label, length, pos
 
 
@@ -158,23 +140,7 @@ def parse_newick(newick_text: str) -> FlatTree:
         raise ValueError("Empty Newick string.")
 
     n = len(text)
-    pos = 0
-
-    def _skip_ws_comments(p: int) -> int:
-        while p < n:
-            ch = text[p]
-            if ch in " \t\r\n":
-                p += 1
-            elif ch == "[":
-                end_c = text.find("]", p + 1)
-                if end_c == -1:
-                    raise ValueError("Unterminated Newick comment '[...]'")
-                p = end_c + 1
-            else:
-                break
-        return p
-
-    pos = _skip_ws_comments(pos)
+    pos = _skip_ws_comments(text, 0, n)
     if pos >= n:
         raise ValueError("Empty Newick string after stripping comments.")
 
@@ -199,11 +165,10 @@ def parse_newick(newick_text: str) -> FlatTree:
     if text[pos] == "(":
         # Standard tree starting with internal root clade
         stack.append(root)
-        pos += 1
-        pos = _skip_ws_comments(pos)
+        pos = _skip_ws_comments(text, pos + 1, n)
         expect_child = True
         while pos < n:
-            pos = _skip_ws_comments(pos)
+            pos = _skip_ws_comments(text, pos, n)
             if pos >= n:
                 break
             ch = text[pos]
@@ -267,11 +232,11 @@ def parse_newick(newick_text: str) -> FlatTree:
         lbl, blen, pos = _parse_label_and_length(text, pos, n)
         labels[root] = lbl
         edge_lengths[root] = blen
-        pos = _skip_ws_comments(pos)
+        pos = _skip_ws_comments(text, pos, n)
         if pos < n and text[pos] == ";":
             pos += 1
 
-    pos = _skip_ws_comments(pos)
+    pos = _skip_ws_comments(text, pos, n)
     if pos < n:
         raise ValueError(
             f"Unexpected trailing token '{text[pos]}' after ';' at position {pos} in Newick string."
@@ -378,23 +343,7 @@ def count_newick_tips_str(newick_text: str) -> int:
     if not text:
         raise ValueError("Empty Newick string.")
     n = len(text)
-    pos = 0
-
-    def _skip_ws_comments(p: int) -> int:
-        while p < n:
-            ch = text[p]
-            if ch in " \t\r\n":
-                p += 1
-            elif ch == "[":
-                end_c = text.find("]", p + 1)
-                if end_c == -1:
-                    raise ValueError("Unterminated Newick comment '[...]'")
-                p = end_c + 1
-            else:
-                break
-        return p
-
-    pos = _skip_ws_comments(pos)
+    pos = _skip_ws_comments(text, 0, n)
     if pos >= n:
         raise ValueError("Empty Newick string after stripping comments.")
     if text[pos] != "(":
@@ -404,7 +353,7 @@ def count_newick_tips_str(newick_text: str) -> int:
     depth = 0
     expect_child = False
     while pos < n:
-        pos = _skip_ws_comments(pos)
+        pos = _skip_ws_comments(text, pos, n)
         if pos >= n:
             break
         ch = text[pos]

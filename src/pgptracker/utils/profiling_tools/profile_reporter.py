@@ -50,11 +50,6 @@ def _safe_float_attr(obj: Any, attr: str, default: float = 0.0) -> float:
     return float(val) if isinstance(val, (int, float)) else default
 
 
-def _compute_total_wall_seconds(profiles: Sequence[Any]) -> float:
-    """Compute non-overlapping wall-clock duration without double-counting nested calls."""
-    return compute_non_overlapping_duration(profiles)
-
-
 def generate_tsv_report(output_path: Path) -> Path:
     """
     Generate TSV report of all profiled functions.
@@ -76,7 +71,7 @@ def generate_tsv_report(output_path: Path) -> Path:
     if not profiles:
         raise ValueError("No profiling data available. Did you call MemoryProfiler.enable()?")
 
-    total_wall = _compute_total_wall_seconds(profiles)
+    total_wall = compute_non_overlapping_duration(profiles)
 
     # Sort by peak memory descending
     sorted_profiles = sorted(profiles, key=lambda p: p.peak_mb, reverse=True)
@@ -132,7 +127,7 @@ def format_pretty_report() -> str:
 
     lines: List[str] = []
     summary = get_profiling_summary()
-    total_wall = summary.get('total_duration', 0.0) or _compute_total_wall_seconds(profiles)
+    total_wall = summary.get('total_duration', 0.0) or compute_non_overlapping_duration(profiles)
 
     # 1. Chronological hierarchical breakdown (Stage -> Sub-step)
     has_hierarchy = any(_safe_int_attr(p, "start_order", 0) > 0 for p in profiles)

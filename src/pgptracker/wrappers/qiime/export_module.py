@@ -8,7 +8,6 @@ using QIIME2 tools export command.
 from pathlib import Path
 from typing import Dict, Any
 import shutil
-import subprocess 
 from pgptracker.utils.env_manager import run_command
 
 

@@ -6,7 +6,6 @@ if matplotlib.get_backend().lower() != "agg":
 import seaborn as sns
 import matplotlib.pyplot as plt
 import polars as pl
-import pandas as pd
 import numpy as np
 from pathlib import Path
 from typing import List, Optional

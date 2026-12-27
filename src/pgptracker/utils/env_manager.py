@@ -42,9 +42,16 @@ def detect_available_memory(use_available: bool = True) -> float:
     return round(raw_bytes / (1024 * 1024 * 1024), 2)
 
 
-def detect_total_memory() -> float:
-    """Detects total installed system memory in GiB."""
-    return detect_available_memory(use_available=False)
+def format_subprocess_error(
+    tool_name: str,
+    exc: subprocess.CalledProcessError,
+    max_chars: int = 2000,
+) -> str:
+    """Format a concise subprocess failure message including captured stderr/stdout."""
+    detail = ((exc.stderr or "").strip() or (exc.stdout or "").strip() or "(no stderr/stdout captured)")
+    if len(detail) > max_chars:
+        detail = "..." + detail[-max_chars:]
+    return f"{tool_name} failed with exit code {exc.returncode}: {detail}"
 
 
 def build_subprocess_env(

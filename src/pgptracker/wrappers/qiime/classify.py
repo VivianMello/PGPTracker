@@ -193,13 +193,6 @@ def _resolve_preset_classifier(preset: str = "v4") -> Path:
     print("  -> Download complete.")
     return classifier_path
 
-
-def _get_default_classifier() -> Path:
-    """
-    Gets the path to the default (v4) classifier, downloading it if it doesn't exist.
-    """
-    return _resolve_preset_classifier("v4")
-
 # --- Main Function ---
 
 def classify_taxonomy(

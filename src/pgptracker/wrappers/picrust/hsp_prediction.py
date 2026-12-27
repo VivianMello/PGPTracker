@@ -10,7 +10,6 @@ File originally named predict.py
 from pathlib import Path
 from typing import Dict
 from pgptracker.utils.env_manager import run_command
-import subprocess # Keep subprocess for CalledProcessError
 from pgptracker.utils.validator import validate_output_file as _validate_output
 
 def _run_hsp_prediction(
