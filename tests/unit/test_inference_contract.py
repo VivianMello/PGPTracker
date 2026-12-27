@@ -8,6 +8,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import time
@@ -159,6 +160,20 @@ def test_ram_guard_auto_downscale_and_fail_fast():
     assert plan.estimated_peak_gb <= 6.2
     assert plan.warnings  # logged auto-downscale
 
+    # Fails loudly on NaN / inf / <= 0 budget
+    for bad_budget in (0.0, -2.0, float("nan"), float("inf")):
+        with pytest.raises(MemoryBudgetError, match="ram-budget-gb"):
+            plan_resources(
+                n_ref_tips=100,
+                alignment_columns=100,
+                n_queries=10,
+                threads=2,
+                epa_chunk_size=500,
+                hsp_chunk_size=64,
+                ram_budget_gb=bad_budget,
+                available_ram_gb=16.0,
+            )
+
     # Fails loudly in < 2s when budget is impossibly small
     t0 = time.perf_counter()
     with pytest.raises(MemoryBudgetError, match="Insufficient RAM budget"):
@@ -274,13 +289,38 @@ def test_gen_ko_abun_zero_marker_strict_finite_blocks_inf_nan(tmp_path: Path, ca
     assert any("marker_copies == 0" in r.message for r in caplog.records)
     df_norm = pl.read_csv(res["seqtab_norm"], separator="\t").sort("normalized")
     assert df_norm.filter(pl.col("normalized") == "ASV1")["S1"].item() == float("inf")
-    # Empty/all-zero sample S2 preserved as 0.0 in unstratified KO output (or NaN from 0/0)
+    assert math.isnan(df_norm.filter(pl.col("normalized") == "ASV1")["S2"].item())
+    # All-zero sample S2 turns into NaN (0.0 / 0.0 = NaN propagates from zero-marker ASV1)
     df_unstrat = pl.read_csv(res["pred_metagenome_unstrat"], separator="\t")
     assert "S2" in df_unstrat.columns
+    assert math.isinf(df_unstrat["S1"].item())
+    assert math.isnan(df_unstrat["S2"].item())
 
     # Strict mode: refuses silent propagation of inf/NaN into unstratified matrix
     with pytest.raises(ValueError, match="Non-finite"):
         run_metagenome_pipeline(table_p, marker_p, ko_p, tmp_path / "out_strict", max_nsti=1.7, strict_finite=True)
+
+
+def test_gen_ko_abun_nan_in_ko_predicted_warns_and_blocks_in_strict_mode(tmp_path: Path, caplog):
+    table_p = tmp_path / "table.tsv"
+    marker_p = tmp_path / "marker.tsv.gz"
+    ko_p = tmp_path / "ko.tsv.gz"
+
+    table_p.write_text("#OTU ID\tS1\nASV1\t10\nASV2\t5\n", encoding="utf-8")
+    with gzip.open(marker_p, "wt", encoding="utf-8") as fh:
+        fh.write("sequence\t16S_rRNA_Count\tmetadata_NSTI\nASV1\t2.0\t0.1\nASV2\t1.0\t0.2\n")
+    with gzip.open(ko_p, "wt", encoding="utf-8") as fh:
+        fh.write("sequence\tko:K00001\tko:K00002\nASV1\tNaN\t1.0\nASV2\t2.0\t3.0\n")
+
+    with caplog.at_level(logging.WARNING, logger="pgptracker.stage1_processing.gen_ko_abun"):
+        res = run_metagenome_pipeline(table_p, marker_p, ko_p, tmp_path / "out_nan", strict_finite=False)
+    assert any("Non-finite" in r.message for r in caplog.records)
+    df_u = pl.read_csv(res["pred_metagenome_unstrat"], separator="\t").sort("function")
+    assert math.isnan(df_u.filter(pl.col("function") == "ko:K00001")["S1"].item())
+    assert df_u.filter(pl.col("function") == "ko:K00002")["S1"].item() == pytest.approx(20.0)
+
+    with pytest.raises(ValueError, match="Non-finite"):
+        run_metagenome_pipeline(table_p, marker_p, ko_p, tmp_path / "out_nan_strict", strict_finite=True)
 
 
 def test_gen_ko_abun_empty_sample_and_duplicate_id_and_column_error_path(tmp_path: Path):
@@ -426,6 +466,7 @@ def test_cli_flags_wired_for_process_and_infer():
             "--db-dir", "/ext/db",
             "--ram-budget-gb", "16",
             "--tmp-dir", "/tmp_disk",
+            "--strict-tmp-disk",
             "--min-align", "0.85",
             "--seed", "100",
         ]
@@ -434,9 +475,16 @@ def test_cli_flags_wired_for_process_and_infer():
     assert args_proc.db_dir == "/ext/db"
     assert args_proc.ram_budget_gb == pytest.approx(16.0)
     assert args_proc.tmp_dir == "/tmp_disk"
+    assert args_proc.strict_tmp_disk is True
     assert args_proc.min_align == pytest.approx(0.85)
     assert args_proc.seed == 100
     assert args_proc.threads == 4
+
+    # Default for --strict-tmp-disk is False
+    args_proc_default = parser.parse_args(
+        ["process", "--rep-seqs", "rep.qza", "--feature-table", "tab.qza"]
+    )
+    assert args_proc_default.strict_tmp_disk is False
 
     args_inf = parser.parse_args(
         [
@@ -449,4 +497,49 @@ def test_cli_flags_wired_for_process_and_infer():
     )
     assert args_inf.command == "infer"
     assert args_inf.inference_backend == "phylo16s_epang_pic"
+    assert args_inf.strict_tmp_disk is False
     assert args_inf.min_align == pytest.approx(0.8)
+
+
+def test_pipeline_st1_forwards_strict_tmp_disk_to_inference_request(tmp_path: Path, mocker):
+    from pgptracker.stage1_processing import pipeline_st1
+
+    parser = create_parser()
+    args = parser.parse_args(
+        [
+            "process",
+            "--rep-seqs", str(tmp_path / "rep.fna"),
+            "--feature-table", str(tmp_path / "tab.biom"),
+            "-o", str(tmp_path / "out"),
+            "--strict-tmp-disk",
+            "--tmp-dir", str(tmp_path / "my_tmp"),
+        ]
+    )
+    captured = {}
+
+    class _FakeBackend:
+        def run(self, req):
+            captured["req"] = req
+            raise RuntimeError("stop after capture")
+
+    mocker.patch.object(
+        pipeline_st1,
+        "validate_inputs",
+        return_value={
+            "sequences": tmp_path / "rep.fna",
+            "table": tmp_path / "tab.biom",
+            "seq_format": "fasta",
+            "output": tmp_path / "out",
+        },
+    )
+    mocker.patch.object(
+        pipeline_st1,
+        "export_qza_files",
+        return_value={"sequences": tmp_path / "rep.fna", "table": tmp_path / "tab.biom"},
+    )
+    mocker.patch.object(pipeline_st1, "get_backend", return_value=_FakeBackend())
+
+    rc = pipeline_st1.run_pipeline(args)
+    assert rc == 1  # stopped intentionally after capturing InferenceRequest
+    assert captured["req"].strict_tmp_disk is True
+    assert captured["req"].tmp_dir == tmp_path / "my_tmp"

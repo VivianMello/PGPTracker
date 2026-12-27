@@ -197,7 +197,7 @@ def test_run_metagenome_pipeline_integration(
         
     # Mock the external command (biom convert)
     # This path MUST match where it is imported and USED
-    mocker.patch("pgptracker.stage1_processing.gen_ko_abun.run_command", return_value=None)
+    mocker.patch("pgptracker.stage1_processing.gen_ko_abun.run_tool_command", return_value=None)
     
     # 2. Run the function
     result_paths = run_metagenome_pipeline(

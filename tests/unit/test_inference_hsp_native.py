@@ -17,11 +17,12 @@ import pytest
 from pgptracker.inference.hsp_native import (
     DEFAULT_MIN_EDGE_LENGTH,
     compute_nsti,
+    precompute_pic_structure,
     predict_pic_chunk,
     run_ko_hsp_streaming,
     run_marker_and_nsti_hsp,
 )
-from pgptracker.inference.tree_io import FlatTree, parse_newick
+from pgptracker.inference.tree_io import FlatTree, count_newick_tips_str, parse_newick
 
 
 def _independent_louca_pic_oracle(
@@ -97,6 +98,34 @@ def test_parse_newick_quoted_comments_and_negative_zero():
 def test_parse_newick_duplicate_tip_raises():
     with pytest.raises(ValueError, match="Duplicate tip label"):
         parse_newick("(A:0.1,A:0.2);")
+
+
+def test_parse_newick_edge_cases_and_lightweight_tip_counter(caplog):
+    import logging
+
+    with pytest.raises(ValueError, match="Empty clade"):
+        parse_newick("();")
+
+    with pytest.raises(ValueError, match="Unexpected trailing token"):
+        parse_newick("(A:0.1,B:0.2); (C:0.1,D:0.2);")
+
+    with pytest.raises(ValueError, match="Unexpected ';'"):
+        parse_newick("(A:0.1,;)")
+
+    # Strongly negative branch length clamps to 0.0 and emits warning
+    with caplog.at_level(logging.WARNING, logger="pgptracker.inference.tree_io"):
+        t_neg = parse_newick("(A:-0.05,B:0.2);")
+    assert t_neg.edge_length[t_neg.tip_label_to_node["A"]] == 0.0
+    assert any("negative branch length" in r.message for r in caplog.records)
+
+    # Lightweight tip counter matches parse_newick on quoted, commented, unary, and polytomy trees
+    for nwk, expected in [
+        ("A:0.1;", 1),
+        ("((A:0.1):0.2);", 1),
+        ("([c1]'A,B(1)':0.1, \"C:2\":0.2, (D:0.1,E:0.2,F:0.3):0.4);", 5),
+    ]:
+        assert count_newick_tips_str(nwk) == expected
+        assert parse_newick(nwk).tip_indices.size == expected
 
 
 def test_iterative_deep_caterpillar_no_recursion_error():
@@ -405,3 +434,30 @@ def test_streaming_marker_and_ko_hsp_preserves_ko_prefixes_and_cleans_tmp(tmp_pa
     # ko:K00003 has NA on R3 -> only R1 (1.0, edge 1.0) and R2 (0.0, edge 3.0) observed
     # Root has 1 observed child L with mu_L = (3*1 + 1*0)/4 = 0.75 -> Q1 inherits 0.75
     assert df_k["ko:K00003"].item() == pytest.approx(0.75, abs=1e-12)
+
+
+def test_precompute_pic_structure_rejects_nonpositive_min_edge_length():
+    tree = parse_newick("(R1:0.1,Q1:0.2);")
+    obs = np.zeros(tree.n_nodes, dtype=bool)
+    obs[tree.tip_label_to_node["R1"]] = True
+    for bad_eps in (0.0, -1e-5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="min_edge_length"):
+            precompute_pic_structure(tree, obs, min_edge_length=bad_eps)
+
+
+def test_run_ko_hsp_streaming_zero_queries_fails_loudly(tmp_path: Path):
+    # Reference-only tree -> 0 query tips remain
+    tree = parse_newick("(R1:0.1,R2:0.2);")
+    ko_in = tmp_path / "ko.txt.gz"
+    with gzip.open(ko_in, "wt", encoding="utf-8") as fh:
+        fh.write("assembly\tko:K00001\nR1\t1\nR2\t2\n")
+    ko_out = tmp_path / "KO_predicted.tsv.gz"
+
+    with pytest.raises(ValueError, match="No query tips"):
+        run_ko_hsp_streaming(
+            tree=tree,
+            ko_trait_path=ko_in,
+            output_path=ko_out,
+            tmp_dir=tmp_path / "tmp",
+        )
+    assert not ko_out.exists()

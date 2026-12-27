@@ -22,6 +22,7 @@ from pgptracker.inference.hmmalign_runner import (
     compute_ref_msa_column_fingerprints,
     parse_stockholm_queries_streaming,
     read_fasta_records,
+    run_hmmalign_chunked,
 )
 
 
@@ -44,6 +45,59 @@ def test_read_fasta_records_duplicate_and_degenerate_iupac(tmp_path: Path):
     empty_seq.write_text(">ASV1\n\n>ASV2\nACGT\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Empty sequence"):
         read_fasta_records(empty_seq)
+
+    bad_chars = tmp_path / "bad_chars.fna"
+    bad_chars.write_text(">ASV1\nACGT123Z*\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid DNA/IUPAC character"):
+        read_fasta_records(bad_chars)
+
+
+def test_run_hmmalign_chunked_rejects_query_ref_id_collision(tmp_path: Path):
+    ref_msa = tmp_path / "ref.fna"
+    ref_msa.write_text(">R1\nACGT\n>R2\nTGCA\n", encoding="utf-8")
+    ref_hmm = tmp_path / "ref.hmm"
+    ref_hmm.write_text("HMMER3/f\n//\n", encoding="utf-8")
+    query_fa = tmp_path / "query.fna"
+    query_fa.write_text(">Q1\nACGT\n>R2\nTGCA\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="collide with reference MSA ID"):
+        run_hmmalign_chunked(
+            query_fasta=query_fa,
+            ref_msa=ref_msa,
+            ref_hmm=ref_hmm,
+            output_aligned_fasta=tmp_path / "aligned.fna",
+            tmp_dir=tmp_path / "tmp",
+            alignment_columns=4,
+        )
+
+
+def test_stockholm_query_all_bases_in_insert_columns_excluded(tmp_path: Path, caplog):
+    """A query whose bases fall solely in RF=='.' insert columns must be excluded (not passed all-gap to epa-ng)."""
+    sto = tmp_path / "insert_only.sto"
+    sto.write_text(
+        "# STOCKHOLM 1.0\n\n"
+        "R1        .ACGT.\n"
+        "Q_good    .ACGT.\n"
+        "Q_ins     a----t\n"
+        "#=GC RF   .xxxx.\n"
+        "//\n",
+        encoding="utf-8",
+    )
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="pgptracker.inference.hmmalign_runner"):
+        kept, poor, _ = parse_stockholm_queries_streaming(
+            stockholm_path=sto,
+            query_raw_lengths={"Q_good": 4, "Q_ins": 2},
+            alignment_columns=4,
+            ref_match_cols=np.asarray([0, 1, 2, 3], dtype=np.int32),
+            min_align=0.8,
+        )
+
+    assert list(kept.keys()) == ["Q_good"]
+    assert kept["Q_good"] == "ACGT"
+    assert poor == ["Q_ins"]
+    assert any("0 non-gap bases in HMM match columns" in r.message for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +260,92 @@ def test_jplace_duplicate_asv_rejected(tmp_path: Path):
     jplace_in.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate ASV"):
         parse_and_filter_jplace(jplace_in, jplace_out)
+
+
+def test_jplace_streaming_metadata_fields_trap_and_placements_before_fields(tmp_path: Path):
+    """
+    Ensure streaming .jplace parser ignores any '"fields"' string or key inside
+    metadata, handles 'placements' appearing BEFORE 'fields' with custom column
+    order, and rejects empty 'placements: []' with RuntimeError.
+    """
+    jplace_in = tmp_path / "tricky.jplace"
+    jplace_out = tmp_path / "tricky_out.jplace"
+
+    # Non-default column order: likelihood is col 0, edge_num is col 2, lwr is col 1
+    # AND placements comes BEFORE metadata (which contains a decoy "fields" entry!) and top-level fields.
+    raw = (
+        '{"tree":"(R1:0.1{0},R2:0.2{1}){2};",'
+        '"placements":['
+        '{"p":[[-10.0,0.4,5],[-10.0,0.4,9],[-20.0,0.2,1]],"n":["ASV_B"]},'
+        '{"p":[[-5.0,0.9,2],[-8.0,0.1,8]],"nm":[["ASV_A",1]]}'
+        '],'
+        '"metadata":{"invocation":"epa-ng","fields":["wrong_a","wrong_b"],"note":"\\"fields\\":[\\"decoy\\"]"},'
+        '"version":3,'
+        '"fields":["likelihood","like_weight_ratio","edge_num"]}'
+    )
+    jplace_in.write_text(raw, encoding="utf-8")
+
+    recs = parse_and_filter_jplace(jplace_in, jplace_out, domain="bacteria")
+    assert [r.sequence for r in recs] == ["ASV_A", "ASV_B"]
+    assert recs[0].edge_num == 2
+    assert recs[0].lwr == pytest.approx(0.9)
+    assert recs[1].edge_num == 9  # tie at likelihood=-10.0 broken by max edge_num (9 > 5)
+    assert recs[1].lwr == pytest.approx(0.4)
+
+    parsed_out = json.loads(jplace_out.read_text(encoding="utf-8"))
+    assert parsed_out["fields"] == ["likelihood", "like_weight_ratio", "edge_num"]
+    assert parsed_out["metadata"]["fields"] == ["wrong_a", "wrong_b"]
+    assert [p["n"][0] for p in parsed_out["placements"]] == ["ASV_A", "ASV_B"]
+
+    # Empty placements array MUST fail loudly with RuntimeError
+    empty_in = tmp_path / "empty.jplace"
+    empty_in.write_text(
+        json.dumps(
+            {
+                "tree": "(R1:0.1{0},R2:0.2{1}){2};",
+                "placements": [],
+                "metadata": {},
+                "version": 3,
+                "fields": ["edge_num", "likelihood", "like_weight_ratio"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="0 placements"):
+        parse_and_filter_jplace(empty_in, tmp_path / "empty_out.jplace")
+
+
+def test_jplace_streaming_chunk_boundary_numbers_and_objects(tmp_path: Path, monkeypatch):
+    """Force tiny 16-byte stream chunks so numbers, keys, and objects straddle buffer boundaries."""
+    from pgptracker.inference import epa_placement
+
+    orig_init = epa_placement._StreamingJsonReader.__init__
+
+    def _tiny_init(self, fh, chunk_size=262144):
+        orig_init(self, fh, chunk_size=16)
+
+    monkeypatch.setattr(epa_placement._StreamingJsonReader, "__init__", _tiny_init)
+
+    jplace_in = tmp_path / "chunked.jplace"
+    jplace_out = tmp_path / "chunked_out.jplace"
+    payload = {
+        "tree": "(R1:0.123456{0},R2:0.654321{1}){2};",
+        "placements": [
+            {"p": [[12345, -987654.32109, 0.999123, 0.001234, 0.005678]], "n": ["ASV_2"]},
+            {"p": [[67890, -123456.78901, 0.500001, 0.012345, 0.067890]], "n": ["ASV_1"]},
+        ],
+        "metadata": {"invocation": "epa-ng --test", "nested": {"fields": ["fake"]}},
+        "version": 3,
+        "fields": ["edge_num", "likelihood", "like_weight_ratio", "distal_length", "pendant_length"],
+    }
+    jplace_in.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    recs = parse_and_filter_jplace(jplace_in, jplace_out, domain="bacteria")
+    assert [r.sequence for r in recs] == ["ASV_1", "ASV_2"]
+    assert recs[0].edge_num == 67890
+    assert recs[0].lwr == pytest.approx(0.500001)
+    assert recs[1].edge_num == 12345
+    assert recs[1].lwr == pytest.approx(0.999123)
 
 
 def test_write_placement_summary_all_statuses(tmp_path: Path):
