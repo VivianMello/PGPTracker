@@ -46,6 +46,42 @@ def export_command(args: argparse.Namespace) -> int:
         print(f"\n[ERROR] Export failed: {e}", file=sys.stderr)
         return 1
 
+def infer_command(args: argparse.Namespace) -> int:
+    """Run pluggable functional inference backend (default: phylo16s_epang_pic)."""
+    from pgptracker.inference import InferenceRequest, get_backend
+
+    try:
+        output_dir = get_output_dir(args.output)
+        threads = get_threads(args.threads)
+        backend_name = getattr(args, "inference_backend", "phylo16s_epang_pic")
+        backend = get_backend(backend_name)
+        req = InferenceRequest(
+            rep_seqs_path=Path(args.rep_seqs),
+            feature_table_path=Path(args.feature_table) if getattr(args, "feature_table", None) else None,
+            output_dir=output_dir,
+            db_dir=Path(args.db_dir) if getattr(args, "db_dir", None) else None,
+            threads=threads,
+            ram_budget_gb=getattr(args, "ram_budget_gb", None),
+            tmp_dir=Path(args.tmp_dir) if getattr(args, "tmp_dir", None) else None,
+            strict_tmp_disk=bool(getattr(args, "strict_tmp_disk", False)),
+            seed=int(getattr(args, "seed", 100)),
+            max_nsti=float(getattr(args, "max_nsti", 1.7)),
+            min_align=float(getattr(args, "min_align", 0.8)),
+            epa_chunk_size=int(getattr(args, "epa_chunk_size", 2000)),
+            hsp_chunk_size=int(getattr(args, "hsp_chunk_size", 256)),
+            conda_env=getattr(args, "conda_env", None),
+        )
+        res = backend.run(req)
+        print(f"Inference complete ({res.backend_name} v{res.backend_version}):")
+        print(f"  -> Marker/NSTI: {res.marker_nsti_path}")
+        print(f"  -> KO table:    {res.ko_predicted_path}")
+        print(f"  -> Provenance:  {res.provenance_path}")
+        return 0
+    except Exception as e:
+        print(f"\n[ERROR] Functional inference failed: {e}", file=sys.stderr)
+        return 1
+
+
 def place_seqs_command(args: argparse.Namespace) -> int:
     try:
         output_dir = get_output_dir(args.output)
@@ -91,13 +127,16 @@ def metagenome_command(args: argparse.Namespace) -> int:
         }
         for name, p in paths.items():
             _validate_output(p, "metagenome", name)
-        
+
+        tmp_dir_arg = getattr(args, "tmp_dir", None)
         run_metagenome_pipeline(
             table_path=paths['table'],
             marker_path=paths['marker'],
             ko_predicted_path=paths['ko'],
             output_dir=output_dir,
-            max_nsti=args.max_nsti
+            max_nsti=args.max_nsti,
+            conda_env=getattr(args, "conda_env", None),
+            tmp_dir=Path(tmp_dir_arg) if tmp_dir_arg else None,
         )
         return 0
     except Exception as e:
@@ -289,6 +328,35 @@ def register_export_command(subparsers):
     p.add_argument("-o", "--output")
     p.set_defaults(func=export_command)
 
+def register_infer_command(subparsers):
+    p = subparsers.add_parser(
+        "infer",
+        parents=[parent_parser],
+        help="Run pluggable functional inference backend (default: phylo16s_epang_pic)",
+    )
+    p.add_argument("--rep-seqs", required=True, help="Representative sequences FASTA (.fna/.fasta)")
+    p.add_argument("--feature-table", default=None, help="Optional feature table (.biom/.tsv) for provenance hashing")
+    p.add_argument("-o", "--output", help="Output directory")
+    p.add_argument("-t", "--threads", type=int)
+    p.add_argument(
+        "--inference-backend",
+        default="phylo16s_epang_pic",
+        choices=["phylo16s_epang_pic"],
+        help="Functional inference backend (default: phylo16s_epang_pic)",
+    )
+    p.add_argument("--db-dir", default=None, help="External database directory containing db_manifest.json")
+    p.add_argument("--ram-budget-gb", type=float, default=None, help="Maximum RAM budget in GiB")
+    p.add_argument("--tmp-dir", default=None, help="Disk-backed temporary directory")
+    p.add_argument("--strict-tmp-disk", action="store_true", default=False, help="Fail if tmp-dir resolves to tmpfs/ramfs")
+    p.add_argument("--min-align", type=float, default=0.8, help="Minimum aligned query fraction (default: 0.8)")
+    p.add_argument("--max-nsti", type=float, default=1.7, help="NSTI cutoff for provenance reporting (default: 1.7)")
+    p.add_argument("--epa-chunk-size", type=int, default=2000, help="Query chunk size for hmmalign/epa-ng (default: 2000)")
+    p.add_argument("--hsp-chunk-size", type=int, default=256, help="Trait column chunk size for PIC HSP (default: 256)")
+    p.add_argument("--seed", type=int, default=100, help="Deterministic seed recorded in provenance (default: 100)")
+    p.add_argument("--conda-env", default=None, help="Optional conda environment fallback for external tools")
+    p.set_defaults(func=infer_command)
+
+
 def register_place_seqs_command(subparsers):
     p = subparsers.add_parser("place_seqs", parents=[parent_parser], help="Build phylogenetic tree")
     p.add_argument("--sequences-fna", required=True, help="Input FASTA")
@@ -311,6 +379,8 @@ def register_metagenome_command(subparsers):
     p.add_argument("--ko-gz", required=True)
     p.add_argument("-o", "--output")
     p.add_argument("--max-nsti", type=float, default=1.7)
+    p.add_argument("--tmp-dir", default=None)
+    p.add_argument("--conda-env", default=None)
     p.set_defaults(func=metagenome_command)
 
 def register_classify_command(subparsers):

@@ -105,6 +105,7 @@ def create_parser() -> argparse.ArgumentParser:
 
     # Subcommands registration
     subcommands.register_export_command(subparsers)
+    subcommands.register_infer_command(subparsers)
     subcommands.register_place_seqs_command(subparsers)
     subcommands.register_hsp_command(subparsers)
     subcommands.register_metagenome_command(subparsers)
@@ -132,8 +133,29 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
     params_group = parser.add_argument_group("parameters")
+    params_group.add_argument(
+        "--inference-backend",
+        default="phylo16s_epang_pic",
+        choices=["phylo16s_epang_pic", "legacy_picrust2"],
+        help="Functional inference backend (default: phylo16s_epang_pic)",
+    )
+    params_group.add_argument(
+        "--db-dir",
+        metavar="PATH",
+        default=None,
+        help="External reference database directory containing db_manifest.json",
+    )
+    params_group.add_argument(
+        "--min-align",
+        type=float,
+        default=0.8,
+        help="Minimum fraction of query sequence length aligned to reference HMM (default: 0.8)",
+    )
     params_group.add_argument("--max-nsti", type=float, default=1.7)
     params_group.add_argument("--chunk-size", type=int, default=1000)
+    params_group.add_argument("--epa-chunk-size", type=int, default=2000)
+    params_group.add_argument("--hsp-chunk-size", type=int, default=256)
+    params_group.add_argument("--seed", type=int, default=100)
     params_group.add_argument("--stratified", action="store_true")
     params_group.add_argument("-l", "--tax-level", default="Genus", choices=['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species'])
     params_group.add_argument("--pgpt-level", default="Lv3", choices=['Lv1', 'Lv2', 'Lv3', 'Lv4', 'Lv5'])
@@ -143,6 +165,23 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
 
     res_group = parser.add_argument_group("resources")
     res_group.add_argument("-t", "--threads", type=int)
+    res_group.add_argument(
+        "--ram-budget-gb",
+        type=float,
+        default=None,
+        help="Maximum RAM budget in GiB (default: 0.75 * psutil.virtual_memory().available)",
+    )
+    res_group.add_argument(
+        "--tmp-dir",
+        metavar="PATH",
+        default=None,
+        help="Disk-backed temporary directory (overrides TMPDIR; warns on tmpfs/ramfs)",
+    )
+    res_group.add_argument(
+        "--conda-env",
+        default=None,
+        help="Optional conda environment fallback if external binaries are not on PATH",
+    )
 
     parser.add_argument("-i", "--interactive", action="store_true")
 

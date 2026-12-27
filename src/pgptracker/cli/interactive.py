@@ -184,6 +184,17 @@ def _prompt_process() -> argparse.Namespace:
         print("Pipeline cancelled by user.")
         sys.exit(1)
     
+    # Pluggable inference defaults (v1.6 phylo16s_epang_pic)
+    args.inference_backend = "phylo16s_epang_pic"
+    args.db_dir = None
+    args.ram_budget_gb = None
+    args.tmp_dir = None
+    args.min_align = 0.8
+    args.epa_chunk_size = 2000
+    args.hsp_chunk_size = 256
+    args.seed = 100
+    args.conda_env = None
+
     args.interactive = False
     return args
 
