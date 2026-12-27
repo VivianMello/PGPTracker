@@ -241,7 +241,8 @@ def stratify_pgpt_command(args: argparse.Namespace) -> int:
             ko_predicted_path=Path(args.ko_predictions),
             output_dir=get_output_dir(args.output),
             taxonomic_level=args.tax_level,
-            pgpt_level=args.pgpt_level
+            pgpt_level=args.pgpt_level,
+            keep_unclassified=bool(getattr(args, "keep_unclassified", False)),
         )
         return 0
     except Exception as e:
@@ -552,6 +553,12 @@ def register_stratify_pgpt_command(subparsers):
     p.add_argument("-o", "--output")
     p.add_argument("-l", "--tax-level", default="Genus", choices=['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species'])
     p.add_argument("--pgpt-level", default="Lv3")
+    p.add_argument(
+        "--keep-unclassified",
+        action="store_true",
+        default=False,
+        help="Retain ASVs with null taxonomy as 'Unclassified_<tax_level>' (default: drop unclassified)",
+    )
     p.set_defaults(func=stratify_pgpt_command)
 
 def register_clr_command(subparsers):

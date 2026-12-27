@@ -374,3 +374,28 @@ def test_interactive_option_12_dispatches_validate(mock_validate, tmp_path):
     args = mock_validate.call_args[0][0]
     assert args.strict is True
     assert args.group_col == "Group"
+
+
+def test_interactive_prompt_stratify_keep_unclassified(tmp_path):
+    """Verify _prompt_stratify collects keep_unclassified boolean."""
+    from pgptracker.cli.interactive import _prompt_stratify
+
+    merged = tmp_path / "merged.tsv"
+    ko = tmp_path / "ko.tsv.gz"
+    merged.write_text("ASV_ID\tGenus\tS1\n", encoding="utf-8")
+    ko.write_text("sequence\tko:K00001\n", encoding="utf-8")
+
+    inputs = [
+        str(merged),
+        str(ko),
+        "",   # output default
+        "5",  # Family
+        "3",  # Lv3
+        "y",  # keep_unclassified -> True
+    ]
+    with patch("builtins.input", side_effect=inputs):
+        args = _prompt_stratify()
+
+    assert args.tax_level == "Family"
+    assert args.pgpt_level == "Lv3"
+    assert args.keep_unclassified is True

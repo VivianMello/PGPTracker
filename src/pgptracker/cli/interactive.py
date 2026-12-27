@@ -267,6 +267,10 @@ def _prompt_unstratify_pgpt() -> argparse.Namespace:
         choices=['Lv1', 'Lv2', 'Lv3', 'Lv4', 'Lv5'],
         default='Lv3'
     )
+    args.keep_unclassified = _ask_yes_no(
+        "Keep unclassified taxa as 'Unclassified_<tax_level>'?",
+        default=False,
+    )
     return args
 
 def _prompt_stratify() -> argparse.Namespace:
@@ -284,6 +288,10 @@ def _prompt_stratify() -> argparse.Namespace:
         "PGPT hierarchical level:",
         choices=['Lv1', 'Lv2', 'Lv3', 'Lv4', 'Lv5'],
         default='Lv3'
+    )
+    args.keep_unclassified = _ask_yes_no(
+        "Keep unclassified taxa as 'Unclassified_<tax_level>'?",
+        default=False,
     )
     return args
 

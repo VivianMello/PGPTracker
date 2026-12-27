@@ -780,3 +780,35 @@ class TestStratificationMathematicalCorrectness:
                 assert comp["Diff"].max() <= 1e-6, (
                     f"Mismatch at {rank}/{pgpt_level}: max diff = {comp['Diff'].max()}"
                 )
+
+
+def test_stratify_cli_keep_unclassified_flag_default_and_forwarding(tmp_path, monkeypatch):
+    """Verify pgptracker stratify --keep-unclassified defaults to False and forwards True."""
+    from unittest.mock import MagicMock
+    from pgptracker.cli.cli import create_parser
+    from pgptracker.cli import subcommands
+
+    mock_gen = MagicMock(return_value=tmp_path / "genus_stratified_pgpt.tsv")
+    monkeypatch.setattr(subcommands, "generate_stratified_analysis", mock_gen)
+
+    parser = create_parser()
+    base_argv = [
+        "stratify",
+        "-i", str(tmp_path / "merged.tsv"),
+        "-k", str(tmp_path / "ko.tsv.gz"),
+        "-o", str(tmp_path / "out"),
+        "-l", "Family",
+        "--pgpt-level", "Lv3",
+    ]
+
+    # Default (flag omitted) -> keep_unclassified=False
+    args_default = parser.parse_args(base_argv)
+    assert args_default.keep_unclassified is False
+    assert args_default.func(args_default) == 0
+    assert mock_gen.call_args.kwargs["keep_unclassified"] is False
+
+    # Explicit --keep-unclassified -> keep_unclassified=True
+    args_keep = parser.parse_args(base_argv + ["--keep-unclassified"])
+    assert args_keep.keep_unclassified is True
+    assert args_keep.func(args_keep) == 0
+    assert mock_gen.call_args.kwargs["keep_unclassified"] is True
