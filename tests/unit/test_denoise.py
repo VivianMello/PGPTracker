@@ -201,8 +201,13 @@ class TestDenoiseCommands:
         assert res.provenance_json.is_file()
 
         cmds = [r["cmd"] for r in recorded]
-        # Verify TMPDIR propagation on all commands
-        assert all(r["tmp_dir"] == work_tmp.resolve() for r in recorded)
+        # Verify TMPDIR propagation uses a unique per-run subdirectory under work_tmp and cleans it up
+        run_tmps = {r["tmp_dir"] for r in recorded}
+        assert len(run_tmps) == 1
+        run_tmp = next(iter(run_tmps))
+        assert run_tmp.parent == work_tmp.resolve()
+        assert run_tmp.name.startswith("pgptracker_denoise_")
+        assert not run_tmp.exists()
 
         # Verify cutadapt command
         cut_cmds = [c for c in cmds if c[:3] == ["qiime", "cutadapt", "trim-paired"]]
@@ -334,6 +339,8 @@ class TestDenoiseCommands:
                 trim_length=150,
                 tmp_dir=tmp_path / "tmp",
             )
+        # Per-run temp subdirectory must be cleaned up even when subprocess fails
+        assert list((tmp_path / "tmp").glob("pgptracker_denoise_*")) == []
 
     def test_cli_parser_accepts_denoiser_and_method_alias(self, tmp_path, monkeypatch):
         parser = create_parser()

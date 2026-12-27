@@ -360,6 +360,9 @@ def join_and_calculate_batched(
     total_rows = 0
     total_columns = 0
 
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
     with open(output_path, 'w', encoding='utf-8') as f_text:
         for i, current_taxon in enumerate(sorted_taxa):
             taxon_key = (current_taxon,)

@@ -133,6 +133,8 @@ def merge_taxonomy_to_table(
             (e.g., 'norm_wt_feature_table.tsv').
     """
     
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     final_processed_tsv = output_dir / "norm_wt_feature_table.tsv"
 
     # Step 1: Scan the normalized feature table (from PICRUSt2)

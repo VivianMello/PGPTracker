@@ -399,3 +399,22 @@ def test_interactive_prompt_stratify_keep_unclassified(tmp_path):
     assert args.tax_level == "Family"
     assert args.pgpt_level == "Lv3"
     assert args.keep_unclassified is True
+
+
+def test_interactive_prompt_unstratify_pgpt_has_no_keep_unclassified(tmp_path):
+    """Verify _prompt_unstratify_pgpt does not prompt for unused keep_unclassified."""
+    from pgptracker.cli.interactive import _prompt_unstratify_pgpt
+
+    ko = tmp_path / "pred_metagenome_unstrat.tsv.gz"
+    ko.write_text("function\tS1\nko:K00001\t1.0\n", encoding="utf-8")
+
+    inputs = [
+        str(ko),
+        "",   # output default
+        "3",  # Lv3
+    ]
+    with patch("builtins.input", side_effect=inputs):
+        args = _prompt_unstratify_pgpt()
+
+    assert args.pgpt_level == "Lv3"
+    assert not hasattr(args, "keep_unclassified")

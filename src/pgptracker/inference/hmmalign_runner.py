@@ -16,6 +16,7 @@ import gzip
 import logging
 from pathlib import Path
 import shutil
+import subprocess
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -601,13 +602,21 @@ def run_hmmalign_chunked(
                         str(ref_hmm),
                         str(chunk_in),
                     ]
-                    run_tool_command(
-                        cmd,
-                        capture_output=True,
-                        check=True,
-                        conda_env=conda_env,
-                        tmp_dir=tmp_dir,
-                    )
+                    try:
+                        run_tool_command(
+                            cmd,
+                            capture_output=True,
+                            check=True,
+                            conda_env=conda_env,
+                            tmp_dir=tmp_dir,
+                        )
+                    except subprocess.CalledProcessError as exc:
+                        detail = (exc.stderr or exc.stdout or "(no stderr/stdout captured)").strip()
+                        if len(detail) > 2000:
+                            detail = "..." + detail[-2000:]
+                        raise RuntimeError(
+                            f"hmmalign failed on chunk {chunk_idx} with exit code {exc.returncode}: {detail}"
+                        ) from exc
 
                     # Track peak chunk disk usage in tmp_dir before cleanup
                     cur_mb = (

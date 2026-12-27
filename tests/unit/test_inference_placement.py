@@ -384,3 +384,41 @@ def test_slice_active_alignment_columns_trims_only_all_gap_query_cols(tmp_path: 
     assert (n_act2, n_tot2) == (8, 8)
     assert r_same == ref_fa and q_same == q_full
 
+
+def test_epa_ng_and_gappa_failure_surfaces_stderr_and_cleans_tmp(tmp_path: Path, monkeypatch):
+    """Verify epa-ng/gappa CalledProcessError surfaces captured stderr and cleans work_dir."""
+    import subprocess
+    from pgptracker.inference import epa_placement
+
+    ref_tree = tmp_path / "ref.tre"
+    ref_msa = tmp_path / "ref.fna"
+    q_msa = tmp_path / "q.fna"
+    ref_model = tmp_path / "ref.model"
+    ref_tree.write_text("(R1:0.1,R2:0.2);\n", encoding="utf-8")
+    ref_msa.write_text(">R1\nACGT\n>R2\nTGCA\n", encoding="utf-8")
+    q_msa.write_text(">Q1\nACGT\n", encoding="utf-8")
+    ref_model.write_text("GTR+G\n", encoding="utf-8")
+
+    def _fail_epa(cmd, **kwargs):
+        raise subprocess.CalledProcessError(
+            2, cmd, output="", stderr="EPA-ng fatal: invalid model specification"
+        )
+
+    monkeypatch.setattr(epa_placement, "run_tool_command", _fail_epa)
+    work_root = tmp_path / "tmp_work"
+    work_root.mkdir()
+
+    with pytest.raises(RuntimeError, match="EPA-ng fatal: invalid model specification"):
+        epa_placement.run_epa_ng_and_graft(
+            ref_tree=ref_tree,
+            ref_msa=ref_msa,
+            query_msa=q_msa,
+            ref_model=ref_model,
+            output_tree=tmp_path / "placed.tre",
+            placement_summary_path=tmp_path / "summary.tsv",
+            tmp_dir=work_root,
+            all_aligned_query_ids=["Q1"],
+        )
+
+    assert not (work_root / "epa_placement_bacteria").exists()
+

@@ -214,3 +214,23 @@ def test_merge_taxonomy_accepts_feature_id_header(tmp_path, header_line):
     assert "OTU/ASV_ID" in merged.columns
     assert merged.filter(pl.col("OTU/ASV_ID") == "ASV_1")["Genus"].item() == "Escherichia"
     assert merged.filter(pl.col("OTU/ASV_ID") == "ASV_2")["Genus"].item() == "Lactobacillus"
+
+
+def test_merge_taxonomy_creates_missing_output_dir(tmp_path):
+    """Verifies merge_taxonomy_to_table creates nonexistent nested output directories."""
+    seqtab_norm_gz = tmp_path / "seqtab_norm.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy.tsv"
+    nested_out = tmp_path / "does_not_exist" / "nested_merge_out"
+
+    with gzip.open(seqtab_norm_gz, "wb") as f:
+        pl.DataFrame({"normalized": ["ASV_1"], "SampleA": [5.0]}).write_csv(f, separator="\t")
+    taxonomy_tsv.write_text(
+        "Feature ID\tTaxon\tConfidence\n"
+        "ASV_1\tk__Bacteria; p__Firmicutes; c__Bacilli; o__Bacillales; f__Bacillaceae; g__Bacillus; s__\t0.99\n",
+        encoding="utf-8",
+    )
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, nested_out)
+    assert nested_out.is_dir()
+    assert result_path == nested_out / "norm_wt_feature_table.tsv"
+    assert result_path.is_file()

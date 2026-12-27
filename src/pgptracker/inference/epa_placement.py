@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import time
 from typing import Any, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
 
@@ -498,6 +499,16 @@ def _slice_active_alignment_columns(
     return r_sliced, q_sliced, int(active_idx.size), total_cols
 
 
+def _format_subprocess_error(tool_name: str, exc: subprocess.CalledProcessError) -> str:
+    """Format a concise RuntimeError message including captured stderr/stdout."""
+    stderr_txt = (exc.stderr or "").strip()
+    stdout_txt = (exc.stdout or "").strip()
+    detail = stderr_txt or stdout_txt or "(no stderr/stdout captured)"
+    if len(detail) > 2000:
+        detail = "..." + detail[-2000:]
+    return f"{tool_name} failed with exit code {exc.returncode}: {detail}"
+
+
 def run_epa_ng_and_graft(
     *,
     ref_tree: Path,
@@ -568,14 +579,17 @@ def run_epa_ng_and_graft(
             str(epa_dir),
             "--redo",
         ]
-        run_tool_command(
-            epa_cmd,
-            capture_output=True,
-            check=True,
-            conda_env=conda_env,
-            tmp_dir=tmp_dir,
-            extra_env={"OMP_NUM_THREADS": str(int(threads))},
-        )
+        try:
+            run_tool_command(
+                epa_cmd,
+                capture_output=True,
+                check=True,
+                conda_env=conda_env,
+                tmp_dir=tmp_dir,
+                extra_env={"OMP_NUM_THREADS": str(int(threads))},
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(_format_subprocess_error("epa-ng", exc)) from exc
         epa_seconds = time.perf_counter() - t0
         peak_tmp_mb = max(peak_tmp_mb, get_dir_size_mb(work_dir))
 
@@ -605,13 +619,16 @@ def run_epa_ng_and_graft(
             str(gappa_dir),
             "--allow-file-overwriting",
         ]
-        run_tool_command(
-            gappa_cmd,
-            capture_output=True,
-            check=True,
-            conda_env=conda_env,
-            tmp_dir=tmp_dir,
-        )
+        try:
+            run_tool_command(
+                gappa_cmd,
+                capture_output=True,
+                check=True,
+                conda_env=conda_env,
+                tmp_dir=tmp_dir,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(_format_subprocess_error("gappa examine graft", exc)) from exc
         gappa_seconds = time.perf_counter() - t1
         peak_tmp_mb = max(peak_tmp_mb, get_dir_size_mb(work_dir))
 
