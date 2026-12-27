@@ -15,6 +15,51 @@ from pgptracker.utils.profiling_tools.profiler import profile_memory
 logger = logging.getLogger(__name__)
 
 
+_PREFILTER_COL_BLOCK_SIZE = 4096
+
+
+def _compute_block_prevalence(
+    df: pl.DataFrame,
+    cols: List[str],
+    *,
+    strict_positive: bool,
+    row_indices: Optional[pl.Series] = None,
+    block_size: int = _PREFILTER_COL_BLOCK_SIZE,
+) -> np.ndarray:
+    """
+    Compute per-column prevalence in column blocks to avoid wide 2D copies.
+    When strict_positive is True, evaluates (x > 0.0); otherwise (x != 0.0).
+    """
+    n_cols = len(cols)
+    prevalence = np.empty(n_cols, dtype=np.float64)
+    for start in range(0, n_cols, block_size):
+        chunk_cols = cols[start : start + block_size]
+        sub = df.select(chunk_cols)
+        if row_indices is not None:
+            sub = sub.gather(row_indices)
+        mat = sub.to_numpy(order="fortran").astype(np.float64, copy=False)
+        mask = (mat > 0.0) if strict_positive else (mat != 0.0)
+        prevalence[start : start + len(chunk_cols)] = np.mean(mask, axis=0)
+    return prevalence
+
+
+def _compute_block_variances(
+    df: pl.DataFrame,
+    cols: List[str],
+    *,
+    block_size: int = _PREFILTER_COL_BLOCK_SIZE,
+) -> np.ndarray:
+    """Compute per-column population variance (ddof=0) in column blocks."""
+    n_cols = len(cols)
+    variances = np.empty(n_cols, dtype=np.float64)
+    for start in range(0, n_cols, block_size):
+        chunk_cols = cols[start : start + block_size]
+        mat = df.select(chunk_cols).to_numpy(order="fortran").astype(np.float64, copy=False)
+        variances[start : start + len(chunk_cols)] = np.var(mat, axis=0)
+    return variances
+
+
+@profile_memory
 def unsupervised_feature_prefilter(
     df_wide_N_D_clr: pl.DataFrame,
     sample_id_col: str = "Sample",
@@ -25,15 +70,19 @@ def unsupervised_feature_prefilter(
 ) -> Tuple[pl.DataFrame, List[str]]:
     """
     Unsupervised feature pre-filtering using only feature abundance / variance
-    (never touches metadata, group_col, or target_col — zero data leakage).
+    (never touches metadata, group_col, or target_col; zero data leakage).
 
     1. Filters features with prevalence < min_prevalence (computed on raw counts
        if provided, otherwise on non-zero CLR entries).
     2. Filters features with CLR variance < min_variance (when min_variance > 0).
     3. Retains at most `max_features` features ranked by descending CLR variance.
 
+    Uses index-only sample alignment, column-block Fortran-order conversion,
+    and single-pass prevalence+variance computation to avoid redundant wide
+    Polars -> NumPy copies while preserving exact numerical equivalence.
+
     Returns:
-        Tuple of (filtered N×D CLR DataFrame, list of retained feature names).
+        Tuple of (filtered N x D CLR DataFrame, list of retained feature names).
     """
     if sample_id_col not in df_wide_N_D_clr.columns:
         raise KeyError(f"Sample ID column '{sample_id_col}' not in wide data.")
@@ -43,45 +92,88 @@ def unsupervised_feature_prefilter(
         return df_wide_N_D_clr, feature_cols
 
     kept_cols = list(feature_cols)
+    cached_all_variances: Optional[np.ndarray] = None
+    kept_variances: Optional[np.ndarray] = None
+
+    need_cap_initially = (
+        max_features is not None and max_features > 0 and len(kept_cols) > max_features
+    )
+    need_var_initially = (min_variance > 0.0) or need_cap_initially
 
     # 1. Prevalence filter
     if min_prevalence > 0.0:
         if df_wide_N_D_raw is not None and sample_id_col in df_wide_N_D_raw.columns:
-            shared_cols = [c for c in kept_cols if c in df_wide_N_D_raw.columns]
+            raw_col_set = set(df_wide_N_D_raw.columns)
+            shared_cols = [c for c in kept_cols if c in raw_col_set]
             if shared_cols:
-                raw_aligned = df_wide_N_D_clr.select([sample_id_col]).join(
-                    df_wide_N_D_raw.select([sample_id_col] + shared_cols),
+                # Index-only join avoids duplicating all wide raw columns
+                raw_idx_df = df_wide_N_D_clr.select([sample_id_col]).join(
+                    df_wide_N_D_raw.select([sample_id_col]).with_row_index("_raw_row_idx"),
                     on=sample_id_col,
                     how="inner",
                 )
-                if raw_aligned.height > 0:
-                    raw_mat = raw_aligned.select(shared_cols).to_numpy().astype(np.float64, copy=False)
-                    prevalence = np.mean(raw_mat > 0.0, axis=0)
+                if raw_idx_df.height > 0:
+                    raw_idx = raw_idx_df.get_column("_raw_row_idx")
+                    is_identity = (
+                        raw_idx.len() == df_wide_N_D_raw.height
+                        and bool((raw_idx == pl.arange(0, df_wide_N_D_raw.height, eager=True)).all())
+                    )
+                    prevalence = _compute_block_prevalence(
+                        df_wide_N_D_raw,
+                        shared_cols,
+                        strict_positive=True,
+                        row_indices=None if is_identity else raw_idx,
+                    )
                     kept_cols = [
                         c for c, prev in zip(shared_cols, prevalence)
                         if prev >= min_prevalence
                     ]
         else:
-            clr_mat = df_wide_N_D_clr.select(kept_cols).to_numpy().astype(np.float64, copy=False)
-            prevalence = np.mean(clr_mat != 0.0, axis=0)
-            kept_cols = [
-                c for c, prev in zip(kept_cols, prevalence)
-                if prev >= min_prevalence
-            ]
+            # Single-pass on CLR blocks: compute prevalence (and variance if needed) once
+            n_cols = len(kept_cols)
+            prevalence = np.empty(n_cols, dtype=np.float64)
+            all_vars = np.empty(n_cols, dtype=np.float64) if need_var_initially else None
+            for start in range(0, n_cols, _PREFILTER_COL_BLOCK_SIZE):
+                chunk_cols = kept_cols[start : start + _PREFILTER_COL_BLOCK_SIZE]
+                mat = (
+                    df_wide_N_D_clr.select(chunk_cols)
+                    .to_numpy(order="fortran")
+                    .astype(np.float64, copy=False)
+                )
+                end = start + len(chunk_cols)
+                prevalence[start:end] = np.mean(mat != 0.0, axis=0)
+                if all_vars is not None:
+                    all_vars[start:end] = np.var(mat, axis=0)
 
-    # 2. Variance filter & optional top-K cap
+            prev_mask = prevalence >= min_prevalence
+            kept_cols = [c for c, keep in zip(kept_cols, prev_mask) if keep]
+            if all_vars is not None:
+                cached_all_variances = all_vars
+                kept_variances = all_vars[prev_mask]
+
+    # 2. Variance filter & optional top-K cap (skipped completely when unnecessary)
     if kept_cols:
-        X_kept = df_wide_N_D_clr.select(kept_cols).to_numpy().astype(np.float64, copy=False)
-        variances = np.var(X_kept, axis=0)
+        need_cap = (
+            max_features is not None and max_features > 0 and len(kept_cols) > max_features
+        )
+        need_var = (min_variance > 0.0) or need_cap
 
-        if min_variance > 0.0:
-            var_mask = variances >= min_variance
-            kept_cols = [c for c, keep in zip(kept_cols, var_mask) if keep]
-            variances = variances[var_mask]
+        if need_var:
+            if kept_variances is None:
+                variances = _compute_block_variances(df_wide_N_D_clr, kept_cols)
+                if len(kept_cols) == len(feature_cols):
+                    cached_all_variances = variances
+            else:
+                variances = kept_variances
 
-        if max_features is not None and max_features > 0 and len(kept_cols) > max_features:
-            top_idx = np.argsort(-variances, kind="mergesort")[:max_features]
-            kept_cols = [kept_cols[i] for i in top_idx]
+            if min_variance > 0.0:
+                var_mask = variances >= min_variance
+                kept_cols = [c for c, keep in zip(kept_cols, var_mask) if keep]
+                variances = variances[var_mask]
+
+            if max_features is not None and max_features > 0 and len(kept_cols) > max_features:
+                top_idx = np.argsort(-variances, kind="mergesort")[:max_features]
+                kept_cols = [kept_cols[i] for i in top_idx]
 
     # Guard rail: if all features were filtered out, fall back safely
     if not kept_cols:
@@ -93,8 +185,11 @@ def unsupervised_feature_prefilter(
         )
         kept_cols = list(feature_cols)
         if max_features is not None and max_features > 0 and len(kept_cols) > max_features:
-            X_all = df_wide_N_D_clr.select(kept_cols).to_numpy().astype(np.float64, copy=False)
-            variances = np.var(X_all, axis=0)
+            variances = (
+                cached_all_variances
+                if cached_all_variances is not None
+                else _compute_block_variances(df_wide_N_D_clr, kept_cols)
+            )
             top_idx = np.argsort(-variances, kind="mergesort")[:max_features]
             kept_cols = [kept_cols[i] for i in top_idx]
 
