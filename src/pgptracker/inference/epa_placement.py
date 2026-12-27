@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 import shutil
 import time
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
 
 import numpy as np
 
@@ -82,113 +82,251 @@ def _select_best_row(
     return best_row
 
 
-def _iter_jplace_top_level(jplace_path: Path) -> Tuple[str, List[str], Dict[str, Any], int, List[Tuple[str, Sequence[Any]]]]:
+class _StreamingJsonReader:
+    """Bounded-memory streaming JSON reader over an open text file handle."""
+
+    def __init__(self, fh: TextIO, chunk_size: int = 262144) -> None:
+        self._fh = fh
+        self._chunk_size = chunk_size
+        self._decoder = json.JSONDecoder()
+        self._buf = ""
+        self._pos = 0
+        self._eof = False
+
+    def _fill(self) -> bool:
+        if self._eof:
+            return False
+        if self._pos > 0:
+            self._buf = self._buf[self._pos :]
+            self._pos = 0
+        chunk = self._fh.read(self._chunk_size)
+        if not chunk:
+            self._eof = True
+            return False
+        self._buf += chunk
+        return True
+
+    def skip_ws(self) -> None:
+        while True:
+            n = len(self._buf)
+            while self._pos < n and self._buf[self._pos] in " \t\r\n":
+                self._pos += 1
+            if self._pos < n:
+                return
+            if not self._fill():
+                return
+
+    def peek(self) -> str:
+        self.skip_ws()
+        if self._pos >= len(self._buf):
+            return ""
+        return self._buf[self._pos]
+
+    def consume(self, expected: str, context: str) -> None:
+        ch = self.peek()
+        if ch != expected:
+            raise ValueError(
+                f"Malformed .jplace ({context}): expected '{expected}', got '{ch or 'EOF'}'."
+            )
+        self._pos += 1
+
+    def decode_value(self) -> Any:
+        self.skip_ws()
+        if self._pos >= len(self._buf):
+            raise ValueError("Unexpected EOF while decoding JSON value.")
+        first_ch = self._buf[self._pos]
+        is_delimited = first_ch in ('"', "{", "[")
+        while True:
+            try:
+                val, end_pos = self._decoder.raw_decode(self._buf, self._pos)
+            except json.JSONDecodeError:
+                if not self._fill():
+                    raise
+                continue
+            # For numbers/booleans/null, ensure we didn't stop at a chunk boundary
+            # before the remainder of the token has been read.
+            if not is_delimited and end_pos == len(self._buf) and not self._eof:
+                if self._fill():
+                    continue
+            self._pos = end_pos
+            if self._pos >= self._chunk_size:
+                self._buf = self._buf[self._pos :]
+                self._pos = 0
+            return val
+
+    def skip_value(self) -> None:
+        """Skip any JSON value in O(1) memory without materializing containers."""
+        ch = self.peek()
+        if not ch:
+            raise ValueError("Unexpected EOF while skipping JSON value.")
+        if ch not in ("[", "{"):
+            self.decode_value()
+            return
+        depth = 0
+        in_string = False
+        escape = False
+        while True:
+            n = len(self._buf)
+            while self._pos < n:
+                c = self._buf[self._pos]
+                self._pos += 1
+                if in_string:
+                    if escape:
+                        escape = False
+                    elif c == "\\":
+                        escape = True
+                    elif c == '"':
+                        in_string = False
+                else:
+                    if c == '"':
+                        in_string = True
+                    elif c == "[" or c == "{":
+                        depth += 1
+                    elif c == "]" or c == "}":
+                        depth -= 1
+                        if depth == 0:
+                            if self._pos >= self._chunk_size:
+                                self._buf = self._buf[self._pos :]
+                                self._pos = 0
+                            return
+            if not self._fill():
+                raise ValueError("Unexpected EOF while skipping JSON container.")
+
+
+def _stream_placements_array(
+    reader: _StreamingJsonReader,
+    jplace_path: Path,
+    edge_col: int,
+    lik_col: int,
+) -> List[Tuple[str, Sequence[Any]]]:
+    """Stream each element of the top-level ``placements`` array, keeping only the winner."""
+    reader.consume("[", f"{jplace_path}: 'placements' must be a list")
+    selected: List[Tuple[str, Sequence[Any]]] = []
+    while True:
+        ch = reader.peek()
+        if ch == "]":
+            reader.consume("]", str(jplace_path))
+            break
+        if not ch:
+            raise ValueError(f"Malformed .jplace file '{jplace_path}': unterminated 'placements' array.")
+        rec = reader.decode_value()
+        if not isinstance(rec, dict):
+            raise ValueError(f"Malformed .jplace file '{jplace_path}': placement entry must be an object.")
+        p_list = rec.get("p", [])
+        names = rec.get("n")
+        if names is None and "nm" in rec:
+            names = [item[0] for item in rec["nm"]]
+        if not names:
+            raise ValueError(f"Placement entry missing 'n'/'nm' in {jplace_path}")
+        best = _select_best_row(p_list, edge_col=edge_col, lik_col=lik_col)
+        for nm in names:
+            selected.append((str(nm), best))
+        if reader.peek() == ",":
+            reader.consume(",", str(jplace_path))
+    return selected
+
+
+def _iter_jplace_top_level(
+    jplace_path: Path,
+) -> Tuple[str, List[str], Dict[str, Any], int, List[Tuple[str, Sequence[Any]]]]:
     """
-    Stream-parse a ``.jplace`` JSON file record-by-record using
-    ``json.JSONDecoder.raw_decode`` over the ``placements`` array so only the
-    single winning placement per ASV is retained in memory (avoiding holding
-    up to 100 candidate placements x 44k ASVs simultaneously).
+    Bounded-memory streaming parser for ``.jplace`` JSON files.
+
+    Reads directly from the file handle in fixed-size chunks without ever
+    loading the full raw `.jplace` string into RAM. If ``fields`` appears after
+    ``placements`` (standard EPA-ng layout), pass 1 skips the ``placements``
+    array in O(1) memory to read ``tree``, ``metadata``, ``version``, and
+    ``fields``, and pass 2 streams ``placements`` directly, reducing each ASV
+    to its single best placement immediately on read.
     """
-    text = Path(jplace_path).read_text(encoding="utf-8")
-    decoder = json.JSONDecoder()
-    n = len(text)
-
-    def _skip_ws(pos: int) -> int:
-        while pos < n and text[pos] in " \t\r\n":
-            pos += 1
-        return pos
-
-    pos = _skip_ws(0)
-    if pos >= n or text[pos] != "{":
-        raise ValueError(f"Malformed .jplace file '{jplace_path}': expected JSON object.")
-    pos += 1
-
+    jplace_path = Path(jplace_path)
     tree_str: Optional[str] = None
     fields: Optional[List[str]] = None
     metadata: Dict[str, Any] = {}
     version: int = 3
-    raw_entries: List[Tuple[str, List[Sequence[Any]]]] = []
-
-    # First pass through top-level keys; if placements appears before fields
-    # (which is standard in EPA-ng output!), we still reduce each record on the
-    # fly once fields is known, or defer selection only for records read before
-    # fields. Even better: locate "fields" first in O(1) from the tail of the
-    # file if present, so every placement record is reduced IMMEDIATELY on read!
-    fields_idx = text.rfind('"fields"')
-    if fields_idx != -1:
-        colon = text.find(":", fields_idx + 8)
-        if colon != -1:
-            try:
-                fields_val, _ = decoder.raw_decode(text, _skip_ws(colon + 1))
-                if isinstance(fields_val, list):
-                    fields = [str(f) for f in fields_val]
-            except json.JSONDecodeError:
-                fields = None
-
-    edge_col = fields.index("edge_num") if fields and "edge_num" in fields else 0
-    lik_col = fields.index("likelihood") if fields and "likelihood" in fields else 1
-
     selected: List[Tuple[str, Sequence[Any]]] = []
+    deferred_placements = False
 
-    while pos < n:
-        pos = _skip_ws(pos)
-        if pos >= n or text[pos] == "}":
-            break
-        key, pos = decoder.raw_decode(text, pos)
-        pos = _skip_ws(pos)
-        if pos >= n or text[pos] != ":":
-            raise ValueError(f"Malformed .jplace file '{jplace_path}': expected ':' after key '{key}'.")
-        pos = _skip_ws(pos + 1)
+    with open(jplace_path, "r", encoding="utf-8") as fh:
+        reader = _StreamingJsonReader(fh)
+        reader.consume("{", f"{jplace_path}: expected JSON object")
 
-        if key == "placements":
-            if pos >= n or text[pos] != "[":
-                raise ValueError(f"Malformed .jplace file '{jplace_path}': 'placements' must be a list.")
-            pos = _skip_ws(pos + 1)
-            while pos < n and text[pos] != "]":
-                rec, pos = decoder.raw_decode(text, pos)
-                p_list = rec.get("p", [])
-                names = rec.get("n")
-                if names is None and "nm" in rec:
-                    names = [item[0] for item in rec["nm"]]
-                if not names:
-                    raise ValueError(f"Placement entry missing 'n'/'nm' in {jplace_path}")
+        while True:
+            ch = reader.peek()
+            if ch == "}" or not ch:
+                break
+            key = reader.decode_value()
+            if not isinstance(key, str):
+                raise ValueError(f"Malformed .jplace file '{jplace_path}': expected string key.")
+            reader.consume(":", f"{jplace_path}: after key '{key}'")
+
+            if key == "placements":
                 if fields is not None:
-                    best = _select_best_row(p_list, edge_col=edge_col, lik_col=lik_col)
-                    for nm in names:
-                        selected.append((str(nm), best))
+                    if "edge_num" not in fields or "likelihood" not in fields:
+                        raise ValueError(
+                            f"Malformed .jplace file '{jplace_path}': 'fields' must contain "
+                            f"'edge_num' and 'likelihood', got {fields}."
+                        )
+                    selected = _stream_placements_array(
+                        reader,
+                        jplace_path,
+                        edge_col=fields.index("edge_num"),
+                        lik_col=fields.index("likelihood"),
+                    )
                 else:
-                    for nm in names:
-                        raw_entries.append((str(nm), p_list))
-                pos = _skip_ws(pos)
-                if pos < n and text[pos] == ",":
-                    pos = _skip_ws(pos + 1)
-            if pos < n and text[pos] == "]":
-                pos += 1
-        else:
-            val, pos = decoder.raw_decode(text, pos)
-            if key == "tree":
-                tree_str = str(val)
-            elif key == "fields":
-                fields = [str(f) for f in val]
-            elif key == "metadata" and isinstance(val, dict):
-                metadata = val
-            elif key == "version":
-                version = int(val)
+                    deferred_placements = True
+                    reader.skip_value()
+            else:
+                val = reader.decode_value()
+                if key == "tree":
+                    tree_str = str(val)
+                elif key == "fields":
+                    if not isinstance(val, list):
+                        raise ValueError(
+                            f"Malformed .jplace file '{jplace_path}': 'fields' must be a list."
+                        )
+                    fields = [str(f) for f in val]
+                elif key == "metadata" and isinstance(val, dict):
+                    metadata = val
+                elif key == "version":
+                    version = int(val)
 
-        pos = _skip_ws(pos)
-        if pos < n and text[pos] == ",":
-            pos += 1
+            if reader.peek() == ",":
+                reader.consume(",", str(jplace_path))
 
-    if tree_str is None or fields is None:
-        raise ValueError(
-            f"Malformed .jplace file '{jplace_path}': missing required 'tree' or 'fields'."
-        )
+        if tree_str is None or fields is None:
+            raise ValueError(
+                f"Malformed .jplace file '{jplace_path}': missing required 'tree' or 'fields'."
+            )
+        if "edge_num" not in fields or "likelihood" not in fields:
+            raise ValueError(
+                f"Malformed .jplace file '{jplace_path}': 'fields' must contain "
+                f"'edge_num' and 'likelihood', got {fields}."
+            )
 
-    if raw_entries:
-        edge_col = fields.index("edge_num")
-        lik_col = fields.index("likelihood")
-        for nm, p_list in raw_entries:
-            selected.append((nm, _select_best_row(p_list, edge_col=edge_col, lik_col=lik_col)))
+        if deferred_placements:
+            edge_col = fields.index("edge_num")
+            lik_col = fields.index("likelihood")
+            fh.seek(0)
+            reader2 = _StreamingJsonReader(fh)
+            reader2.consume("{", f"{jplace_path}: expected JSON object (pass 2)")
+            while True:
+                ch = reader2.peek()
+                if ch == "}" or not ch:
+                    break
+                key = reader2.decode_value()
+                reader2.consume(":", f"{jplace_path}: after key '{key}' (pass 2)")
+                if key == "placements":
+                    selected = _stream_placements_array(
+                        reader2,
+                        jplace_path,
+                        edge_col=edge_col,
+                        lik_col=lik_col,
+                    )
+                    break
+                reader2.skip_value()
+                if reader2.peek() == ",":
+                    reader2.consume(",", str(jplace_path))
 
     return tree_str, fields, metadata, version, selected
 
@@ -205,6 +343,11 @@ def parse_and_filter_jplace(
     and write a compact ``.jplace`` (no ``indent=4`` bloat) for ``gappa examine graft``.
     """
     tree_str, fields, metadata, version, selected = _iter_jplace_top_level(jplace_in)
+    if not selected:
+        raise RuntimeError(
+            f"epa-ng produced 0 placements in '{jplace_in}'; refusing to pass an empty "
+            ".jplace file to gappa/HSP."
+        )
 
     edge_col = fields.index("edge_num")
     lwr_col = fields.index("like_weight_ratio") if "like_weight_ratio" in fields else None
@@ -219,34 +362,35 @@ def parse_and_filter_jplace(
     selected.sort(key=lambda item: item[0])
 
     records: List[PlacementRecord] = []
-    compact_placements: List[Dict[str, Any]] = []
-    for nm, best_row in selected:
-        edge_num = int(best_row[edge_col])
-        lwr = float(best_row[lwr_col]) if lwr_col is not None else None
-        records.append(
-            PlacementRecord(
-                sequence=nm,
-                status="placed",
-                lwr=lwr,
-                edge_num=edge_num,
-                domain=domain,
-            )
-        )
-        compact_placements.append({"p": [list(best_row)], "n": [nm]})
-
-    out_payload = {
-        "tree": tree_str,
-        "placements": compact_placements,
-        "metadata": metadata,
-        "version": version,
-        "fields": fields,
-    }
-
     jplace_out = Path(jplace_out)
     jplace_out.parent.mkdir(parents=True, exist_ok=True)
     with open(jplace_out, "w", encoding="utf-8") as fh:
-        # Compact JSON without indent=4 to save disk and I/O time
-        json.dump(out_payload, fh, separators=(",", ":"), sort_keys=False)
+        # Stream compact JSON directly (no indent=4 bloat, no full compact_placements list)
+        fh.write('{"tree":')
+        json.dump(tree_str, fh, separators=(",", ":"))
+        fh.write(',"placements":[')
+        for idx, (nm, best_row) in enumerate(selected):
+            edge_num = int(best_row[edge_col])
+            lwr = float(best_row[lwr_col]) if lwr_col is not None else None
+            records.append(
+                PlacementRecord(
+                    sequence=nm,
+                    status="placed",
+                    lwr=lwr,
+                    edge_num=edge_num,
+                    domain=domain,
+                )
+            )
+            if idx > 0:
+                fh.write(",")
+            json.dump({"p": [list(best_row)], "n": [nm]}, fh, separators=(",", ":"))
+        fh.write('],"metadata":')
+        json.dump(metadata, fh, separators=(",", ":"))
+        fh.write(',"version":')
+        json.dump(version, fh, separators=(",", ":"))
+        fh.write(',"fields":')
+        json.dump(fields, fh, separators=(",", ":"))
+        fh.write("}")
 
     return records
 

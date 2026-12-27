@@ -11,8 +11,9 @@ Prevents OOM freezes (especially on zero-swap hosts where /tmp is tmpfs) by:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import logging
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -211,17 +212,24 @@ def estimate_peak_memory_gb(
     HSP operates on ``n_nodes ~= 2 * (n_ref_tips + n_queries)`` nodes with
     ``hsp_chunk_size`` float64 columns across ~5 working buffers.
     """
-    n_ref_nodes = max(2 * n_ref_tips, 1)
+    safe_ref_tips = max(int(n_ref_tips), 0)
+    safe_cols = max(int(alignment_columns), 1)
+    safe_queries = max(int(n_queries), 0)
+    safe_epa_chunk = max(int(epa_chunk_size), 1)
+    safe_hsp_chunk = max(int(hsp_chunk_size), 1)
+    safe_threads = max(int(threads), 1)
+
+    n_ref_nodes = max(2 * safe_ref_tips, 1)
     # EPA-ng shared CLV + tree + alignment footprint (empirical upper bound for 26.8k tips x 1578 cols ~ 3.2 GiB base)
-    epa_clv_bytes = n_ref_nodes * alignment_columns * 64  # ~5.4 GiB for 26.8k x 1578
+    epa_clv_bytes = n_ref_nodes * safe_cols * 64  # ~5.4 GiB for 26.8k x 1578
     # Per-thread scratch + query chunk likelihood buffers
-    epa_thread_bytes = threads * (256 * 1024 ** 2 + min(epa_chunk_size, max(n_queries, 1)) * 64 * 1024)
+    epa_thread_bytes = safe_threads * (256 * 1024 ** 2 + min(safe_epa_chunk, max(safe_queries, 1)) * 64 * 1024)
     epa_est_gb = (epa_clv_bytes + epa_thread_bytes) / (1024 ** 3)
 
     # Native HSP float64 peak: ~6 working arrays of shape (n_total_nodes, hsp_chunk_size)
-    n_total_nodes = max(2 * (n_ref_tips + n_queries), 1)
-    hsp_arrays_bytes = n_total_nodes * hsp_chunk_size * 8 * 6
-    # Reference trait chunk + Python/NumPy baseline overhead (~0.4 GiB)
+    n_total_nodes = max(2 * (safe_ref_tips + safe_queries), 1)
+    hsp_arrays_bytes = n_total_nodes * safe_hsp_chunk * 8 * 6
+    # Reference trait chunk + Python/NumPy baseline overhead (~0.45 GiB)
     hsp_est_gb = (hsp_arrays_bytes / (1024 ** 3)) + 0.45
 
     return round(max(epa_est_gb, hsp_est_gb), 3)
@@ -251,11 +259,15 @@ def plan_resources(
         if available_ram_gb is not None
         else get_available_ram_gb()
     )
+    if not math.isfinite(avail_gb) or avail_gb <= 0.0:
+        raise MemoryBudgetError(
+            f"Available system RAM must be finite and > 0, got {avail_gb}."
+        )
     if ram_budget_gb is not None:
         budget_gb = float(ram_budget_gb)
-        if budget_gb <= 0.0:
+        if not math.isfinite(budget_gb) or budget_gb <= 0.0:
             raise MemoryBudgetError(
-                f"Configured --ram-budget-gb must be > 0, got {budget_gb}."
+                f"Configured --ram-budget-gb must be finite and > 0, got {ram_budget_gb}."
             )
     else:
         budget_gb = round(avail_gb * DEFAULT_RAM_BUDGET_FRACTION, 3)

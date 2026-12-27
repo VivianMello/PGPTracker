@@ -42,7 +42,7 @@ from pgptracker.inference.ram_guard import (
     plan_resources,
     resolve_tmp_dir,
 )
-from pgptracker.inference.tree_io import read_newick_file
+from pgptracker.inference.tree_io import count_newick_tips, read_newick_file
 from pgptracker.utils.env_manager import find_executable, run_tool_command
 
 logger = logging.getLogger(__name__)
@@ -125,14 +125,10 @@ class Phylo16SEpaNgPicBackend:
         manifest = verified_db.manifest
         dom = manifest.domains["bacteria"]
 
-        # 3. Validate input sequences and inspect reference tree tip count
+        # 3. Validate input sequences once and count reference tree tips without full FlatTree build
         input_records = read_fasta_records(request.rep_seqs_path)
         n_input_asvs = len(input_records)
-        del input_records
-
-        ref_tree_parsed = read_newick_file(dom.ref_tree.resolved_path)
-        n_ref_tips = int(ref_tree_parsed.tip_indices.size)
-        del ref_tree_parsed
+        n_ref_tips = count_newick_tips(dom.ref_tree.resolved_path)
 
         # 4. RAM budget guardrail (auto-downscale chunk sizes / threads or fail fast)
         res_plan = plan_resources(
@@ -200,7 +196,9 @@ class Phylo16SEpaNgPicBackend:
                 min_align=request.min_align,
                 chunk_size=res_plan.epa_chunk_size,
                 conda_env=request.conda_env,
+                records=input_records,
             )
+            del input_records
             wall_by_step["hmmalign"] = time.perf_counter() - t_hmm
             peak_rss_mb = max(peak_rss_mb, get_process_tree_rss_mb())
             peak_tmp_mb = max(peak_tmp_mb, aln_res.peak_tmp_disk_mb, get_dir_size_mb(run_tmp))

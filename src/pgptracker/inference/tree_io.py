@@ -10,10 +10,14 @@ post-order and pre-order tree traversals.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
+_NEGATIVE_NOISE_TOL = -1e-6
 
 
 @dataclass(frozen=True)
@@ -119,7 +123,13 @@ def _parse_label_and_length(
             raise ValueError(f"Invalid branch length '{raw_len}' near position {pos}") from exc
         if not np.isfinite(val):
             raise ValueError(f"Non-finite branch length '{raw_len}' near position {pos}")
-        # Clamp -0.0 or negative numerical noise to 0.0 (preserving exact 0.0 for NSTI)
+        # Clamp -0.0 or tiny negative floating-point noise silently; warn on larger negatives
+        if val < _NEGATIVE_NOISE_TOL:
+            logger.warning(
+                "Clamping negative branch length %.6g to 0.0 near position %d in Newick string.",
+                val,
+                pos,
+            )
         length = val if val > 0.0 else 0.0
 
     # Skip trailing whitespace/comments
@@ -185,7 +195,6 @@ def parse_newick(newick_text: str) -> FlatTree:
 
     root = _new_node(-1)
     stack: List[int] = []
-    current = root
 
     if text[pos] == "(":
         # Standard tree starting with internal root clade
@@ -206,12 +215,22 @@ def parse_newick(newick_text: str) -> FlatTree:
                     stack.append(child)
                     pos += 1
                     expect_child = True
-                elif ch in ",);":
-                    # Unnamed empty leaf before delimiter
+                elif ch == ")":
                     if not stack:
-                        raise ValueError(f"Unexpected '{ch}' at position {pos}")
+                        raise ValueError(f"Unexpected ')' at position {pos}")
+                    if not child_lists[stack[-1]]:
+                        raise ValueError(f"Empty clade '()' at position {pos} in Newick string.")
+                    # Trailing unnamed leaf after comma before ')'
                     _new_node(stack[-1])
                     expect_child = False
+                elif ch == ",":
+                    # Unnamed empty leaf before comma
+                    if not stack:
+                        raise ValueError(f"Unexpected ',' at position {pos}")
+                    _new_node(stack[-1])
+                    expect_child = False
+                elif ch == ";":
+                    raise ValueError(f"Unexpected ';' while expecting child at position {pos} in Newick string.")
                 else:
                     if not stack:
                         raise ValueError(f"Unexpected token at position {pos}")
@@ -248,8 +267,15 @@ def parse_newick(newick_text: str) -> FlatTree:
         lbl, blen, pos = _parse_label_and_length(text, pos, n)
         labels[root] = lbl
         edge_lengths[root] = blen
+        pos = _skip_ws_comments(pos)
         if pos < n and text[pos] == ";":
             pos += 1
+
+    pos = _skip_ws_comments(pos)
+    if pos < n:
+        raise ValueError(
+            f"Unexpected trailing token '{text[pos]}' after ';' at position {pos} in Newick string."
+        )
 
     # Root has no incoming parent edge
     edge_lengths[root] = 0.0
@@ -341,6 +367,99 @@ def parse_newick(newick_text: str) -> FlatTree:
         tip_indices=tip_indices,
         tip_label_to_node=tip_label_to_node,
     )
+
+
+def count_newick_tips_str(newick_text: str) -> int:
+    """
+    Lightweight O(N) tip counter for a Newick string without building
+    ``FlatTree`` arrays or tip lookup dictionaries.
+    """
+    text = newick_text.strip()
+    if not text:
+        raise ValueError("Empty Newick string.")
+    n = len(text)
+    pos = 0
+
+    def _skip_ws_comments(p: int) -> int:
+        while p < n:
+            ch = text[p]
+            if ch in " \t\r\n":
+                p += 1
+            elif ch == "[":
+                end_c = text.find("]", p + 1)
+                if end_c == -1:
+                    raise ValueError("Unterminated Newick comment '[...]'")
+                p = end_c + 1
+            else:
+                break
+        return p
+
+    pos = _skip_ws_comments(pos)
+    if pos >= n:
+        raise ValueError("Empty Newick string after stripping comments.")
+    if text[pos] != "(":
+        return 1
+
+    n_tips = 0
+    depth = 0
+    expect_child = False
+    while pos < n:
+        pos = _skip_ws_comments(pos)
+        if pos >= n:
+            break
+        ch = text[pos]
+        if ch == "(":
+            depth += 1
+            expect_child = True
+            pos += 1
+        elif ch == ",":
+            expect_child = True
+            pos += 1
+        elif ch == ")":
+            if depth <= 0:
+                raise ValueError(f"Unmatched ')' at position {pos}")
+            depth -= 1
+            expect_child = False
+            pos += 1
+        elif ch == ";":
+            break
+        elif ch in ("'", '"'):
+            if expect_child:
+                n_tips += 1
+                expect_child = False
+            quote = ch
+            pos += 1
+            while pos < n:
+                if text[pos] == quote:
+                    if pos + 1 < n and text[pos + 1] == quote:
+                        pos += 2
+                    else:
+                        pos += 1
+                        break
+                else:
+                    pos += 1
+            else:
+                raise ValueError("Unterminated quoted label in Newick string.")
+        else:
+            if expect_child:
+                n_tips += 1
+                expect_child = False
+            while pos < n and text[pos] not in ",();[] \t\r\n'\"":
+                pos += 1
+
+    if depth != 0:
+        raise ValueError(f"Unclosed '(' in Newick string ({depth} remaining).")
+    if n_tips == 0:
+        raise ValueError("Newick string contains zero tips.")
+    return n_tips
+
+
+def count_newick_tips(tree_path: Path) -> int:
+    """Count leaf tips in a Newick file without constructing a full ``FlatTree``."""
+    tree_path = Path(tree_path)
+    if not tree_path.is_file():
+        raise FileNotFoundError(f"Newick tree file not found: {tree_path}")
+    return count_newick_tips_str(tree_path.read_text(encoding="utf-8"))
 
 
 def read_newick_file(tree_path: Path) -> FlatTree:

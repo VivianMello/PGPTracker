@@ -16,7 +16,7 @@ import gzip
 import logging
 from pathlib import Path
 import shutil
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -43,10 +43,22 @@ class AlignmentChunkResult:
     peak_tmp_disk_mb: float
 
 
+def _validate_dna_sequence(seq_id: str, seq: str, fasta_path: Path) -> None:
+    """Validate that a FASTA sequence is non-empty and uses valid IUPAC DNA/gap characters."""
+    if not seq:
+        raise ValueError(f"Empty sequence for FASTA header '{seq_id}'.")
+    invalid = set(seq) - _VALID_DNA_CHARS
+    if invalid:
+        sample = "".join(sorted(invalid)[:10])
+        raise ValueError(
+            f"Invalid DNA/IUPAC character(s) {sample!r} in sequence '{seq_id}' of {fasta_path}."
+        )
+
+
 def read_fasta_records(fasta_path: Path) -> List[Tuple[str, str]]:
     """
     Read FASTA records (plain or ``.gz``) validating unique non-empty IDs,
-    whitespace-free headers, and non-empty DNA/IUPAC sequences.
+    whitespace-free headers, and non-empty valid DNA/IUPAC sequences.
     """
     fasta_path = Path(fasta_path)
     if not fasta_path.is_file():
@@ -68,8 +80,7 @@ def read_fasta_records(fasta_path: Path) -> List[Tuple[str, str]]:
             if line.startswith(">"):
                 if cur_id is not None:
                     seq = "".join(cur_chunks)
-                    if not seq:
-                        raise ValueError(f"Empty sequence for FASTA header '{cur_id}'.")
+                    _validate_dna_sequence(cur_id, seq, fasta_path)
                     records.append((cur_id, seq))
                 header = line[1:].strip()
                 if not header:
@@ -92,8 +103,7 @@ def read_fasta_records(fasta_path: Path) -> List[Tuple[str, str]]:
 
         if cur_id is not None:
             seq = "".join(cur_chunks)
-            if not seq:
-                raise ValueError(f"Empty sequence for FASTA header '{cur_id}'.")
+            _validate_dna_sequence(cur_id, seq, fasta_path)
             records.append((cur_id, seq))
 
     if not records:
@@ -205,6 +215,8 @@ def _resolve_ref_match_columns_from_stockholm(
     rf_x_indices: np.ndarray,
     ref_ids_ordered: Sequence[str],
     ref_col_hashes: np.ndarray,
+    *,
+    total_sto_cols: Optional[int] = None,
 ) -> np.ndarray:
     """
     Map the ``M`` ``#=GC RF == 'x'`` columns of ``stockholm_path`` monotonically
@@ -220,14 +232,10 @@ def _resolve_ref_match_columns_from_stockholm(
             f"HMM match columns ({m}) exceed reference MSA alignment_columns ({n_ref_cols})."
         )
 
-    # First collect block column offsets so we can hash reference sequences in streaming
-    # Note: Stockholm from hmmalign is interleaved in fixed-width blocks; each block
-    # lists all sequences in identical order. We accumulate per-sequence strings ONLY
-    # if we do block-local slicing of rf_x_indices.
-    block_rf_slices: List[Tuple[int, np.ndarray, np.ndarray]] = []
+    if total_sto_cols is None:
+        total_sto_cols = len(_read_stockholm_rf_string(stockholm_path))
+
     # Map global Stockholm column -> match column index [0..m-1], -1 for non-match
-    rf_str = _read_stockholm_rf_string(stockholm_path)
-    total_sto_cols = len(rf_str)
     sto_to_match = np.full(total_sto_cols, -1, dtype=np.int32)
     sto_to_match[rf_x_indices] = np.arange(m, dtype=np.int32)
 
@@ -235,30 +243,25 @@ def _resolve_ref_match_columns_from_stockholm(
     sto_col_hashes = np.full(m, np.uint64(1469598103934665603), dtype=np.uint64)
     prime = np.uint64(1099511628211)
 
-    # Stream block by block; verify ref sequences appear in ref_msa order OR
-    # process in two steps? Wait: FNV-1a is order-sensitive, so accumulate
-    # per-block column slices per ref_id? No — hmmalign --mapali preserves exact
-    # ref_msa sequence order in every block! Let's verify order on block 0;
-    # if order matches ref_ids_ordered, streaming FNV-1a is exact in O(M) memory!
-    # For robustness across arbitrary order, compute order-independent XOR/SUM
-    # pair? Even better: stream per block checking order, and since every block
-    # has the same sequence order as ref_msa, we accumulate one block-width at a time.
     block_offset = 0
     seen_in_block = 0
-    expected_ref_count = len(ref_ids_ordered)
+    n_ref_expected = len(ref_ids_ordered)
     block_len = 0
     order_verified = True
 
     with open(stockholm_path, "r", encoding="utf-8") as fh:
         for raw in fh:
             line = raw.rstrip("\r\n")
-            if not line:
+            if not line or line.startswith("//"):
                 if block_len > 0:
+                    if seen_in_block != n_ref_expected:
+                        order_verified = False
+                        break
                     block_offset += block_len
                     block_len = 0
                     seen_in_block = 0
                 continue
-            if line.startswith("#") or line.startswith("//"):
+            if line.startswith("#"):
                 continue
             parts = line.split()
             if len(parts) < 2:
@@ -280,14 +283,11 @@ def _resolve_ref_match_columns_from_stockholm(
             if np.any(local_mask):
                 arr = _normalize_ref_bytes(seg)[local_mask].astype(np.uint64)
                 m_idx = seg_map[local_mask]
-                # Update hashes for these match columns
                 sto_col_hashes[m_idx] ^= arr
                 with np.errstate(over="ignore"):
                     sto_col_hashes[m_idx] *= prime
 
     if not order_verified:
-        # Rare fallback if a custom hmmalign build reorders reference sequences:
-        # match using first 64 reference sequences buffered in memory (~100 KiB).
         return _resolve_ref_match_columns_fallback(
             stockholm_path=stockholm_path,
             rf_x_indices=rf_x_indices,
@@ -362,24 +362,70 @@ def _resolve_ref_match_columns_fallback(
     )
 
 
-def parse_stockholm_queries_streaming(
+def _scan_stockholm_rf_and_queries(
     stockholm_path: Path,
+    query_ids: Sequence[str],
+) -> Tuple[str, Dict[str, List[str]]]:
+    """
+    Single-pass streaming scan of a Stockholm file collecting ``#=GC RF`` and
+    only the requested query sequences (skipping all reference sequences).
+    """
+    query_id_set = set(query_ids)
+    query_parts: Dict[str, List[str]] = {qid: [] for qid in query_ids}
+    rf_parts: List[str] = []
+    saw_header = False
+    saw_end = False
+
+    with open(stockholm_path, "r", encoding="utf-8") as fh:
+        for line_idx, raw in enumerate(fh):
+            line = raw.rstrip("\r\n")
+            if line_idx == 0:
+                if "# STOCKHOLM" not in line:
+                    raise RuntimeError(
+                        f"Invalid Stockholm file '{stockholm_path}': missing '# STOCKHOLM' header."
+                    )
+                saw_header = True
+                continue
+            if not line:
+                continue
+            if line.startswith("//"):
+                saw_end = True
+                continue
+            if line.startswith("#=GC "):
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == "RF":
+                    rf_parts.append(parts[2])
+                continue
+            if line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] in query_id_set:
+                query_parts[parts[0]].append(parts[1])
+
+    if not saw_header or not saw_end:
+        raise RuntimeError(
+            f"Truncated Stockholm file '{stockholm_path}': missing header or '//' terminator."
+        )
+    rf = "".join(rf_parts)
+    if not rf:
+        raise RuntimeError(
+            f"Stockholm file '{stockholm_path}' did not contain '#=GC RF' match-column annotation."
+        )
+    return rf, query_parts
+
+
+def _project_stockholm_queries(
+    *,
+    stockholm_path: Path,
+    rf_str: str,
+    rf_x_indices: np.ndarray,
+    query_parts: Dict[str, List[str]],
     query_raw_lengths: Dict[str, int],
     alignment_columns: int,
-    ref_match_cols: Optional[np.ndarray] = None,
-    min_align: float = 0.8,
-) -> Tuple[Dict[str, str], List[str], np.ndarray]:
-    """
-    Stream a Stockholm alignment file keeping ONLY query sequences (skipping all
-    reference sequences), filtering by ``min_align``, and projecting each kept
-    query's ``#=GC RF == 'x'`` match columns onto the exact ``alignment_columns``
-    coordinate grid of ``ref_msa``.
-
-    Returns:
-        ``(kept_aligned_seqs, poor_align_ids, rf_x_indices)``
-    """
-    rf_str = _read_stockholm_rf_string(stockholm_path)
-    rf_x_indices = np.asarray([i for i, ch in enumerate(rf_str) if ch == "x"], dtype=np.int32)
+    ref_match_cols: Optional[np.ndarray],
+    min_align: float,
+) -> Tuple[Dict[str, str], List[str]]:
+    """Filter queries by ``min_align`` and project ``RF == 'x'`` onto ``ref_msa`` columns."""
     m = int(rf_x_indices.size)
     if m == 0:
         raise RuntimeError(f"No match columns ('x') found in #=GC RF of {stockholm_path}")
@@ -397,21 +443,6 @@ def parse_stockholm_queries_streaming(
                 f"Stockholm RF match-column count ({m}) != ref_match_cols length ({ref_match_cols.size})."
             )
         target_cols = ref_match_cols
-
-    query_id_set = set(query_raw_lengths.keys())
-    query_parts: Dict[str, List[str]] = {qid: [] for qid in query_raw_lengths}
-
-    with open(stockholm_path, "r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.rstrip("\r\n")
-            if not line or line.startswith("#") or line.startswith("//"):
-                continue
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            sid = parts[0]
-            if sid in query_id_set:
-                query_parts[sid].append(parts[1])
 
     kept: Dict[str, str] = {}
     poor: List[str] = []
@@ -432,8 +463,18 @@ def parse_stockholm_queries_streaming(
 
         # Project RF=='x' match states onto the exact alignment_columns grid of ref_msa
         aln_bytes = _normalize_ref_bytes(full_aln)
+        projected_match = aln_bytes[rf_x_indices]
+        if not np.any(projected_match != 45):
+            logger.warning(
+                "Query '%s' has 0 non-gap bases in HMM match columns (RF=='x') after "
+                "stripping insertions; excluding to avoid passing an all-gap sequence to epa-ng.",
+                qid,
+            )
+            poor.append(qid)
+            continue
+
         out_buf = np.full(alignment_columns, 45, dtype=np.uint8)  # '-'
-        out_buf[target_cols] = aln_bytes[rf_x_indices]
+        out_buf[target_cols] = projected_match
         aligned_fixed = out_buf.tobytes().decode("ascii")
         if len(aligned_fixed) != alignment_columns:
             raise RuntimeError(
@@ -442,6 +483,41 @@ def parse_stockholm_queries_streaming(
             )
         kept[qid] = aligned_fixed
 
+    return kept, poor
+
+
+def parse_stockholm_queries_streaming(
+    stockholm_path: Path,
+    query_raw_lengths: Dict[str, int],
+    alignment_columns: int,
+    ref_match_cols: Optional[np.ndarray] = None,
+    min_align: float = 0.8,
+) -> Tuple[Dict[str, str], List[str], np.ndarray]:
+    """
+    Stream a Stockholm alignment file in a single pass keeping ONLY query
+    sequences (skipping all reference sequences), filtering by ``min_align``
+    and non-empty HMM match-column projection, and projecting each kept query's
+    ``#=GC RF == 'x'`` match columns onto the exact ``alignment_columns``
+    coordinate grid of ``ref_msa``.
+
+    Returns:
+        ``(kept_aligned_seqs, poor_align_ids, rf_x_indices)``
+    """
+    rf_str, query_parts = _scan_stockholm_rf_and_queries(
+        stockholm_path=stockholm_path,
+        query_ids=list(query_raw_lengths.keys()),
+    )
+    rf_x_indices = np.asarray([i for i, ch in enumerate(rf_str) if ch == "x"], dtype=np.int32)
+    kept, poor = _project_stockholm_queries(
+        stockholm_path=stockholm_path,
+        rf_str=rf_str,
+        rf_x_indices=rf_x_indices,
+        query_parts=query_parts,
+        query_raw_lengths=query_raw_lengths,
+        alignment_columns=alignment_columns,
+        ref_match_cols=ref_match_cols,
+        min_align=min_align,
+    )
     return kept, poor, rf_x_indices
 
 
@@ -457,19 +533,34 @@ def run_hmmalign_chunked(
     min_align: float = 0.8,
     chunk_size: int = 2000,
     conda_env: Optional[str] = None,
+    records: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> AlignmentChunkResult:
     """
     Run chunked ``hmmalign --trim --dna --mapali`` via PATH-first execution,
-    streaming Stockholm outputs and writing a single fixed-width aligned query
-    FASTA whose sequences match ``ref_msa`` column count (``alignment_columns``).
+    streaming Stockholm outputs (2 passes on chunk 0, 1 pass on chunks 1+) and
+    writing a single fixed-width aligned query FASTA whose sequences match
+    ``ref_msa`` column count (``alignment_columns``).
     """
-    records = read_fasta_records(query_fasta)
-    n_input = len(records)
+    query_records: Sequence[Tuple[str, str]] = (
+        records if records is not None else read_fasta_records(query_fasta)
+    )
+    n_input = len(query_records)
+    if n_input == 0:
+        raise ValueError(f"No sequences provided for hmmalign: {query_fasta}")
 
     ref_ids_ordered, ref_col_hashes = compute_ref_msa_column_fingerprints(
         ref_msa_path=ref_msa,
         expected_columns=alignment_columns,
     )
+    ref_id_set = set(ref_ids_ordered)
+    collisions = [sid for sid, _ in query_records if sid in ref_id_set]
+    if collisions:
+        preview = ", ".join(collisions[:5])
+        suffix = f" (+{len(collisions) - 5} more)" if len(collisions) > 5 else ""
+        raise ValueError(
+            f"Query sequence ID(s) collide with reference MSA ID(s): {preview}{suffix}. "
+            "Rename colliding query IDs before running inference."
+        )
 
     work_dir = Path(tmp_dir) / "hmmalign_chunks"
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -485,7 +576,7 @@ def run_hmmalign_chunked(
     try:
         with open(output_aligned_fasta, "w", encoding="utf-8") as out_fa:
             for chunk_idx, start in enumerate(range(0, n_input, chunk_size)):
-                chunk_records = records[start : start + chunk_size]
+                chunk_records = query_records[start : start + chunk_size]
                 chunk_in = work_dir / f"chunk_{chunk_idx:05d}.fna"
                 chunk_sto = work_dir / f"chunk_{chunk_idx:05d}.sto"
 
@@ -526,13 +617,18 @@ def run_hmmalign_chunked(
                     if cur_mb > peak_tmp_mb:
                         peak_tmp_mb = cur_mb
 
-                    # On first chunk, compute exact mapping from #=GC RF=='x' to ref_msa columns
+                    # Pass 1: single scan extracting #=GC RF and chunk query sequences
+                    rf_str, query_parts = _scan_stockholm_rf_and_queries(
+                        stockholm_path=chunk_sto,
+                        query_ids=list(raw_lengths.keys()),
+                    )
+                    rf_x_idx = np.asarray(
+                        [i for i, ch in enumerate(rf_str) if ch == "x"],
+                        dtype=np.int32,
+                    )
+
+                    # On first chunk only (Pass 2): map #=GC RF=='x' to ref_msa columns
                     if ref_match_cols is None:
-                        rf_str = _read_stockholm_rf_string(chunk_sto)
-                        rf_x_idx = np.asarray(
-                            [i for i, ch in enumerate(rf_str) if ch == "x"],
-                            dtype=np.int32,
-                        )
                         observed_match_states = int(rf_x_idx.size)
                         if (
                             expected_hmm_match_states is not None
@@ -547,10 +643,14 @@ def run_hmmalign_chunked(
                             rf_x_indices=rf_x_idx,
                             ref_ids_ordered=ref_ids_ordered,
                             ref_col_hashes=ref_col_hashes,
+                            total_sto_cols=len(rf_str),
                         )
 
-                    kept_chunk, poor_chunk, _ = parse_stockholm_queries_streaming(
+                    kept_chunk, poor_chunk = _project_stockholm_queries(
                         stockholm_path=chunk_sto,
+                        rf_str=rf_str,
+                        rf_x_indices=rf_x_idx,
+                        query_parts=query_parts,
                         query_raw_lengths=raw_lengths,
                         alignment_columns=alignment_columns,
                         ref_match_cols=ref_match_cols,

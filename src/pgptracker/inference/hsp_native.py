@@ -34,7 +34,7 @@ from dataclasses import dataclass
 import gc
 import gzip
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import polars as pl
@@ -259,7 +259,6 @@ class _HeightLevelGroup:
     bin_u: np.ndarray  # int32
     bin_c0: np.ndarray  # int32
     bin_c1: np.ndarray  # int32
-    bin_w0: np.ndarray  # float64
     bin_w1: np.ndarray  # float64
     poly_items: Tuple[Tuple[int, np.ndarray, np.ndarray], ...]  # (u, obs_children, norm_weights)
 
@@ -310,6 +309,8 @@ def precompute_pic_structure(
         raise ValueError(f"observed_node_mask shape {obs_mask.shape} != ({n_nodes},)")
 
     eps = float(min_edge_length)
+    if not np.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"min_edge_length must be finite and > 0, got {min_edge_length}")
     if clamp_positive_edges:
         d_pic = np.maximum(tree.edge_length, eps)
     else:
@@ -332,7 +333,7 @@ def precompute_pic_structure(
 
     max_height = int(tree.height.max()) if n_nodes > 0 else 0
     by_h_unary: List[List[Tuple[int, int]]] = [[] for _ in range(max_height + 1)]
-    by_h_bin: List[List[Tuple[int, int, int, float, float]]] = [[] for _ in range(max_height + 1)]
+    by_h_bin: List[List[Tuple[int, int, int, float]]] = [[] for _ in range(max_height + 1)]
     by_h_poly: List[List[Tuple[int, np.ndarray, np.ndarray]]] = [[] for _ in range(max_height + 1)]
 
     # Pass 1 structural schedule (post-order)
@@ -363,7 +364,7 @@ def precompute_pic_structure(
             inv_w = 1.0 / w_sum
             eff_len[u] = inv_w + float(d_pic[u])
             resolved[u] = True
-            by_h_bin[h].append((u, c0, c1, w0_raw * inv_w, w1_raw * inv_w))
+            by_h_bin[h].append((u, c0, c1, w1_raw * inv_w))
         else:
             c_arr = np.asarray(obs_ch, dtype=np.int32)
             w_raw = 1.0 / eff_len[c_arr]
@@ -386,8 +387,7 @@ def precompute_pic_structure(
                 bin_u=np.asarray([x[0] for x in bn], dtype=np.int32),
                 bin_c0=np.asarray([x[1] for x in bn], dtype=np.int32),
                 bin_c1=np.asarray([x[2] for x in bn], dtype=np.int32),
-                bin_w0=np.asarray([x[3] for x in bn], dtype=np.float64),
-                bin_w1=np.asarray([x[4] for x in bn], dtype=np.float64),
+                bin_w1=np.asarray([x[3] for x in bn], dtype=np.float64),
                 poly_items=tuple(by_h_poly[h]),
             )
         )
@@ -461,42 +461,6 @@ def _predict_pic_vectorized_clean(
         state[grp.nodes] = state[grp.parents]
 
     return state[target_node_indices]
-
-
-def _predict_pic_single_masked(
-    tree: FlatTree,
-    ref_node_indices: np.ndarray,
-    col_values: np.ndarray,
-    target_node_indices: np.ndarray,
-    min_edge_length: float,
-    clamp_positive_edges: bool = False,
-) -> np.ndarray:
-    """
-    Exact 2-pass weighted PIC for a single column that contains reference ``NA``s.
-    Recomputes structural weights strictly over finite observed references.
-    """
-    finite_mask = np.isfinite(col_values)
-    if not np.any(finite_mask):
-        return np.full(target_node_indices.size, np.nan, dtype=np.float64)
-
-    valid_ref_nodes = ref_node_indices[finite_mask]
-    valid_vals = col_values[finite_mask][:, None]
-
-    obs_mask = np.zeros(tree.n_nodes, dtype=bool)
-    obs_mask[valid_ref_nodes] = True
-    col_struct = precompute_pic_structure(
-        tree,
-        observed_node_mask=obs_mask,
-        min_edge_length=min_edge_length,
-        clamp_positive_edges=clamp_positive_edges,
-    )
-    return _predict_pic_vectorized_clean(
-        tree=tree,
-        structure=col_struct,
-        ref_node_indices=valid_ref_nodes,
-        ref_values=valid_vals,
-        target_node_indices=target_node_indices,
-    )[:, 0]
 
 
 def predict_pic_chunk(
@@ -582,15 +546,35 @@ def predict_pic_chunk(
                 ref_values=vals[:, clean_cols],
                 target_node_indices=targets,
             )
+        na_groups: Dict[bytes, Tuple[np.ndarray, List[int]]] = {}
         for col_idx in na_cols:
             c = int(col_idx)
-            result[:, c] = _predict_pic_single_masked(
-                tree=tree,
-                ref_node_indices=ref_nodes,
-                col_values=vals[:, c],
-                target_node_indices=targets,
+            fmask = np.isfinite(vals[:, c])
+            key = fmask.tobytes()
+            if key not in na_groups:
+                na_groups[key] = (fmask, [c])
+            else:
+                na_groups[key][1].append(c)
+
+        for fmask, cols_in_group in na_groups.values():
+            if not np.any(fmask):
+                result[:, cols_in_group] = np.nan
+                continue
+            valid_ref_nodes = ref_nodes[fmask]
+            obs_mask_g = np.zeros(tree.n_nodes, dtype=bool)
+            obs_mask_g[valid_ref_nodes] = True
+            col_struct = precompute_pic_structure(
+                tree,
+                observed_node_mask=obs_mask_g,
                 min_edge_length=min_edge_length,
                 clamp_positive_edges=clamp_positive_edges,
+            )
+            result[:, cols_in_group] = _predict_pic_vectorized_clean(
+                tree=tree,
+                structure=col_struct,
+                ref_node_indices=valid_ref_nodes,
+                ref_values=vals[np.ix_(fmask, cols_in_group)],
+                target_node_indices=targets,
             )
 
     return result[:, 0] if squeeze_1d else result
@@ -625,14 +609,17 @@ def _parse_numeric_row(raw_fields_str: str, expected_cols: int) -> np.ndarray:
 
 def load_trait_table_sparse(
     trait_path: Path,
+    *,
+    allowed_row_ids: Optional[Collection[str]] = None,
 ) -> Tuple[List[str], List[str], sparse.csc_matrix]:
     """
     Stream-parse a reference trait table (``.tsv`` or ``.tsv.gz``) into a
     memory-compact ``scipy.sparse.csc_matrix`` (float64).
 
     Non-zero values and ``NaN``s are stored explicitly; zeros stay implicit.
-    For the 26,868 x 13,793 bacterial KO table (~88.8% sparse), this uses
-    ~1.0 GiB RAM instead of ~7.0 GiB for a dense DataFrame.
+    When ``allowed_row_ids`` is provided, rows absent from that set are skipped
+    during streaming (while still validating duplicate IDs across the file and
+    verifying at least 10% overlap with ``allowed_row_ids``).
     """
     trait_path = Path(trait_path)
     if not trait_path.is_file():
@@ -644,6 +631,7 @@ def load_trait_table_sparse(
     data_parts: List[np.ndarray] = []
     col_parts: List[np.ndarray] = []
     indptr: List[int] = [0]
+    total_rows_seen = 0
 
     with opener(trait_path, "rt", encoding="utf-8") as fh:
         header_line = fh.readline()
@@ -671,20 +659,34 @@ def load_trait_table_sparse(
                     f"Duplicate reference ID '{rid}' detected in {trait_path} at line {line_num}."
                 )
             seen_ids.add(rid)
-            row_ids.append(rid)
+            total_rows_seen += 1
+            if allowed_row_ids is not None and rid not in allowed_row_ids:
+                continue
 
+            row_ids.append(rid)
             arr = _parse_numeric_row(line[tab + 1 :], n_cols)
             nz = np.flatnonzero(arr != 0.0)
             col_parts.append(nz.astype(np.int32))
             data_parts.append(arr[nz])
             indptr.append(indptr[-1] + int(nz.size))
 
-    if not row_ids:
+    del seen_ids
+    if total_rows_seen == 0:
         raise ValueError(f"Reference trait table contains no data rows: {trait_path}")
+    if not row_ids:
+        raise ValueError(
+            "None of the reference IDs from the trait table matched tips in the tree."
+        )
+    if allowed_row_ids is not None and (len(row_ids) / total_rows_seen < 0.1):
+        raise ValueError(
+            f"Fewer than 10% of reference trait IDs ({len(row_ids)}/{total_rows_seen}) "
+            "matched tips in the phylogenetic tree."
+        )
 
     data = np.concatenate(data_parts) if data_parts else np.empty(0, dtype=np.float64)
+    del data_parts
     indices = np.concatenate(col_parts) if col_parts else np.empty(0, dtype=np.int32)
-    del data_parts, col_parts
+    del col_parts
 
     csr = sparse.csr_matrix(
         (data, indices, np.asarray(indptr, dtype=np.int64)),
@@ -747,7 +749,10 @@ def run_marker_and_nsti_hsp(
     copy numbers (e.g. ``16S_rRNA_Count``) and stream output to
     ``marker_nsti_predicted.tsv.gz``.
     """
-    ref_ids, trait_cols, csc = load_trait_table_sparse(marker_trait_path)
+    ref_ids, trait_cols, csc = load_trait_table_sparse(
+        marker_trait_path,
+        allowed_row_ids=tree.tip_label_to_node,
+    )
     tbl_rows, ref_nodes, matched_ref_set = _align_reference_rows_to_tree(tree, ref_ids)
 
     nsti_res = compute_nsti(
@@ -800,6 +805,7 @@ def run_ko_hsp_streaming(
     min_edge_length: float = DEFAULT_MIN_EDGE_LENGTH,
     query_labels: Optional[Sequence[str]] = None,
     row_write_batch: int = 512,
+    compresslevel: int = 6,
 ) -> Tuple[Path, int, int, float]:
     """
     Run chunked 2-pass weighted PIC across all KO trait columns in ``float64``
@@ -809,7 +815,10 @@ def run_ko_hsp_streaming(
     Preserves exact trait column names (including ``ko:`` prefixes).
     Returns ``(output_path, n_queries, n_traits, peak_chunk_disk_mb)``.
     """
-    ref_ids, trait_cols, csc = load_trait_table_sparse(ko_trait_path)
+    ref_ids, trait_cols, csc = load_trait_table_sparse(
+        ko_trait_path,
+        allowed_row_ids=tree.tip_label_to_node,
+    )
     tbl_rows, ref_nodes, matched_ref_set = _align_reference_rows_to_tree(tree, ref_ids)
 
     if query_labels is None:
@@ -820,6 +829,12 @@ def run_ko_hsp_streaming(
         )
     else:
         q_list = list(query_labels)
+
+    n_queries = len(q_list)
+    if n_queries == 0:
+        raise ValueError(
+            "No query tips found in phylogenetic tree for KO hidden-state prediction."
+        )
 
     target_nodes = np.asarray(
         [tree.tip_label_to_node[q] for q in q_list],
@@ -835,7 +850,6 @@ def run_ko_hsp_streaming(
     )
 
     n_traits = len(trait_cols)
-    n_queries = len(q_list)
     chunk_dir = Path(tmp_dir) / "hsp_ko_chunks"
     chunk_dir.mkdir(parents=True, exist_ok=True)
     chunk_files: List[Path] = []
@@ -871,7 +885,7 @@ def run_ko_hsp_streaming(
         memmaps = [np.load(p, mmap_mode="r") for p in chunk_files]
 
         if output_path.suffix.lower() == ".gz":
-            ctx = gzip.open(output_path, "wb", compresslevel=6)
+            ctx = gzip.open(output_path, "wb", compresslevel=compresslevel)
         else:
             ctx = open(output_path, "wb")
 
@@ -879,16 +893,17 @@ def run_ko_hsp_streaming(
             for r0 in range(0, n_queries, row_write_batch):
                 r1 = min(r0 + row_write_batch, n_queries)
                 stripe = np.hstack([m[r0:r1, :] for m in memmaps])
-                data_dict: Dict[str, object] = {"sequence": q_list[r0:r1]}
-                for col_i, col_name in enumerate(trait_cols):
-                    data_dict[col_name] = stripe[:, col_i]
-                df_stripe = pl.DataFrame(data_dict)
+                df_stripe = pl.from_numpy(
+                    stripe,
+                    schema=trait_cols,
+                    orient="row",
+                ).insert_column(0, pl.Series("sequence", q_list[r0:r1]))
                 df_stripe.write_csv(
                     gz_out,
                     separator="\t",
                     include_header=(r0 == 0),
                 )
-                del stripe, data_dict, df_stripe
+                del stripe, df_stripe
 
         del memmaps
         gc.collect()
