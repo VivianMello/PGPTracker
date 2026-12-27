@@ -104,6 +104,7 @@ def create_parser() -> argparse.ArgumentParser:
     gui_parser.set_defaults(func=gui_command)
 
     # Subcommands registration
+    subcommands.register_denoise_command(subparsers)
     subcommands.register_export_command(subparsers)
     subcommands.register_infer_command(subparsers)
     subcommands.register_place_seqs_command(subparsers)

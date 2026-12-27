@@ -12,6 +12,7 @@ from pgptracker.utils.validator import validate_output_file as _validate_output
 from pgptracker.utils.env_manager import get_output_dir, get_threads
 # Wrappers
 from pgptracker.wrappers.qiime.export_module import export_qza_files
+from pgptracker.wrappers.qiime.denoise import denoise_reads
 from pgptracker.wrappers.picrust.place_seqs import build_phylogenetic_tree
 from pgptracker.wrappers.picrust.hsp_prediction import predict_gene_content
 from pgptracker.wrappers.qiime.classify import classify_taxonomy
@@ -44,6 +45,51 @@ def export_command(args: argparse.Namespace) -> int:
         return 0
     except Exception as e:
         print(f"\n[ERROR] Export failed: {e}", file=sys.stderr)
+        return 1
+
+
+def denoise_command(args: argparse.Namespace) -> int:
+    """Import FASTQs and denoise with QIIME 2 (DADA2 or Deblur, optional Cutadapt)."""
+    try:
+        output_dir = get_output_dir(getattr(args, "output", None))
+        threads = get_threads(getattr(args, "threads", None))
+        manifest_arg = getattr(args, "manifest", None)
+        input_dir_arg = getattr(args, "input_dir", None)
+        tmp_dir_arg = getattr(args, "tmp_dir", None)
+
+        res = denoise_reads(
+            denoiser=args.denoiser,
+            output_dir=output_dir,
+            manifest=Path(manifest_arg) if manifest_arg else None,
+            input_dir=Path(input_dir_arg) if input_dir_arg else None,
+            layout=getattr(args, "layout", None),
+            primer_f=getattr(args, "primer_f", None),
+            primer_r=getattr(args, "primer_r", None),
+            adapter_f=getattr(args, "adapter_f", None),
+            adapter_r=getattr(args, "adapter_r", None),
+            discard_untrimmed=bool(getattr(args, "discard_untrimmed", False)),
+            trunc_len_f=getattr(args, "trunc_len_f", None),
+            trunc_len_r=getattr(args, "trunc_len_r", None),
+            trim_left_f=int(getattr(args, "trim_left_f", 0)),
+            trim_left_r=int(getattr(args, "trim_left_r", 0)),
+            max_ee_f=float(getattr(args, "max_ee_f", 2.0)),
+            max_ee_r=float(getattr(args, "max_ee_r", 2.0)),
+            n_reads_learn=int(getattr(args, "n_reads_learn", 1000000)),
+            trim_length=getattr(args, "trim_length", None),
+            min_reads=int(getattr(args, "min_reads", 10)),
+            min_size=int(getattr(args, "min_size", 2)),
+            threads=threads,
+            tmp_dir=Path(tmp_dir_arg) if tmp_dir_arg else None,
+            conda_env=getattr(args, "conda_env", None),
+        )
+        print(f"Denoising complete ({res.denoiser}, {res.layout}):")
+        print(f"  -> Table:      {res.table_qza}")
+        print(f"  -> Rep seqs:   {res.rep_seqs_qza}")
+        print(f"  -> Stats TSV:  {res.stats_tsv}")
+        print(f"  -> Provenance: {res.provenance_json}")
+        return 0
+    except Exception as e:
+        print(f"\n[ERROR] Denoise failed: {e}", file=sys.stderr)
         return 1
 
 def infer_command(args: argparse.Namespace) -> int:
@@ -327,6 +373,71 @@ def register_export_command(subparsers):
     p.add_argument("--feature-table", required=True)
     p.add_argument("-o", "--output")
     p.set_defaults(func=export_command)
+
+
+def register_denoise_command(subparsers):
+    p = subparsers.add_parser(
+        "denoise",
+        parents=[parent_parser],
+        help="Denoise 16S FASTQ reads with QIIME 2 (DADA2 or Deblur, optional Cutadapt)",
+    )
+    p.add_argument(
+        "--denoiser",
+        "--method",
+        dest="denoiser",
+        required=True,
+        choices=["dada2", "deblur"],
+        help="Denoising engine to run (dada2 or deblur)",
+    )
+    p.add_argument(
+        "--layout",
+        default=None,
+        choices=["paired", "single"],
+        help="Read layout (auto-detected from --manifest if omitted)",
+    )
+    p.add_argument(
+        "--manifest",
+        default=None,
+        help="QIIME 2 Phred33V2 manifest TSV (Unix LF line endings)",
+    )
+    p.add_argument(
+        "--input-dir",
+        default=None,
+        help="Directory of FASTQ files (auto-builds manifest in tmp-dir)",
+    )
+    p.add_argument("-o", "--output", default=None, help="Output directory")
+    p.add_argument("-t", "--threads", type=int, default=None, help="Number of CPU threads")
+
+    trim_group = p.add_argument_group("primer trimming (optional q2-cutadapt)")
+    trim_group.add_argument("--primer-f", default=None, help="Forward 5' primer sequence (--p-front-f / --p-front)")
+    trim_group.add_argument("--primer-r", default=None, help="Reverse 5' primer sequence (--p-front-r, paired only)")
+    trim_group.add_argument("--adapter-f", default=None, help="Forward 3' adapter sequence (--p-adapter-f / --p-adapter)")
+    trim_group.add_argument("--adapter-r", default=None, help="Reverse 3' adapter sequence (--p-adapter-r, paired only)")
+    trim_group.add_argument(
+        "--discard-untrimmed",
+        action="store_true",
+        default=False,
+        help="Discard reads without a matching primer/adapter",
+    )
+
+    dada2_group = p.add_argument_group("DADA2 parameters (explicit truncation required)")
+    dada2_group.add_argument("--trunc-len-f", type=int, default=None, help="Forward truncation length (>= 0; required for DADA2)")
+    dada2_group.add_argument("--trunc-len-r", type=int, default=None, help="Reverse truncation length (>= 0; required for paired DADA2)")
+    dada2_group.add_argument("--trim-left-f", type=int, default=0, help="Forward 5' bases to trim (default: 0)")
+    dada2_group.add_argument("--trim-left-r", type=int, default=0, help="Reverse 5' bases to trim (default: 0)")
+    dada2_group.add_argument("--max-ee-f", type=float, default=2.0, help="Max expected errors for forward reads (default: 2.0)")
+    dada2_group.add_argument("--max-ee-r", type=float, default=2.0, help="Max expected errors for reverse reads (default: 2.0)")
+    dada2_group.add_argument("--n-reads-learn", type=int, default=1000000, help="Reads used to learn error model (default: 1000000)")
+
+    deblur_group = p.add_argument_group("Deblur parameters (explicit trim length required)")
+    deblur_group.add_argument("--trim-length", type=int, default=None, help="Fixed positive sequence trim length (required for Deblur)")
+    deblur_group.add_argument("--min-reads", type=int, default=10, help="Minimum total reads per feature across samples (default: 10)")
+    deblur_group.add_argument("--min-size", type=int, default=2, help="Minimum per-sample feature abundance (default: 2)")
+
+    env_group = p.add_argument_group("execution environment")
+    env_group.add_argument("--tmp-dir", default=None, help="Disk-backed temporary directory (propagated as TMPDIR/TEMP/TMP)")
+    env_group.add_argument("--conda-env", default=None, help="Optional conda environment fallback if qiime is not on PATH")
+    p.set_defaults(func=denoise_command)
 
 def register_infer_command(subparsers):
     p = subparsers.add_parser(

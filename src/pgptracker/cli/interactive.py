@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Callable, Dict, Tuple, List
 from pgptracker.stage1_processing.pipeline_st1 import run_pipeline
-from pgptracker.cli.subcommands import (export_command, place_seqs_command,
+from pgptracker.cli.subcommands import (denoise_command, export_command, place_seqs_command,
     hsp_command, metagenome_command, classify_command, merge_command,
     unstratify_pgpt_command, stratify_pgpt_command, clr_command, analysis_command,
     validate_command, fetch_command)
@@ -436,6 +436,63 @@ def _prompt_validate() -> argparse.Namespace:
     return args
 
 
+def _prompt_denoise() -> argparse.Namespace:
+    """Prompts for 'denoise' command (QIIME 2 DADA2/Deblur with optional Cutadapt)."""
+    print("\n=== DENOISE: FASTQ Denoising (QIIME 2 DADA2 / Deblur) ===\n")
+    args = argparse.Namespace()
+    args.denoiser = _ask_choice("Denoising engine:", choices=["dada2", "deblur"], default="dada2")
+    input_mode = _ask_choice("Input source:", choices=["manifest", "input_dir"], default="manifest")
+    if input_mode == "manifest":
+        args.manifest = _ask_path("Path to QIIME 2 manifest TSV")
+        args.input_dir = None
+    else:
+        args.manifest = None
+        args.input_dir = _ask_path("Path to FASTQ directory")
+
+    args.layout = _ask_choice("Read layout:", choices=["paired", "single"], default="paired")
+    args.output = _ask_path("Output directory (press Enter for default)", must_exist=False, optional=True)
+    args.threads = _display_and_ask_resources()
+
+    if _ask_yes_no("Trim primers with q2-cutadapt?", default=False):
+        pf = input("  Forward primer (--primer-f, optional): ").strip()
+        args.primer_f = pf or None
+        pr = input("  Reverse primer (--primer-r, optional): ").strip() if args.layout == "paired" else ""
+        args.primer_r = pr or None
+        args.discard_untrimmed = _ask_yes_no("Discard untrimmed reads?", default=False)
+    else:
+        args.primer_f = None
+        args.primer_r = None
+        args.discard_untrimmed = False
+
+    args.adapter_f = None
+    args.adapter_r = None
+    args.trim_left_f = 0
+    args.trim_left_r = 0
+    args.max_ee_f = 2.0
+    args.max_ee_r = 2.0
+    args.n_reads_learn = 1000000
+    args.min_reads = 10
+    args.min_size = 2
+
+    if args.denoiser == "dada2":
+        args.trunc_len_f = _ask_int("Forward truncation length (--trunc-len-f, >= 0)", default=240)
+        args.trunc_len_r = (
+            _ask_int("Reverse truncation length (--trunc-len-r, >= 0)", default=200)
+            if args.layout == "paired"
+            else None
+        )
+        args.trim_length = None
+    else:
+        args.trunc_len_f = None
+        args.trunc_len_r = None
+        args.trim_length = _ask_int("Fixed positive Deblur trim length (--trim-length)", default=150)
+
+    args.tmp_dir = _ask_path("Temporary directory (optional, press Enter to skip)", must_exist=False, optional=True)
+    conda_raw = input("  Optional conda environment fallback (press Enter for PATH-first): ").strip()
+    args.conda_env = conda_raw or None
+    return args
+
+
 def _prompt_fetch() -> argparse.Namespace:
     """Prompts for 'fetch' command (Public BioProject / Local FASTQ Fetch & Audit)."""
     print("\n=== FETCH: Public BioProject / Local FASTQ Fetch & Audit ===\n")
@@ -504,6 +561,7 @@ def run_interactive_mode() -> int:
         # Utilities
         '12': ('validate', 'Validate input files & metadata (QC)', _prompt_validate, validate_command),
         '13': ('fetch', 'Fetch/audit BioProject or scan local FASTQs', _prompt_fetch, fetch_command),
+        '14': ('denoise', 'Denoise FASTQs with QIIME 2 (DADA2/Deblur)', _prompt_denoise, denoise_command),
     }
     
     try:
@@ -521,7 +579,7 @@ def run_interactive_mode() -> int:
              print(f"  [{key}] {description}")
 
         print("\n [Utilities]")
-        for key in ['12', '13']:
+        for key in ['12', '13', '14']:
              cmd_name, description, _, _ = SUBCOMMANDS[key]
              print(f"  [{key}] {description}")
              
@@ -531,7 +589,7 @@ def run_interactive_mode() -> int:
         
         # Get user choice
         while True:
-            choice = input("\nSelect a command [1-13, q]: ").strip().lower()
+            choice = input("\nSelect a command [1-14, q]: ").strip().lower()
             
             if choice == 'q':
                 print("Exiting PGPTracker Interactive Mode.")
@@ -541,7 +599,7 @@ def run_interactive_mode() -> int:
                 cmd_name, description, prompt_func, handler_func = SUBCOMMANDS[choice]
                 break
             
-            print("  Invalid choice. Please select a number 1-13 or 'q' to quit.")
+            print("  Invalid choice. Please select a number 1-14 or 'q' to quit.")
         
         # Collect arguments for selected subcommand
         args = prompt_func()
