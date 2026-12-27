@@ -187,8 +187,13 @@ def _prompt_process() -> argparse.Namespace:
     # Pluggable inference defaults (v1.6 phylo16s_epang_pic)
     args.inference_backend = "phylo16s_epang_pic"
     args.db_dir = None
+    print(
+        "  [INFO] External reference database will be resolved from $PGPTRACKER_DB_DIR "
+        "(or ~/pgptracker_dbs/bac_16s_ko_ext_v1); pass --db-dir on the CLI to override."
+    )
     args.ram_budget_gb = None
     args.tmp_dir = None
+    args.strict_tmp_disk = False
     args.min_align = 0.8
     args.epa_chunk_size = 2000
     args.hsp_chunk_size = 256

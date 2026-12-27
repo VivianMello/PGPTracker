@@ -143,7 +143,7 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
         "--db-dir",
         metavar="PATH",
         default=None,
-        help="External reference database directory containing db_manifest.json",
+        help="External reference database directory containing db_manifest.json (defaults to $PGPTRACKER_DB_DIR)",
     )
     params_group.add_argument(
         "--min-align",
@@ -151,11 +151,36 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
         default=0.8,
         help="Minimum fraction of query sequence length aligned to reference HMM (default: 0.8)",
     )
-    params_group.add_argument("--max-nsti", type=float, default=1.7)
-    params_group.add_argument("--chunk-size", type=int, default=1000)
-    params_group.add_argument("--epa-chunk-size", type=int, default=2000)
-    params_group.add_argument("--hsp-chunk-size", type=int, default=256)
-    params_group.add_argument("--seed", type=int, default=100)
+    params_group.add_argument(
+        "--max-nsti",
+        type=float,
+        default=1.7,
+        help="Maximum NSTI cutoff for retaining ASVs (default: 1.7)",
+    )
+    params_group.add_argument(
+        "--chunk-size",
+        type=int,
+        default=1000,
+        help="Gene family chunk size for legacy_picrust2 backend only (default: 1000)",
+    )
+    params_group.add_argument(
+        "--epa-chunk-size",
+        type=int,
+        default=2000,
+        help="Query sequence chunk size for hmmalign/epa-ng placement (default: 2000)",
+    )
+    params_group.add_argument(
+        "--hsp-chunk-size",
+        type=int,
+        default=256,
+        help="Trait column chunk size for native PIC HSP (default: 256)",
+    )
+    params_group.add_argument(
+        "--seed",
+        type=int,
+        default=100,
+        help="Deterministic seed recorded in provenance (default: 100)",
+    )
     params_group.add_argument("--stratified", action="store_true")
     params_group.add_argument("-l", "--tax-level", default="Genus", choices=['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species'])
     params_group.add_argument("--pgpt-level", default="Lv3", choices=['Lv1', 'Lv2', 'Lv3', 'Lv4', 'Lv5'])
@@ -176,6 +201,12 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         default=None,
         help="Disk-backed temporary directory (overrides TMPDIR; warns on tmpfs/ramfs)",
+    )
+    res_group.add_argument(
+        "--strict-tmp-disk",
+        action="store_true",
+        default=False,
+        help="Fail immediately if --tmp-dir / TMPDIR resolves to a RAM-backed filesystem (tmpfs/ramfs)",
     )
     res_group.add_argument(
         "--conda-env",

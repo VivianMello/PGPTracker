@@ -43,6 +43,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     db_dir = getattr(args, "db_dir", None)
     ram_budget_gb = getattr(args, "ram_budget_gb", None)
     tmp_dir = getattr(args, "tmp_dir", None)
+    strict_tmp_disk = bool(getattr(args, "strict_tmp_disk", False))
     min_align = float(getattr(args, "min_align", 0.8))
     seed = int(getattr(args, "seed", 100))
     conda_env = getattr(args, "conda_env", None)
@@ -110,6 +111,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 threads=threads,
                 ram_budget_gb=ram_budget_gb,
                 tmp_dir=Path(tmp_dir) if tmp_dir else None,
+                strict_tmp_disk=strict_tmp_disk,
                 seed=seed,
                 max_nsti=args.max_nsti,
                 min_align=min_align,

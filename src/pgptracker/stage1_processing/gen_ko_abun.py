@@ -18,7 +18,7 @@ import logging
 
 import polars as pl
 
-from pgptracker.utils.env_manager import run_command, run_tool_command  # noqa: F401
+from pgptracker.utils.env_manager import run_tool_command
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 from pgptracker.utils.validator import (
     ASV_ID_CANDIDATES,
@@ -34,17 +34,27 @@ def _validate_unique_ids(
     id_col: str,
     file_desc: str,
     file_path: Path,
+    *,
+    nsti_col: Optional[str] = None,
+    max_nsti: Optional[float] = None,
 ) -> pl.DataFrame:
     """
-    Collect the ID column and verify there are no duplicate ASV/feature IDs
-    before inner joins (preventing silent Cartesian multiplication).
+    Collect the ID column (and optionally ``metadata_NSTI`` in the same scan)
+    and verify there are no duplicate ASV/feature IDs before inner joins
+    (preventing silent Cartesian multiplication).
 
-    Returns a single-column DataFrame of unique IDs.
+    When ``nsti_col`` and ``max_nsti`` are provided, filters the returned ID
+    DataFrame in memory after validating uniqueness across all rows, avoiding
+    a second full gzip decompression of wide tables such as ``KO_predicted.tsv.gz``.
     """
-    ids_df = lf.select(pl.col(id_col).cast(pl.String)).collect()
+    select_exprs = [pl.col(id_col).cast(pl.String)]
+    if nsti_col is not None:
+        select_exprs.append(pl.col(nsti_col))
+
+    ids_df = lf.select(select_exprs).collect()
     total = ids_df.height
-    unique_df = ids_df.unique()
-    if unique_df.height != total:
+    unique_ids = ids_df.select(id_col).unique()
+    if unique_ids.height != total:
         dups = (
             ids_df.group_by(id_col)
             .len()
@@ -55,10 +65,12 @@ def _validate_unique_ids(
         )
         raise ValueError(
             f"Duplicate ASV/feature ID(s) detected in {file_desc} ('{file_path}'): "
-            f"{total - unique_df.height} duplicate row(s), e.g. {dups}. "
+            f"{total - unique_ids.height} duplicate row(s), e.g. {dups}. "
             "Deduplicate input IDs before running metagenome aggregation."
         )
-    return unique_df
+    if nsti_col is not None and max_nsti is not None:
+        return ids_df.filter(pl.col(nsti_col) <= max_nsti).select(id_col)
+    return unique_ids
 
 
 @profile_memory
@@ -99,8 +111,9 @@ def _normalize_by_marker_polars(
     rounded to 2 decimal places (Douglas et al., 2020).
 
     Zero marker copies are NOT silently converted to 1: division by zero yields
-    IEEE-754 ``inf``/``NaN`` which triggers explicit warnings and optional
-    strict finite-output guards downstream.
+    IEEE-754 ``inf`` (for positive counts) or ``NaN`` (for ``0 / 0``, including
+    all-zero samples when a zero-marker ASV is present in the table), which
+    triggers explicit warnings and optional ``strict_finite`` guards downstream.
     """
     marker_column_names = lf_marker.collect_schema().names()
     marker_col = [c for c in marker_column_names if c != id_col][0]
@@ -132,6 +145,17 @@ def _compute_unstrat_ko_df(
     Compute unstratified functional abundance matrix (KO x Sample) using a
     single streaming aggregation pass (Douglas et al., 2020):
     ``F_{k,s} = sum_i N_{i,s} * G_{i,k}``.
+
+    Non-finite propagation semantics:
+    - Non-finite ``copy_num`` values (``NaN``/``inf``) in ``KO_predicted.tsv.gz``
+      are retained rather than silently dropped, so they propagate into the
+      aggregated KO x Sample matrix (triggering warnings and optional
+      ``strict_finite`` rejection).
+    - Non-finite normalized abundances (e.g., ``0.0 / 0.0 = NaN`` or
+      ``count / 0.0 = inf`` when ``marker_copies == 0``) are likewise retained;
+      an all-zero sample containing a zero-marker ASV therefore evaluates to
+      ``NaN`` (not ``0.0``) for KOs carried by that ASV, whereas all-zero
+      samples without zero-marker ASVs evaluate to ``0.0``.
     """
     if not ko_cols or not sample_cols:
         schema: Dict[str, pl.DataType] = {"function": pl.String}
@@ -147,7 +171,12 @@ def _compute_unstrat_ko_df(
             variable_name="function",
             value_name="copy_num",
         )
-        .filter(pl.col("copy_num") > 0)
+        .with_columns(pl.col("copy_num").cast(pl.Float64))
+        .filter(
+            pl.col("copy_num").is_nan()
+            | pl.col("copy_num").is_infinite()
+            | (pl.col("copy_num") > 0)
+        )
     )
 
     lf_norm_long = (
@@ -158,7 +187,12 @@ def _compute_unstrat_ko_df(
             variable_name="sample",
             value_name="abundance",
         )
-        .filter(pl.col("abundance").is_nan() | (pl.col("abundance") > 0))
+        .with_columns(pl.col("abundance").cast(pl.Float64))
+        .filter(
+            pl.col("abundance").is_nan()
+            | pl.col("abundance").is_infinite()
+            | (pl.col("abundance") > 0)
+        )
     )
 
     lf_joined = lf_norm_long.join(lf_func_long, on=id_col, how="inner")
@@ -346,19 +380,30 @@ def run_metagenome_pipeline(
     )
     id_col = "ASV_ID"
 
-    # Validate duplicate IDs BEFORE filtering/joins to prevent silent inflation
+    # Validate duplicate IDs BEFORE filtering/joins (single scan per file,
+    # reusing the NSTI-filtered IDs so KO_predicted.tsv.gz is not decompressed twice).
+    print(f"     -> Validating IDs and filtering ASVs by NSTI <= {max_nsti}...")
     asvs_table_df = _validate_unique_ids(lf_table, id_col, "table file", table_path_to_load)
-    _validate_unique_ids(lf_marker, id_col, "marker file", marker_path)
-    _validate_unique_ids(lf_func, id_col, "function file", ko_predicted_path)
+    asvs_marker_df = _validate_unique_ids(
+        lf_marker,
+        id_col,
+        "marker file",
+        marker_path,
+        nsti_col="metadata_NSTI" if "metadata_NSTI" in marker_schema.names() else None,
+        max_nsti=max_nsti,
+    )
+    asvs_func_df = _validate_unique_ids(
+        lf_func,
+        id_col,
+        "function file",
+        ko_predicted_path,
+        nsti_col="metadata_NSTI" if "metadata_NSTI" in func_schema.names() else None,
+        max_nsti=max_nsti,
+    )
 
-    # Filter by NSTI (Douglas et al., 2020)
-    print(f"     -> Filtering ASVs by NSTI <= {max_nsti}...")
+    # Filter by NSTI and drop metadata columns lazily (Douglas et al., 2020)
     lf_marker_filt = _filter_by_nsti_polars(lf_marker, max_nsti, id_col)
     lf_func_filt = _filter_by_nsti_polars(lf_func, max_nsti, id_col)
-
-    # Compute intersecting ASV set across table, marker, and KO predictions
-    asvs_marker_df = lf_marker_filt.select(id_col).unique().collect()
-    asvs_func_df = lf_func_filt.select(id_col).unique().collect()
 
     common_asvs_df = (
         asvs_table_df.join(asvs_marker_df, on=id_col, how="inner")
@@ -430,7 +475,7 @@ def run_metagenome_pipeline(
         if n_unstrat_nf > 0:
             nf_msg = (
                 f"Non-finite (inf/NaN) values propagated to {n_unstrat_nf} KO row(s) "
-                "in the unstratified KO x sample table due to marker_copies == 0."
+                "in the unstratified KO x sample table (from marker_copies == 0 or non-finite KO predictions)."
             )
             logger.warning(nf_msg)
             print(f"     -> [Warning] {nf_msg}")

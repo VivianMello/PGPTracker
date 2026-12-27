@@ -344,16 +344,34 @@ def register_infer_command(subparsers):
         choices=["phylo16s_epang_pic"],
         help="Functional inference backend (default: phylo16s_epang_pic)",
     )
-    p.add_argument("--db-dir", default=None, help="External database directory containing db_manifest.json")
-    p.add_argument("--ram-budget-gb", type=float, default=None, help="Maximum RAM budget in GiB")
-    p.add_argument("--tmp-dir", default=None, help="Disk-backed temporary directory")
-    p.add_argument("--strict-tmp-disk", action="store_true", default=False, help="Fail if tmp-dir resolves to tmpfs/ramfs")
-    p.add_argument("--min-align", type=float, default=0.8, help="Minimum aligned query fraction (default: 0.8)")
-    p.add_argument("--max-nsti", type=float, default=1.7, help="NSTI cutoff for provenance reporting (default: 1.7)")
-    p.add_argument("--epa-chunk-size", type=int, default=2000, help="Query chunk size for hmmalign/epa-ng (default: 2000)")
-    p.add_argument("--hsp-chunk-size", type=int, default=256, help="Trait column chunk size for PIC HSP (default: 256)")
+    p.add_argument(
+        "--db-dir",
+        default=None,
+        help="External database directory containing db_manifest.json (defaults to $PGPTRACKER_DB_DIR)",
+    )
+    p.add_argument(
+        "--ram-budget-gb",
+        type=float,
+        default=None,
+        help="Maximum RAM budget in GiB (default: 0.75 * psutil.virtual_memory().available)",
+    )
+    p.add_argument(
+        "--tmp-dir",
+        default=None,
+        help="Disk-backed temporary directory (overrides TMPDIR; warns on tmpfs/ramfs)",
+    )
+    p.add_argument(
+        "--strict-tmp-disk",
+        action="store_true",
+        default=False,
+        help="Fail immediately if --tmp-dir / TMPDIR resolves to a RAM-backed filesystem (tmpfs/ramfs)",
+    )
+    p.add_argument("--min-align", type=float, default=0.8, help="Minimum fraction of query sequence length aligned to reference HMM (default: 0.8)")
+    p.add_argument("--max-nsti", type=float, default=1.7, help="Maximum NSTI cutoff for provenance reporting (default: 1.7)")
+    p.add_argument("--epa-chunk-size", type=int, default=2000, help="Query sequence chunk size for hmmalign/epa-ng placement (default: 2000)")
+    p.add_argument("--hsp-chunk-size", type=int, default=256, help="Trait column chunk size for native PIC HSP (default: 256)")
     p.add_argument("--seed", type=int, default=100, help="Deterministic seed recorded in provenance (default: 100)")
-    p.add_argument("--conda-env", default=None, help="Optional conda environment fallback for external tools")
+    p.add_argument("--conda-env", default=None, help="Optional conda environment fallback if external binaries are not on PATH")
     p.set_defaults(func=infer_command)
 
 
@@ -369,7 +387,12 @@ def register_hsp_command(subparsers):
     p.add_argument("--tree", required=True, help="Input tree")
     p.add_argument("-o", "--output")
     p.add_argument("-t", "--threads", type=int)
-    p.add_argument("--chunk-size", type=int, default=1000)
+    p.add_argument(
+        "--chunk-size",
+        type=int,
+        default=1000,
+        help="Gene family chunk size for legacy PICRUSt2 HSP (default: 1000)",
+    )
     p.set_defaults(func=hsp_command)
 
 def register_metagenome_command(subparsers):
