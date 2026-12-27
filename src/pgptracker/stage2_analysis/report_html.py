@@ -19,11 +19,16 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import polars as pl
 
+from pgptracker.utils.profiling_tools.profiler import profile_memory
+
 logger = logging.getLogger(__name__)
 
 _PROFILING_FIELDS: Tuple[Tuple[str, str], ...] = (
     ("total_functions", "Profiled Functions"),
     ("total_duration", "Total Duration (s)"),
+    ("total_cpu_time_s", "Total CPU Time (s)"),
+    ("avg_cpu_percent", "Average CPU (%)"),
+    ("avg_cores_used", "Average Cores Used"),
     ("max_peak_mb", "Peak RAM (MB)"),
     ("os_high_water_mark_mb", "OS High-Water Mark (MB)"),
     ("host_cpu_cores", "Host Logical CPUs"),
@@ -231,6 +236,7 @@ def _collect_profiling_info(profiling_summary: Optional[Dict[str, Any]] = None) 
         return None
 
 
+@profile_memory
 def generate_stage2_html_report(
     output_dir: Path,
     *,
@@ -451,6 +457,7 @@ def _write_mqc_tsv(
     return out_path
 
 
+@profile_memory
 def export_multiqc_tables(
     output_dir: Path,
     *,

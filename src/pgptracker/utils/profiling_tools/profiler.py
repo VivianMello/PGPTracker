@@ -18,7 +18,7 @@ import math
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import polars as pl
 import psutil
@@ -36,7 +36,7 @@ DEFAULT_SAMPLE_INTERVAL_S = 0.02  # 20 ms (~50 Hz, <0.2% CPU overhead)
 
 @dataclass
 class FunctionProfile:
-    """Memory and timing profile data for a single function call."""
+    """Memory, CPU, and timing profile data for a single function call."""
     function_name: str
     module_name: str
     timestamp: str
@@ -52,6 +52,21 @@ class FunctionProfile:
     peak_delta_mb: float = 0.0  # Extra RAM spiked above entry RSS (peak_mb - rss_before_mb)
     depth: int = 0  # Nesting depth (0 = top-level stage, 1+ = sub-step)
     start_order: int = 0  # Monotonic chronological call sequence
+    cpu_user_s: float = 0.0  # User CPU time in seconds (self + children spawned during call)
+    cpu_system_s: float = 0.0  # System CPU time in seconds (self + children spawned during call)
+    cpu_time_s: float = 0.0  # Total CPU time in seconds (cpu_user_s + cpu_system_s)
+    cpu_percent: float = 0.0  # Average CPU utilization (100 * cpu_time_s / duration_s; 100% = 1 core)
+    avg_cores_used: float = 0.0  # Average logical cores used (cpu_time_s / duration_s)
+
+
+@dataclass(frozen=True)
+class _CpuSnapshot:
+    """Cumulative process-tree CPU snapshot (seconds) keyed by (pid, create_time)."""
+    self_user: float
+    self_system: float
+    reaped_user: float
+    reaped_system: float
+    live_children: Dict[Tuple[int, float], Tuple[float, float]]
 
 
 class _ActiveScope:
@@ -172,6 +187,85 @@ class MemoryProfiler:
                 continue
 
         return total_rss
+
+    @classmethod
+    def _snapshot_process_tree_cpu(cls) -> _CpuSnapshot:
+        """
+        Snapshot cumulative user/system CPU times (seconds) for the current
+        process, its reaped children, and all currently live recursive children
+        keyed by ``(pid, create_time)`` to avoid double-counting pre-existing
+        worker pools.
+        """
+        process = psutil.Process()
+        ct = process.cpu_times()
+        self_user = float(ct.user)
+        self_system = float(ct.system)
+        reaped_user = float(getattr(ct, "children_user", 0.0))
+        reaped_system = float(getattr(ct, "children_system", 0.0))
+
+        live_children: Dict[Tuple[int, float], Tuple[float, float]] = {}
+        try:
+            children = process.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            children = []
+
+        for child in children:
+            try:
+                key = (int(child.pid), float(child.create_time()))
+                cct = child.cpu_times()
+                c_user = float(cct.user) + float(getattr(cct, "children_user", 0.0))
+                c_system = float(cct.system) + float(getattr(cct, "children_system", 0.0))
+                live_children[key] = (c_user, c_system)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+        return _CpuSnapshot(
+            self_user=self_user,
+            self_system=self_system,
+            reaped_user=reaped_user,
+            reaped_system=reaped_system,
+            live_children=live_children,
+        )
+
+    @staticmethod
+    def _compute_cpu_delta(before: _CpuSnapshot, after: _CpuSnapshot) -> Tuple[float, float]:
+        """
+        Compute ``(cpu_user_s, cpu_system_s)`` accrued between two snapshots.
+
+        Handles:
+        - In-process work (self threads).
+        - Children spawned and reaped during the call (via reaped delta).
+        - Pre-existing persistent workers still alive (delta per (pid, create_time)).
+        - Pre-existing workers that exit and are reaped during the call
+          (subtracts their pre-existing CPU from reaped delta only).
+        - Tiny negative kernel tick jitter clamped to 0.0.
+        """
+        self_u = max(0.0, after.self_user - before.self_user)
+        self_s = max(0.0, after.self_system - before.self_system)
+
+        live_u = 0.0
+        live_s = 0.0
+        for key, (au, asys) in after.live_children.items():
+            if key in before.live_children:
+                bu, bsys = before.live_children[key]
+                live_u += max(0.0, au - bu)
+                live_s += max(0.0, asys - bsys)
+            else:
+                live_u += max(0.0, au)
+                live_s += max(0.0, asys)
+
+        vanished_before_u = sum(
+            bu for key, (bu, _) in before.live_children.items()
+            if key not in after.live_children
+        )
+        vanished_before_s = sum(
+            bsys for key, (_, bsys) in before.live_children.items()
+            if key not in after.live_children
+        )
+        reaped_u = max(0.0, (after.reaped_user - before.reaped_user) - vanished_before_u)
+        reaped_s = max(0.0, (after.reaped_system - before.reaped_system) - vanished_before_s)
+
+        return self_u + live_u + reaped_u, self_s + live_s + reaped_s
 
     @classmethod
     def _get_current_memory(cls) -> tuple[int, int]:
@@ -408,6 +502,7 @@ def profile_memory(func: Callable) -> Callable:
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
         rss_before = MemoryProfiler._get_process_tree_rss_bytes()
+        cpu_before = MemoryProfiler._snapshot_process_tree_cpu()
         system_available_mb = (
             psutil.virtual_memory().available / BYTES_PER_MB
             if config.track_system_info
@@ -419,11 +514,21 @@ def profile_memory(func: Callable) -> Callable:
         try:
             result = func(*args, **kwargs)
         finally:
+            cpu_after = MemoryProfiler._snapshot_process_tree_cpu()
             rss_after = MemoryProfiler._get_process_tree_rss_bytes()
             peak_bytes = MemoryProfiler._exit_scope(scope, rss_after)
 
-        # Calculate final timing and memory stats
+        # Calculate final timing, CPU, and memory stats
         duration = time.perf_counter() - start_time
+        cpu_user_s, cpu_system_s = MemoryProfiler._compute_cpu_delta(cpu_before, cpu_after)
+        cpu_time_s = cpu_user_s + cpu_system_s
+        if duration > 0.0:
+            avg_cores_used = cpu_time_s / duration
+            cpu_percent = 100.0 * avg_cores_used
+        else:
+            avg_cores_used = 0.0
+            cpu_percent = 0.0
+
         rss_before_mb = rss_before / BYTES_PER_MB
         peak_mb = peak_bytes / BYTES_PER_MB
         peak_delta_mb = max(0.0, (peak_bytes - rss_before) / BYTES_PER_MB)
@@ -453,6 +558,11 @@ def profile_memory(func: Callable) -> Callable:
             peak_delta_mb=round(peak_delta_mb, 2),
             depth=scope.depth,
             start_order=scope.start_order,
+            cpu_user_s=round(cpu_user_s, 3),
+            cpu_system_s=round(cpu_system_s, 3),
+            cpu_time_s=round(cpu_time_s, 3),
+            cpu_percent=round(cpu_percent, 1),
+            avg_cores_used=round(avg_cores_used, 2),
         )
 
         MemoryProfiler.add_profile(profile)
@@ -499,17 +609,14 @@ def _extract_shapes(args: tuple, kwargs: dict) -> str:
     return ", ".join(shapes) if shapes else ""
 
 
-def compute_non_overlapping_duration(profiles: Sequence[Any]) -> float:
+def _select_non_overlapping_profiles(profiles: Sequence[Any]) -> List[Any]:
     """
-    Compute total wall-clock duration from completed profiles without summing
-    overlapping parent/child calls.
-
-    Works both after top-level scopes finish (depth == 0 present) and mid-run
-    when invoked inside an active outer scope (e.g. report generation before
-    ``run_stage2_pipeline`` exits).
+    Return completed profiles that are not nested inside another completed
+    ancestor profile. Prevents double-counting duration or CPU time across
+    parent/child scopes both post-run and mid-run.
     """
     if not profiles:
-        return 0.0
+        return []
 
     has_order_and_depth = all(
         isinstance(getattr(p, "depth", None), int)
@@ -522,7 +629,7 @@ def compute_non_overlapping_duration(profiles: Sequence[Any]) -> float:
         # inside a completed ancestor `q` iff `q` exited later with lower depth and
         # an earlier start_order.
         min_start_by_depth: Dict[int, int] = {}
-        total = 0.0
+        selected: List[Any] = []
         for p in reversed(profiles):
             depth = p.depth
             start_order = p.start_order
@@ -532,32 +639,51 @@ def compute_non_overlapping_duration(profiles: Sequence[Any]) -> float:
                 if anc_depth < depth
             )
             if not is_covered:
-                dur = getattr(p, "duration_seconds", 0.0)
-                if isinstance(dur, (int, float)):
-                    total += float(dur)
+                selected.append(p)
             prev_min = min_start_by_depth.get(depth)
             if prev_min is None or start_order < prev_min:
                 min_start_by_depth[depth] = start_order
-        return total
+        selected.reverse()
+        return selected
 
-    # Fallback for synthetic/mock profiles without start_order: sum shallowest depth only.
+    # Fallback for synthetic/mock profiles without start_order: shallowest depth only.
     valid_depths = [
         p.depth for p in profiles if isinstance(getattr(p, "depth", None), int)
     ]
     if valid_depths:
         min_depth = min(valid_depths)
-        duration_source = [
+        return [
             p for p in profiles
             if isinstance(getattr(p, "depth", None), int) and p.depth == min_depth
         ]
-    else:
-        duration_source = list(profiles)
+    return list(profiles)
 
+
+def compute_non_overlapping_duration(profiles: Sequence[Any]) -> float:
+    """
+    Compute total wall-clock duration from completed profiles without summing
+    overlapping parent/child calls.
+    """
+    selected = _select_non_overlapping_profiles(profiles)
     return sum(
         float(getattr(p, "duration_seconds", 0.0))
         if isinstance(getattr(p, "duration_seconds", 0.0), (int, float))
         else 0.0
-        for p in duration_source
+        for p in selected
+    )
+
+
+def compute_non_overlapping_cpu_time(profiles: Sequence[Any]) -> float:
+    """
+    Compute total CPU time (seconds) from completed profiles without summing
+    overlapping parent/child calls.
+    """
+    selected = _select_non_overlapping_profiles(profiles)
+    return sum(
+        float(getattr(p, "cpu_time_s", 0.0))
+        if isinstance(getattr(p, "cpu_time_s", 0.0), (int, float))
+        else 0.0
+        for p in selected
     )
 
 
@@ -565,13 +691,16 @@ def get_profiling_summary() -> Dict[str, Any]:
     """
     Get summary statistics of all profiled functions.
 
-    Avoids double-counting nested function durations both post-run and when
-    called mid-run inside an active outer profiled scope.
+    Avoids double-counting nested function durations and CPU times both post-run
+    and when called mid-run inside an active outer profiled scope.
 
     Returns:
         Dictionary with summary metrics:
         - total_functions: Number of functions profiled
         - total_duration: True non-overlapping wall-clock execution time (seconds)
+        - total_cpu_time_s: True non-overlapping CPU time (user + system, seconds)
+        - avg_cpu_percent: Average CPU utilization (100 * total_cpu_time_s / total_duration)
+        - avg_cores_used: Average logical cores used (total_cpu_time_s / total_duration)
         - max_peak_mb: Highest scoped peak RSS across profiled functions (MB)
         - max_peak_gb: Highest scoped peak RSS in GB
         - os_high_water_mark_mb: OS-reported process peak RSS (ru_maxrss, MB)
@@ -588,6 +717,9 @@ def get_profiling_summary() -> Dict[str, Any]:
         return {
             'total_functions': 0,
             'total_duration': 0.0,
+            'total_cpu_time_s': 0.0,
+            'avg_cpu_percent': 0.0,
+            'avg_cores_used': 0.0,
             'max_peak_mb': 0.0,
             'max_peak_gb': 0.0,
             'os_high_water_mark_mb': 0.0,
@@ -597,7 +729,16 @@ def get_profiling_summary() -> Dict[str, Any]:
             'host_cpu_cores': host_cpu_cores,
         }
 
-    total_duration = round(compute_non_overlapping_duration(profiles), 2)
+    total_duration_raw = compute_non_overlapping_duration(profiles)
+    total_cpu_raw = compute_non_overlapping_cpu_time(profiles)
+    total_duration = round(total_duration_raw, 2)
+    total_cpu_time_s = round(total_cpu_raw, 2)
+    if total_duration_raw > 0.0:
+        avg_cores_used = round(total_cpu_raw / total_duration_raw, 2)
+        avg_cpu_percent = round(100.0 * total_cpu_raw / total_duration_raw, 1)
+    else:
+        avg_cores_used = 0.0
+        avg_cpu_percent = 0.0
 
     max_peak_mb = max(p.peak_mb for p in profiles)
     min_ram_gb, recommended_ram_gb = recommend_system_ram_gb(max_peak_mb)
@@ -605,6 +746,9 @@ def get_profiling_summary() -> Dict[str, Any]:
     return {
         'total_functions': len(profiles),
         'total_duration': total_duration,
+        'total_cpu_time_s': total_cpu_time_s,
+        'avg_cpu_percent': avg_cpu_percent,
+        'avg_cores_used': avg_cores_used,
         'max_peak_mb': round(max_peak_mb, 2),
         'max_peak_gb': round(max_peak_mb / 1024.0, 2),
         'os_high_water_mark_mb': MemoryProfiler.get_os_high_water_mark_mb(),

@@ -44,6 +44,7 @@ from pgptracker.inference.ram_guard import (
 )
 from pgptracker.inference.tree_io import count_newick_tips, read_newick_file
 from pgptracker.utils.env_manager import find_executable, run_tool_command
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,7 @@ class Phylo16SEpaNgPicBackend:
             ),
         )
 
+    @profile_memory
     def run(self, request: InferenceRequest) -> InferenceResult:
         t_total_start = time.perf_counter()
         swap_start_mb = get_swap_used_mb()

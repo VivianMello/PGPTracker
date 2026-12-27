@@ -13,6 +13,8 @@ from typing import Dict, List
 
 import polars as pl
 
+from pgptracker.utils.profiling_tools.profiler import profile_memory
+
 logger = logging.getLogger(__name__)
 
 _R_LOADER_SCRIPT = """# PGPTracker -> phyloseq Loader Script
@@ -123,6 +125,7 @@ def _build_tax_table(features: List[str]) -> pl.DataFrame:
     return pl.DataFrame({"Feature": features, "PGPT": features})
 
 
+@profile_memory
 def export_for_r_phyloseq(
     df_raw_N_D: pl.DataFrame,
     df_clr_N_D: pl.DataFrame,

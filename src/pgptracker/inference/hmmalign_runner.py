@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 from pgptracker.utils.env_manager import run_tool_command
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 logger = logging.getLogger(__name__)
 
@@ -522,6 +523,7 @@ def parse_stockholm_queries_streaming(
     return kept, poor, rf_x_indices
 
 
+@profile_memory
 def run_hmmalign_chunked(
     *,
     query_fasta: Path,

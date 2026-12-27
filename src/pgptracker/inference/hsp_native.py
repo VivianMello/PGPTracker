@@ -41,6 +41,7 @@ import polars as pl
 from scipy import sparse
 
 from pgptracker.inference.tree_io import FlatTree
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 
 DEFAULT_MIN_EDGE_LENGTH = 1e-5
@@ -736,6 +737,7 @@ def _align_reference_rows_to_tree(
     )
 
 
+@profile_memory
 def run_marker_and_nsti_hsp(
     tree: FlatTree,
     marker_trait_path: Path,
@@ -795,6 +797,7 @@ def run_marker_and_nsti_hsp(
     return output_path, nsti_res
 
 
+@profile_memory
 def run_ko_hsp_streaming(
     tree: FlatTree,
     ko_trait_path: Path,

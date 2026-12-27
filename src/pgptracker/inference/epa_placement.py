@@ -28,6 +28,7 @@ import numpy as np
 
 from pgptracker.inference.ram_guard import get_dir_size_mb
 from pgptracker.utils.env_manager import run_tool_command
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 
 @dataclass(frozen=True)
@@ -509,6 +510,7 @@ def _format_subprocess_error(tool_name: str, exc: subprocess.CalledProcessError)
     return f"{tool_name} failed with exit code {exc.returncode}: {detail}"
 
 
+@profile_memory
 def run_epa_ng_and_graft(
     *,
     ref_tree: Path,
