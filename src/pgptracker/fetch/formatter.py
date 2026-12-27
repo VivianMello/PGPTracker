@@ -12,16 +12,23 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import logging
 import re
+import time
 from datetime import datetime, timezone
+from http.client import IncompleteRead
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from tqdm import tqdm
 
 from pgptracker.fetch.auditor import ASSAY_16S, ASSAY_WGS
 from pgptracker.utils.validator import compute_file_md5
+
+logger = logging.getLogger(__name__)
+_ENA_FTP_HOST = "ftp.sra.ebi.ac.uk"
 
 _SENSITIVE_KEYS = {"api_key", "ncbi_api_key", "token", "secret", "password"}
 
@@ -111,6 +118,14 @@ def filter_runs(
     return selected
 
 
+def _ena_http_fallback_url(url: str) -> Optional[str]:
+    """Return the HTTP fallback URL for an ENA HTTPS URL, or ``None`` otherwise."""
+    parts = urlsplit(url)
+    if parts.scheme.lower() == "https" and (parts.hostname or "").lower() == _ENA_FTP_HOST:
+        return urlunsplit(("http", parts.netloc, parts.path, parts.query, parts.fragment))
+    return None
+
+
 def download_fastq_file(
     url: str,
     dest_path: Path,
@@ -118,15 +133,30 @@ def download_fastq_file(
     skip_md5: bool = False,
     session: Optional[requests.Session] = None,
     timeout: float = 60.0,
+    max_retries: int = 3,
+    base_backoff: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    allow_http_fallback: bool = True,
 ) -> Dict[str, Any]:
     """
     Stream-download a single FASTQ file with resume/skip of verified files.
 
-    Verifies MD5 via ``compute_file_md5`` (unless ``skip_md5=True``) and always
-    computes SHA-256 for provenance.
+    Falls back explicitly from ``https://ftp.sra.ebi.ac.uk/...`` to
+    ``http://ftp.sra.ebi.ac.uk/...`` only on connection errors (e.g., port 443
+    refused), retries transient transfer errors/truncation/MD5 mismatches up to
+    ``max_retries`` attempts with exponential backoff and ``.part`` resume/restart,
+    verifies MD5 via ``compute_file_md5`` (unless ``skip_md5=True``), and always
+    records the actual URL, protocol, and SHA-256 for provenance.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     expected = (expected_md5 or "").strip().lower()
+    req_protocol = urlsplit(url).scheme.lower()
+
+    if not skip_md5 and not expected:
+        logger.warning(
+            "Missing expected_md5 for %s; integrity cannot be verified against ENA checksum.",
+            dest_path.name,
+        )
 
     # Skip already-present verified files
     if dest_path.exists() and dest_path.stat().st_size > 0:
@@ -135,10 +165,15 @@ def download_fastq_file(
             return {
                 "path": str(dest_path.resolve()),
                 "url": url,
+                "requested_url": url,
+                "protocol": req_protocol,
+                "fallback_used": False,
+                "fallback_reason": None,
+                "attempts": 0,
                 "status": "skipped_existing",
                 "bytes": dest_path.stat().st_size,
                 "md5": actual_md5,
-                "md5_verified": False if skip_md5 else True,
+                "md5_verified": False if skip_md5 else bool(expected),
                 "sha256": compute_file_sha256(dest_path),
             }
         actual_md5 = compute_file_md5(dest_path)
@@ -146,6 +181,11 @@ def download_fastq_file(
             return {
                 "path": str(dest_path.resolve()),
                 "url": url,
+                "requested_url": url,
+                "protocol": req_protocol,
+                "fallback_used": False,
+                "fallback_reason": None,
+                "attempts": 0,
                 "status": "skipped_verified",
                 "bytes": dest_path.stat().st_size,
                 "md5": actual_md5,
@@ -155,53 +195,145 @@ def download_fastq_file(
         # Corrupted existing file: remove and re-download
         dest_path.unlink(missing_ok=True)
 
-    http = session or requests.Session()
+    client = session or requests.Session()
     part_path = dest_path.with_suffix(dest_path.suffix + ".part")
-    existing_part_size = part_path.stat().st_size if part_path.exists() else 0
-    headers = {"Range": f"bytes={existing_part_size}-"} if existing_part_size > 0 else {}
-
-    with http.get(url, stream=True, headers=headers, timeout=timeout) as resp:
-        resp.raise_for_status()
-        is_resume = resp.status_code == 206 and existing_part_size > 0
-        mode = "ab" if is_resume else "wb"
-        total_size = int(resp.headers.get("content-length") or 0) + (existing_part_size if is_resume else 0)
-
-        pbar = tqdm(
-            total=total_size or None,
-            initial=existing_part_size if is_resume else 0,
-            unit="iB",
-            unit_scale=True,
-            desc=dest_path.name,
-            disable=True,
-        )
-        with open(part_path, mode) as fh:
-            for chunk in resp.iter_content(chunk_size=64 * 1024):
-                if chunk:
-                    fh.write(chunk)
-                    pbar.update(len(chunk))
-        pbar.close()
-
-    part_path.replace(dest_path)
-
-    actual_md5 = "" if skip_md5 else compute_file_md5(dest_path)
+    current_url = url
+    fallback_used = False
+    fallback_reason: Optional[str] = None
+    last_exc: Optional[Exception] = None
+    total_attempts = max(1, int(max_retries))
+    attempts_used = 0
+    actual_md5 = ""
     md5_verified = False
-    if not skip_md5 and expected:
-        if actual_md5 != expected:
-            dest_path.unlink(missing_ok=True)
-            raise ValueError(
-                f"MD5 mismatch for {dest_path.name}: expected {expected}, got {actual_md5}"
-            )
-        md5_verified = True
 
-    return {
-        "path": str(dest_path.resolve()),
-        "url": url,
-        "status": "downloaded",
-        "bytes": dest_path.stat().st_size,
-        "md5": actual_md5,
-        "md5_verified": md5_verified,
-        "sha256": compute_file_sha256(dest_path),
-    }
+    attempt_idx = 0
+    while attempt_idx < total_attempts:
+        attempts_used += 1
+        existing_part_size = part_path.stat().st_size if part_path.exists() else 0
+        headers = {"Range": f"bytes={existing_part_size}-"} if existing_part_size > 0 else {}
+
+        try:
+            with client.get(current_url, stream=True, headers=headers, timeout=timeout) as resp:
+                resp.raise_for_status()
+                is_resume = resp.status_code == 206 and existing_part_size > 0
+                mode = "ab" if is_resume else "wb"
+                total_size = int(resp.headers.get("content-length") or 0) + (
+                    existing_part_size if is_resume else 0
+                )
+
+                pbar = tqdm(
+                    total=total_size or None,
+                    initial=existing_part_size if is_resume else 0,
+                    unit="iB",
+                    unit_scale=True,
+                    desc=dest_path.name,
+                    disable=True,
+                )
+                with open(part_path, mode) as fh:
+                    for chunk in resp.iter_content(chunk_size=64 * 1024):
+                        if chunk:
+                            fh.write(chunk)
+                            pbar.update(len(chunk))
+                pbar.close()
+
+            part_path.replace(dest_path)
+
+            actual_md5 = "" if skip_md5 else compute_file_md5(dest_path)
+            md5_verified = False
+            if not skip_md5 and expected:
+                if actual_md5 != expected:
+                    dest_path.unlink(missing_ok=True)
+                    part_path.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"MD5 mismatch for {dest_path.name}: expected {expected}, got {actual_md5}"
+                    )
+                md5_verified = True
+
+            return {
+                "path": str(dest_path.resolve()),
+                "url": current_url,
+                "requested_url": url,
+                "protocol": urlsplit(current_url).scheme.lower(),
+                "fallback_used": fallback_used,
+                "fallback_reason": fallback_reason,
+                "attempts": attempts_used,
+                "status": "downloaded",
+                "bytes": dest_path.stat().st_size,
+                "md5": actual_md5,
+                "md5_verified": md5_verified,
+                "sha256": compute_file_sha256(dest_path),
+            }
+
+        except requests.exceptions.ConnectionError as exc:
+            last_exc = exc
+            if allow_http_fallback and not fallback_used:
+                fb_url = _ena_http_fallback_url(current_url)
+                if fb_url is not None:
+                    fallback_used = True
+                    fallback_reason = str(exc)
+                    logger.warning(
+                        "HTTPS connection failed for %s (%s); falling back explicitly to HTTP: %s",
+                        current_url,
+                        exc,
+                        fb_url,
+                    )
+                    current_url = fb_url
+                    # Switch immediately to HTTP fallback without consuming retry budget if possible
+                    continue
+            attempt_idx += 1
+            if attempt_idx < total_attempts:
+                delay = base_backoff * (2 ** (attempt_idx - 1))
+                logger.warning(
+                    "Connection error downloading %s (attempt %d/%d): %s; retrying in %.1fs",
+                    current_url,
+                    attempt_idx,
+                    total_attempts,
+                    exc,
+                    delay,
+                )
+                sleep_fn(delay)
+                continue
+            raise
+
+        except (requests.RequestException, IncompleteRead) as exc:
+            last_exc = exc
+            attempt_idx += 1
+            if attempt_idx < total_attempts:
+                delay = base_backoff * (2 ** (attempt_idx - 1))
+                logger.warning(
+                    "Transient transfer error downloading %s (attempt %d/%d): %s; retrying in %.1fs",
+                    current_url,
+                    attempt_idx,
+                    total_attempts,
+                    exc,
+                    delay,
+                )
+                sleep_fn(delay)
+                continue
+            raise
+
+        except ValueError as exc:
+            last_exc = exc
+            part_path.unlink(missing_ok=True)
+            dest_path.unlink(missing_ok=True)
+            attempt_idx += 1
+            if attempt_idx < total_attempts:
+                delay = base_backoff * (2 ** (attempt_idx - 1))
+                logger.warning(
+                    "Checksum mismatch for %s (attempt %d/%d): %s; restarting download in %.1fs",
+                    dest_path.name,
+                    attempt_idx,
+                    total_attempts,
+                    exc,
+                    delay,
+                )
+                sleep_fn(delay)
+                continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"Download failed for {dest_path.name} from {current_url}")
 
 
 def _resolve_run_read_paths(

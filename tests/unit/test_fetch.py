@@ -716,3 +716,230 @@ def test_parse_bioproject_xml_uses_explicit_is_not_none():
     assert parsed["title"] == "Real BioProject Title"
     assert parsed["description"] == "Real BioProject Description"
 
+
+# ---------------------------------------------------------------------------
+# 10. HTTPS -> HTTP Fallback, Transient Truncation Retries & Provenance
+# ---------------------------------------------------------------------------
+
+def _make_stream_response(chunks, status_code=200, headers=None):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.headers = headers or {}
+    resp.raise_for_status.return_value = None
+    resp.iter_content.return_value = iter(chunks)
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
+def test_download_https_refused_falls_back_to_http_and_records_protocol(tmp_path, caplog):
+    import hashlib
+    import logging
+    import requests
+    from pgptracker.fetch.formatter import download_fastq_file
+
+    payload = b"@r1\nACGT\n+\nIIII\n"
+    expected_md5 = hashlib.md5(payload).hexdigest()
+    https_url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR133/055/SRR13312255/SRR13312255_2.fastq.gz"
+    http_url = "http://ftp.sra.ebi.ac.uk/vol1/fastq/SRR133/055/SRR13312255/SRR13312255_2.fastq.gz"
+
+    session = MagicMock()
+    session.get.side_effect = [
+        requests.exceptions.ConnectionError("port 443 refused"),
+        _make_stream_response([payload], status_code=200, headers={"content-length": str(len(payload))}),
+    ]
+
+    dest = tmp_path / "SRR13312255_2.fastq.gz"
+    with caplog.at_level(logging.WARNING, logger="pgptracker.fetch.formatter"):
+        rec = download_fastq_file(
+            url=https_url,
+            dest_path=dest,
+            expected_md5=expected_md5,
+            session=session,
+            sleep_fn=lambda _: None,
+        )
+
+    assert dest.read_bytes() == payload
+    assert rec["md5_verified"] is True
+    assert rec["protocol"] == "http"
+    assert rec["url"] == http_url
+    assert rec["requested_url"] == https_url
+    assert rec["fallback_used"] is True
+    assert "443 refused" in (rec["fallback_reason"] or "")
+    assert session.get.call_args_list[0].args[0] == https_url
+    assert session.get.call_args_list[1].args[0] == http_url
+    assert any("falling back explicitly to HTTP" in m for m in caplog.messages)
+
+
+def test_download_http_error_does_not_fallback_to_http(tmp_path):
+    import requests
+    from pgptracker.fetch.formatter import download_fastq_file
+
+    https_url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR000/SRR000_1.fastq.gz"
+    resp = MagicMock()
+    resp.status_code = 404
+    resp.raise_for_status.side_effect = requests.exceptions.HTTPError("404 Not Found")
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+
+    session = MagicMock()
+    session.get.return_value = resp
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        download_fastq_file(
+            url=https_url,
+            dest_path=tmp_path / "SRR000_1.fastq.gz",
+            expected_md5="deadbeef",
+            session=session,
+            max_retries=2,
+            sleep_fn=lambda _: None,
+        )
+    # Every attempt stays on HTTPS (never switches to HTTP on 404)
+    assert all(call.args[0] == https_url for call in session.get.call_args_list)
+
+
+def test_download_transient_truncation_resumes_part_and_verifies_md5(tmp_path):
+    import hashlib
+    import http.client
+    from pgptracker.fetch.formatter import download_fastq_file
+
+    part1 = b"@r1\nACGTACGT\n"
+    part2 = b"+\nIIIIIIII\n"
+    full = part1 + part2
+    expected_md5 = hashlib.md5(full).hexdigest()
+    url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR001/SRR001_1.fastq.gz"
+
+    def truncated_chunks():
+        yield part1
+        raise http.client.IncompleteRead(partial=part1, expected=len(full))
+
+    resp1 = MagicMock()
+    resp1.status_code = 200
+    resp1.headers = {"content-length": str(len(full))}
+    resp1.raise_for_status.return_value = None
+    resp1.iter_content.return_value = truncated_chunks()
+    resp1.__enter__.return_value = resp1
+    resp1.__exit__.return_value = False
+
+    resp2 = _make_stream_response(
+        [part2],
+        status_code=206,
+        headers={"content-length": str(len(part2))},
+    )
+
+    session = MagicMock()
+    session.get.side_effect = [resp1, resp2]
+
+    sleeps = []
+    dest = tmp_path / "SRR001_1.fastq.gz"
+    rec = download_fastq_file(
+        url=url,
+        dest_path=dest,
+        expected_md5=expected_md5,
+        session=session,
+        max_retries=3,
+        base_backoff=0.5,
+        sleep_fn=sleeps.append,
+    )
+
+    assert dest.read_bytes() == full
+    assert rec["md5_verified"] is True
+    assert rec["protocol"] == "https"
+    assert rec["fallback_used"] is False
+    assert rec["attempts"] == 2
+    assert sleeps == [0.5]
+    # Second request must send Range header for .part resume
+    assert session.get.call_args_list[1].kwargs["headers"] == {"Range": f"bytes={len(part1)}-"}
+
+
+def test_download_md5_mismatch_restarts_clean_and_succeeds(tmp_path):
+    import hashlib
+    from pgptracker.fetch.formatter import download_fastq_file
+
+    bad = b"corrupted-bytes"
+    good = b"@r1\nTTTT\n+\nIIII\n"
+    expected_md5 = hashlib.md5(good).hexdigest()
+    url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR002/SRR002_1.fastq.gz"
+
+    session = MagicMock()
+    session.get.side_effect = [
+        _make_stream_response([bad], status_code=200, headers={"content-length": str(len(bad))}),
+        _make_stream_response([good], status_code=200, headers={"content-length": str(len(good))}),
+    ]
+
+    dest = tmp_path / "SRR002_1.fastq.gz"
+    rec = download_fastq_file(
+        url=url,
+        dest_path=dest,
+        expected_md5=expected_md5,
+        session=session,
+        max_retries=3,
+        sleep_fn=lambda _: None,
+    )
+    assert dest.read_bytes() == good
+    assert rec["md5_verified"] is True
+    assert rec["attempts"] == 2
+    # Restart after MD5 mismatch must NOT send a Range header
+    assert session.get.call_args_list[1].kwargs["headers"] == {}
+
+
+def test_run_fetch_provenance_records_actual_http_fallback_protocol(tmp_path):
+    import hashlib
+    import requests
+    from pgptracker.fetch import run_fetch
+
+    payload = b"@r1\nAAAA\n+\nIIII\n"
+    md5 = hashlib.md5(payload).hexdigest()
+    ena_tsv = (
+        "run_accession\tsample_accession\texperiment_accession\tlibrary_strategy\tlibrary_source\t"
+        "library_selection\tlibrary_layout\tread_count\tbase_count\tfastq_ftp\tfastq_md5\tfastq_bytes\t"
+        "instrument_model\tscientific_name\n"
+        f"SRR999001\tSAMN1\tSRX1\tAMPLICON\tMETAGENOMIC\tPCR\tSINGLE\t1\t4\t"
+        f"ftp.sra.ebi.ac.uk/vol1/fastq/SRR999/001/SRR999001/SRR999001.fastq.gz\t{md5}\t{len(payload)}\t"
+        "Illumina MiSeq\tsoil metagenome\n"
+    )
+
+    session = MagicMock()
+    session.get.side_effect = [
+        _make_mock_response(text=ena_tsv),
+        requests.exceptions.ConnectionError("port 443 blocked"),
+        _make_stream_response([payload], status_code=200, headers={"content-length": str(len(payload))}),
+    ]
+
+    with patch("pgptracker.fetch.NCBIClient.fetch_project_metadata", return_value={"bioproject": {}, "biosamples": {}, "experiments": {}}):
+        res = run_fetch(
+            bioproject="PRJNA999001",
+            output_dir=tmp_path / "out",
+            download=True,
+            session=session,
+        )
+
+    prov = json.loads(Path(res["provenance"]).read_text(encoding="utf-8"))
+    assert len(prov["downloaded_files"]) == 1
+    entry = prov["downloaded_files"][0]
+    assert entry["protocol"] == "http"
+    assert entry["url"].startswith("http://ftp.sra.ebi.ac.uk/")
+    assert entry["requested_url"].startswith("https://ftp.sra.ebi.ac.uk/")
+    assert entry["fallback_used"] is True
+    assert entry["md5_verified"] is True
+
+
+def test_download_warns_when_expected_md5_missing(tmp_path, caplog):
+    import logging
+    from pgptracker.fetch.formatter import download_fastq_file
+
+    payload = b"@r1\nACGT\n+\nIIII\n"
+    session = MagicMock()
+    session.get.return_value = _make_stream_response([payload], status_code=200)
+
+    with caplog.at_level(logging.WARNING, logger="pgptracker.fetch.formatter"):
+        rec = download_fastq_file(
+            url="https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR003/SRR003_1.fastq.gz",
+            dest_path=tmp_path / "SRR003_1.fastq.gz",
+            expected_md5="",
+            session=session,
+            sleep_fn=lambda _: None,
+        )
+    assert rec["md5_verified"] is False
+    assert any("Missing expected_md5" in m for m in caplog.messages)
+
