@@ -334,3 +334,51 @@ def test_run_metagenome_pipeline_logs_warning_on_zero_marker_copies(
         )
 
     assert any("marker_copies == 0" in rec.message for rec in caplog.records)
+
+
+def test_compute_unstrat_ko_df_chunked_matches_dense_and_non_finite_semantics():
+    """Verifies chunked float64 matmul matches exact manual arithmetic across chunks, NaN, inf, and zeros."""
+    import math
+    from pgptracker.stage1_processing.gen_ko_abun import _compute_unstrat_ko_df
+
+    lf_norm = pl.LazyFrame({
+        "ASV_ID": ["A1", "A2", "A3", "A4", "A5"],
+        "S1": [10.0, 20.0, 0.0, float("nan"), 5.0],
+        "S2": [0.0, 4.0, 0.0, float("inf"), 0.0],
+        "S_zero": [0.0, 0.0, 0.0, 0.0, 0.0],
+    })
+    lf_func = pl.LazyFrame({
+        "ASV_ID": ["A1", "A2", "A3", "A4", "A5"],
+        "ko:K1": [1.0, 2.0, 3.0, 0.0, 4.0],
+        "ko:K2": [0.0, 0.0, 0.0, 1.0, 0.0],
+        "ko:K3": [0.0, 0.0, 0.0, 0.0, 0.0],
+        "ko:K4": [2.0, float("nan"), 0.0, 0.0, 1.0],
+    })
+
+    df_res = _compute_unstrat_ko_df(
+        lf_func=lf_func,
+        lf_norm=lf_norm,
+        ko_cols=["ko:K1", "ko:K2", "ko:K3", "ko:K4"],
+        sample_cols=["S1", "S2", "S_zero"],
+        id_col="ASV_ID",
+        chunk_size=2,
+    ).sort("function")
+
+    # ko:K3 has zero across all ASVs and must be omitted
+    assert df_res["function"].to_list() == ["ko:K1", "ko:K2", "ko:K4"]
+
+    k1 = df_res.filter(pl.col("function") == "ko:K1")
+    # K1: A1(10*1) + A2(20*2) + A4(NaN*0 excluded) + A5(5*4) = 70.0
+    assert k1["S1"].item() == pytest.approx(70.0)
+    assert k1["S2"].item() == pytest.approx(8.0)
+    assert k1["S_zero"].item() == pytest.approx(0.0)
+
+    k2 = df_res.filter(pl.col("function") == "ko:K2")
+    assert math.isnan(k2["S1"].item())
+    assert math.isinf(k2["S2"].item())
+    assert k2["S_zero"].item() == pytest.approx(0.0)
+
+    k4 = df_res.filter(pl.col("function") == "ko:K4")
+    assert math.isnan(k4["S1"].item())
+    assert math.isnan(k4["S2"].item())
+    assert k4["S_zero"].item() == pytest.approx(0.0)
