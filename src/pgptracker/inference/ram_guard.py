@@ -17,7 +17,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import psutil
 
@@ -28,6 +28,17 @@ DEFAULT_RAM_BUDGET_FRACTION = 0.75
 MIN_EPA_CHUNK_SIZE = 250
 MIN_HSP_CHUNK_SIZE = 32
 MIN_THREADS = 1
+_CALIBRATION_REF_TIPS = 26868.0
+
+
+@dataclass(frozen=True)
+class DomainMemorySpec:
+    """Per-domain reference dimensions for multi-domain peak RAM estimation."""
+
+    n_ref_tips: int
+    alignment_columns: int
+    active_columns: Optional[int] = None
+    n_queries: Optional[int] = None
 
 
 class MemoryBudgetError(MemoryError):
@@ -199,32 +210,45 @@ def estimate_peak_memory_gb(
     epa_chunk_size: int,
     hsp_chunk_size: int,
     threads: int,
+    *,
+    active_columns: Optional[int] = None,
 ) -> float:
     """
-    Conservative analytical upper-bound estimate of peak RAM (GiB) across
-    EPA-ng placement and vectorized float64 HSP reconstruction.
+    Calibrated conservative upper-bound estimate of peak RAM (GiB) across
+    ``epa-ng 0.3.8`` placement (using active alignment width and chunk scaling)
+    and vectorized float64 HSP reconstruction.
 
-    EPA-ng shares a single reference tree/CLV representation across OpenMP
-    threads (~2 * n_ref_tips nodes * alignment_columns * 4 states * 4 rate
-    categories * 8 bytes, reduced by unique site patterns, plus per-thread
-    query buffers).
+    Empirical ``epa-ng 0.3.8`` calibration anchors (``n_ref_tips=26,868``, ``threads=4``):
+    - EMP V4 90 nt (``active_columns=90``, ``chunk=2000``): ``6.68 GiB``
+    - PRJNA686132 V4 (``active_columns=253``, ``chunk=500``): ``5.12 GiB``
+    - PRJNA686132 V4 (``active_columns=253``, ``chunk=2000``): ``10.24 GiB``
+    - PRJNA435634 / PRJNA949124 V3-V4 (``active_columns=422``, ``chunk=2000``): ``13.22-13.51 GiB``
 
-    HSP operates on ``n_nodes ~= 2 * (n_ref_tips + n_queries)`` nodes with
-    ``hsp_chunk_size`` float64 columns across ~5 working buffers.
+    Scales proportionally with ``n_ref_tips`` and ``active_columns`` so the model
+    extends directly to additional reference domains (e.g., Archaea).
     """
     safe_ref_tips = max(int(n_ref_tips), 0)
     safe_cols = max(int(alignment_columns), 1)
+    eff_cols = (
+        min(max(int(active_columns), 1), safe_cols)
+        if active_columns is not None
+        else safe_cols
+    )
     safe_queries = max(int(n_queries), 0)
     safe_epa_chunk = max(int(epa_chunk_size), 1)
     safe_hsp_chunk = max(int(hsp_chunk_size), 1)
     safe_threads = max(int(threads), 1)
 
-    n_ref_nodes = max(2 * safe_ref_tips, 1)
-    # EPA-ng shared CLV + tree + alignment footprint (empirical upper bound for 26.8k tips x 1578 cols ~ 3.2 GiB base)
-    epa_clv_bytes = n_ref_nodes * safe_cols * 64  # ~5.4 GiB for 26.8k x 1578
-    # Per-thread scratch + query chunk likelihood buffers
-    epa_thread_bytes = safe_threads * (256 * 1024 ** 2 + min(safe_epa_chunk, max(safe_queries, 1)) * 64 * 1024)
-    epa_est_gb = (epa_clv_bytes + epa_thread_bytes) / (1024 ** 3)
+    ref_scale = safe_ref_tips / _CALIBRATION_REF_TIPS
+    eff_chunk = min(safe_epa_chunk, max(safe_queries, 1)) if safe_queries > 0 else 0
+
+    # Shared binary/runtime + per-thread OpenMP scratch overhead
+    epa_runtime_gb = 0.45 + 0.15 * safe_threads
+    # Reference tree + CLVs over active alignment columns
+    epa_ref_clv_gb = ref_scale * (0.35 + 0.0085 * eff_cols)
+    # Query chunk likelihood/placement buffers (scales with active columns and chunk size)
+    epa_chunk_gb = ref_scale * (eff_chunk / 1000.0) * (2.30 + 0.0083 * eff_cols)
+    epa_est_gb = epa_runtime_gb + epa_ref_clv_gb + epa_chunk_gb
 
     # Native HSP float64 peak: ~6 working arrays of shape (n_total_nodes, hsp_chunk_size)
     n_total_nodes = max(2 * (safe_ref_tips + safe_queries), 1)
@@ -235,6 +259,33 @@ def estimate_peak_memory_gb(
     return round(max(epa_est_gb, hsp_est_gb), 3)
 
 
+def estimate_multi_domain_peak_memory_gb(
+    domain_specs: Iterable[DomainMemorySpec],
+    *,
+    default_n_queries: int,
+    epa_chunk_size: int,
+    hsp_chunk_size: int,
+    threads: int,
+) -> float:
+    """
+    Estimate sequential peak RAM (GiB) across multiple reference domains
+    (e.g., Bacteria + Archaea) by taking the maximum per-domain peak estimate.
+    """
+    peaks = [
+        estimate_peak_memory_gb(
+            n_ref_tips=spec.n_ref_tips,
+            alignment_columns=spec.alignment_columns,
+            n_queries=spec.n_queries if spec.n_queries is not None else default_n_queries,
+            epa_chunk_size=epa_chunk_size,
+            hsp_chunk_size=hsp_chunk_size,
+            threads=threads,
+            active_columns=spec.active_columns,
+        )
+        for spec in domain_specs
+    ]
+    return round(max(peaks), 3) if peaks else 0.45
+
+
 def plan_resources(
     *,
     n_ref_tips: int,
@@ -243,6 +294,7 @@ def plan_resources(
     threads: int,
     epa_chunk_size: int,
     hsp_chunk_size: int,
+    active_columns: Optional[int] = None,
     ram_budget_gb: Optional[float] = None,
     available_ram_gb: Optional[float] = None,
 ) -> ResourcePlan:
@@ -294,6 +346,7 @@ def plan_resources(
         epa_chunk_size=cur_epa_chunk,
         hsp_chunk_size=cur_hsp_chunk,
         threads=cur_threads,
+        active_columns=active_columns,
     )
 
     # Auto-downscale epa_chunk_size -> hsp_chunk_size -> threads down to minimums
@@ -325,6 +378,7 @@ def plan_resources(
             epa_chunk_size=cur_epa_chunk,
             hsp_chunk_size=cur_hsp_chunk,
             threads=cur_threads,
+            active_columns=active_columns,
         )
 
     if (

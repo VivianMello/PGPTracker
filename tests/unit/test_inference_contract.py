@@ -146,10 +146,11 @@ def test_manifest_path_traversal_rejected(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 def test_ram_guard_auto_downscale_and_fail_fast():
-    # Downscales when budget is tight but above minimum floor (~5.7 GiB for 26.8k tips)
+    # Downscales when budget is tight for V4 active columns (253 nt) above minimum floor (~4.2 GiB)
     plan = plan_resources(
         n_ref_tips=26868,
         alignment_columns=1578,
+        active_columns=253,
         n_queries=12000,
         threads=8,
         epa_chunk_size=4000,
@@ -180,6 +181,7 @@ def test_ram_guard_auto_downscale_and_fail_fast():
         plan_resources(
             n_ref_tips=26868,
             alignment_columns=1578,
+            active_columns=422,
             n_queries=12000,
             threads=4,
             epa_chunk_size=2000,
@@ -188,6 +190,57 @@ def test_ram_guard_auto_downscale_and_fail_fast():
             available_ram_gb=16.0,
         )
     assert time.perf_counter() - t0 < 2.0
+
+
+def test_ram_guard_epa_ng_calibration_and_multi_domain():
+    from pgptracker.inference.ram_guard import (
+        DomainMemorySpec,
+        estimate_multi_domain_peak_memory_gb,
+        estimate_peak_memory_gb,
+    )
+
+    est_90 = estimate_peak_memory_gb(
+        n_ref_tips=26868, alignment_columns=1578, active_columns=90,
+        n_queries=12257, epa_chunk_size=2000, hsp_chunk_size=256, threads=4,
+    )
+    est_v4_500 = estimate_peak_memory_gb(
+        n_ref_tips=26868, alignment_columns=1578, active_columns=253,
+        n_queries=1535, epa_chunk_size=500, hsp_chunk_size=256, threads=4,
+    )
+    est_v4_2000 = estimate_peak_memory_gb(
+        n_ref_tips=26868, alignment_columns=1578, active_columns=253,
+        n_queries=1535, epa_chunk_size=2000, hsp_chunk_size=256, threads=4,
+    )
+    est_v34_2000 = estimate_peak_memory_gb(
+        n_ref_tips=26868, alignment_columns=1578, active_columns=422,
+        n_queries=13172, epa_chunk_size=2000, hsp_chunk_size=256, threads=4,
+    )
+
+    # Conservative upper bounds matching empirical epa-ng 0.3.8 telemetry
+    assert 6.68 <= est_90 <= 9.0
+    assert 5.12 <= est_v4_500 <= 7.0
+    assert 10.24 <= est_v4_2000 <= 12.5
+    assert 13.51 <= est_v34_2000 <= 17.5
+    assert est_v4_500 < est_v4_2000 < est_v34_2000
+    assert est_90 < est_v4_2000
+
+    # Multi-domain extensibility (Bacteria + smaller Archaea domain)
+    est_archaea = estimate_peak_memory_gb(
+        n_ref_tips=2000, alignment_columns=1400, active_columns=253,
+        n_queries=500, epa_chunk_size=2000, hsp_chunk_size=256, threads=4,
+    )
+    assert est_archaea < est_v4_500
+    multi = estimate_multi_domain_peak_memory_gb(
+        [
+            DomainMemorySpec(n_ref_tips=26868, alignment_columns=1578, active_columns=253, n_queries=1535),
+            DomainMemorySpec(n_ref_tips=2000, alignment_columns=1400, active_columns=253, n_queries=500),
+        ],
+        default_n_queries=1535,
+        epa_chunk_size=2000,
+        hsp_chunk_size=256,
+        threads=4,
+    )
+    assert multi == pytest.approx(est_v4_2000)
 
 
 def test_tmpfs_and_ramfs_detection_warn_and_block(tmp_path: Path):

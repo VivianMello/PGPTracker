@@ -607,11 +607,17 @@ def validate_dataset(
                 f"Sample ID overlap: {len(overlap)}/{len(table_samples)} table samples matched "
                 f"({retention_pct:.1f}% retention)"
             )
-            if len(overlap) < len(table_samples) or len(overlap) < len(meta_samples):
+            if len(overlap) < len(table_samples):
                 report.warnings.append(
                     f"Partial sample retention: {len(overlap)} shared samples "
                     f"(table={len(table_samples)}, metadata={len(meta_samples)}, retention={retention_pct:.1f}%). "
                     "Informational only."
+                )
+            elif len(overlap) < len(meta_samples):
+                extra_meta = len(meta_samples) - len(overlap)
+                report.info.append(
+                    f"All {len(table_samples)} table samples matched metadata "
+                    f"({extra_meta} unmatched metadata sample(s) ignored)."
                 )
 
     # Optional NSTI file check (purely informational warning, handles '#' comments)

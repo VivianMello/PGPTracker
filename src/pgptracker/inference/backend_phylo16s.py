@@ -130,11 +130,18 @@ class Phylo16SEpaNgPicBackend:
         input_records = read_fasta_records(request.rep_seqs_path)
         n_input_asvs = len(input_records)
         n_ref_tips = count_newick_tips(dom.ref_tree.resolved_path)
+        dom_align_cols = dom.alignment_columns or manifest.alignment_columns
+        est_active_cols = (
+            min(max(len(seq) for _, seq in input_records), dom_align_cols)
+            if input_records
+            else dom_align_cols
+        )
 
         # 4. RAM budget guardrail (auto-downscale chunk sizes / threads or fail fast)
         res_plan = plan_resources(
             n_ref_tips=n_ref_tips,
-            alignment_columns=dom.alignment_columns or manifest.alignment_columns,
+            alignment_columns=dom_align_cols,
+            active_columns=est_active_cols,
             n_queries=n_input_asvs,
             threads=request.threads,
             epa_chunk_size=request.epa_chunk_size,

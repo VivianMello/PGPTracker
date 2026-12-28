@@ -549,3 +549,21 @@ class TestValidateDatasetAndCLI:
         )
         assert rep_bad.passed is False
         assert any("non-numeric" in err.lower() for err in rep_bad.errors)
+
+    def test_validate_dataset_no_partial_retention_warning_at_100pct_table_match(self, tmp_path):
+        """100% table sample match against a larger metadata file must log [INFO], not a partial-retention warning."""
+        from pgptracker.utils.validator import validate_dataset
+
+        tbl = tmp_path / "pgpt.tsv"
+        tbl.write_text("Lv3\tS1\tS2\tS3\nP1\t10\t20\t30\nP2\t40\t50\t60\n", encoding="utf-8")
+        meta = tmp_path / "meta.tsv"
+        meta.write_text(
+            "#SampleID\tGroup\nS1\tA\nS2\tA\nS3\tB\nS4_extra\tB\nS5_extra\tA\n",
+            encoding="utf-8",
+        )
+
+        rep = validate_dataset(input_table=tbl, metadata=meta, group_col="Group", strict=True)
+        assert rep.passed is True
+        assert not any("partial sample retention" in w.lower() for w in rep.warnings)
+        assert any("100.0% retention" in info for info in rep.info)
+        assert any("unmatched metadata sample(s) ignored" in info for info in rep.info)
