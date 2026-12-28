@@ -20,6 +20,7 @@ from typing import Dict, Optional, Tuple
 MANIFEST_FILENAME = "db_manifest.json"
 DEFAULT_DB_ENV_VAR = "PGPTRACKER_DB_DIR"
 DEFAULT_EXTERNAL_DB_DIR = Path.home() / "pgptracker_dbs" / "bac_16s_ko_ext_v1"
+DEFAULT_DUAL_EXTERNAL_DB_DIR = Path.home() / "pgptracker_dbs" / "bac_arc_16s_ko_ext_v1"
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS = {"1.0"}
 REQUIRED_DOMAIN_FILE_KEYS = (
     "ref_msa",
@@ -62,6 +63,7 @@ class DomainDatabaseSpec:
     marker_traits: DatabaseFileSpec
     ko_traits: DatabaseFileSpec
     alignment_columns: Optional[int] = None
+    hmm_match_states: Optional[int] = None
 
     def all_files(self) -> Tuple[DatabaseFileSpec, ...]:
         return (
@@ -98,6 +100,28 @@ class VerifiedDatabase:
 
     manifest: DatabaseManifest
     verified_files_sha256: Dict[str, str]
+
+
+@dataclass(frozen=True)
+class FileVerificationIssue:
+    """Single mismatch or missing-asset finding returned by ``verify_database_report``."""
+
+    asset_key: str
+    path: Path
+    reason: str
+
+
+@dataclass(frozen=True)
+class DatabaseVerificationReport:
+    """Full per-asset verification outcome for ``pgptracker db verify``."""
+
+    manifest: DatabaseManifest
+    verified_files_sha256: Dict[str, str]
+    issues: Tuple[FileVerificationIssue, ...]
+
+    @property
+    def ok(self) -> bool:
+        return len(self.issues) == 0
 
 
 def compute_file_sha256(path: Path, chunk_bytes: int = 1024 * 1024) -> str:
@@ -148,14 +172,15 @@ def resolve_manifest_path(
             )
         return p
 
-    default_manifest = DEFAULT_EXTERNAL_DB_DIR / MANIFEST_FILENAME
-    if default_manifest.is_file():
-        return default_manifest.resolve()
+    for candidate_dir in (DEFAULT_DUAL_EXTERNAL_DB_DIR, DEFAULT_EXTERNAL_DB_DIR):
+        candidate_manifest = candidate_dir / MANIFEST_FILENAME
+        if candidate_manifest.is_file():
+            return candidate_manifest.resolve()
 
     raise ManifestError(
         "External reference database manifest not configured. "
-        f"Provide --db-dir <path>, set ${DEFAULT_DB_ENV_VAR}, or install the "
-        f"external database under {DEFAULT_EXTERNAL_DB_DIR}."
+        f"Provide --db-dir <path>, set ${DEFAULT_DB_ENV_VAR}, or build an external "
+        f"database with 'pgptracker db build --out-dir {DEFAULT_DUAL_EXTERNAL_DB_DIR}'."
     )
 
 
@@ -198,7 +223,6 @@ def load_manifest(
         "database_version",
         "domain_mode",
         "license_notice",
-        "alignment_columns",
         "domains",
     )
     missing_top = [k for k in required_top if k not in raw]
@@ -214,9 +238,11 @@ def load_manifest(
             f"(supported: {sorted(SUPPORTED_MANIFEST_SCHEMA_VERSIONS)})."
         )
 
-    alignment_columns = int(raw["alignment_columns"])
-    if alignment_columns <= 0:
-        raise ManifestError(f"alignment_columns must be > 0, got {alignment_columns}")
+    top_alignment_columns: Optional[int] = None
+    if raw.get("alignment_columns") is not None:
+        top_alignment_columns = int(raw["alignment_columns"])
+        if top_alignment_columns <= 0:
+            raise ManifestError(f"alignment_columns must be > 0, got {top_alignment_columns}")
 
     hmm_match_states = raw.get("hmm_match_states")
     if hmm_match_states is not None:
@@ -228,6 +254,7 @@ def load_manifest(
     if not isinstance(domains_raw, dict) or not domains_raw:
         raise ManifestError("Database manifest 'domains' must be a non-empty mapping.")
 
+    single_domain_manifest = len(domains_raw) == 1
     parsed_domains: Dict[str, DomainDatabaseSpec] = {}
     for dom_name, dom_obj in domains_raw.items():
         if not isinstance(dom_obj, dict):
@@ -267,7 +294,33 @@ def load_manifest(
                 expected_bytes=byte_len,
             )
 
-        dom_align_cols = dom_obj.get("alignment_columns")
+        dom_align_raw = dom_obj.get("alignment_columns")
+        if dom_align_raw is not None:
+            dom_align_cols = int(dom_align_raw)
+            if dom_align_cols <= 0:
+                raise ManifestError(
+                    f"Domain '{dom_name}' alignment_columns must be > 0, got {dom_align_cols}"
+                )
+        elif top_alignment_columns is not None:
+            dom_align_cols = top_alignment_columns
+        else:
+            raise ManifestError(
+                f"Domain '{dom_name}' in {manifest_path} missing 'alignment_columns' "
+                "and no top-level 'alignment_columns' was provided."
+            )
+
+        dom_hmm_raw = dom_obj.get("hmm_match_states")
+        if dom_hmm_raw is not None:
+            dom_hmm_states: Optional[int] = int(dom_hmm_raw)
+            if dom_hmm_states <= 0:
+                raise ManifestError(
+                    f"Domain '{dom_name}' hmm_match_states must be > 0, got {dom_hmm_states}"
+                )
+        elif single_domain_manifest:
+            dom_hmm_states = hmm_match_states
+        else:
+            dom_hmm_states = None
+
         parsed_domains[dom_name] = DomainDatabaseSpec(
             domain=dom_name,
             ref_msa=specs["ref_msa"],
@@ -276,8 +329,15 @@ def load_manifest(
             ref_model=specs["ref_model"],
             marker_traits=specs["marker_traits"],
             ko_traits=specs["ko_traits"],
-            alignment_columns=int(dom_align_cols) if dom_align_cols is not None else alignment_columns,
+            alignment_columns=dom_align_cols,
+            hmm_match_states=dom_hmm_states,
         )
+
+    alignment_columns = (
+        top_alignment_columns
+        if top_alignment_columns is not None
+        else max(d.alignment_columns or 0 for d in parsed_domains.values())
+    )
 
     return DatabaseManifest(
         schema_version=schema_version,
@@ -337,6 +397,73 @@ def verify_manifest(
     return VerifiedDatabase(
         manifest=manifest,
         verified_files_sha256=verified_hashes,
+    )
+
+
+def verify_database_report(
+    manifest: DatabaseManifest,
+    domains_to_verify: Optional[Tuple[str, ...]] = None,
+) -> DatabaseVerificationReport:
+    """
+    Check every database asset for presence, byte size, and SHA-256 digest,
+    returning all mismatches in a structured report.
+    """
+    selected = domains_to_verify or tuple(manifest.domains.keys())
+    verified_hashes: Dict[str, str] = {}
+    issues = []
+
+    for dom_name in selected:
+        if dom_name not in manifest.domains:
+            issues.append(
+                FileVerificationIssue(
+                    asset_key=dom_name,
+                    path=manifest.manifest_path,
+                    reason=(
+                        f"Requested domain '{dom_name}' not present in manifest "
+                        f"(available: {sorted(manifest.domains.keys())})"
+                    ),
+                )
+            )
+            continue
+        dom_spec = manifest.domains[dom_name]
+        for fspec in dom_spec.all_files():
+            full_key = f"{dom_name}.{fspec.key}"
+            path = fspec.resolved_path
+            if not path.is_file():
+                issues.append(
+                    FileVerificationIssue(
+                        asset_key=full_key,
+                        path=path,
+                        reason="missing file",
+                    )
+                )
+                continue
+            actual_bytes = path.stat().st_size
+            if actual_bytes != fspec.expected_bytes:
+                issues.append(
+                    FileVerificationIssue(
+                        asset_key=full_key,
+                        path=path,
+                        reason=f"byte size mismatch (expected {fspec.expected_bytes}, got {actual_bytes})",
+                    )
+                )
+                continue
+            actual_sha = compute_file_sha256(path)
+            if actual_sha != fspec.expected_sha256:
+                issues.append(
+                    FileVerificationIssue(
+                        asset_key=full_key,
+                        path=path,
+                        reason=f"SHA-256 mismatch (expected {fspec.expected_sha256}, got {actual_sha})",
+                    )
+                )
+                continue
+            verified_hashes[full_key] = actual_sha
+
+    return DatabaseVerificationReport(
+        manifest=manifest,
+        verified_files_sha256=verified_hashes,
+        issues=tuple(issues),
     )
 
 
