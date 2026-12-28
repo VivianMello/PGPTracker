@@ -83,7 +83,8 @@ def _export_matplotlib(fig: MplFigure,
         filepath, 
         format=fmt, 
         dpi=dpi, 
-        bbox_inches='tight', 
+        bbox_inches='tight',
+        pad_inches=0.15,
         facecolor='white', 
         edgecolor='none'
     )

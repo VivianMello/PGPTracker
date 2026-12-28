@@ -21,7 +21,8 @@ from pgptracker.stage2_analysis.clustering_ML import (
     evaluate_cv_metrics, inspect_classification_classes, _prepare_ml_data)
 from pgptracker.stage2_analysis.visualizations import (
     plot_ordination, plot_alpha_diversity, plot_feature_importance,
-    plot_volcano, plot_heatmap)
+    plot_boruta_selection, plot_volcano, plot_heatmap,
+    plot_taxonomic_contribution)
 from pgptracker.stage2_analysis.report_html import (
     generate_stage2_html_report, export_multiqc_tables)
 from pgptracker.stage2_analysis.export_r import export_for_r_phyloseq
@@ -164,7 +165,8 @@ def run_stage2_pipeline(args: argparse.Namespace):
     
     # 2c. Ordination
     logger.info("  -> Running Ordination...")
-    scores_pca, loadings_pca, _ = run_pca(df_clr, 'Sample')
+    scores_pca, loadings_pca, pca_model = run_pca(df_clr, 'Sample')
+    pca_var_explained = getattr(pca_model, "explained_variance_ratio_", None)
     scores_tsne = run_tsne(
         df_clr.drop("Sample").to_numpy(), 
         df_clr["Sample"].to_list(), 
@@ -175,19 +177,6 @@ def run_stage2_pipeline(args: argparse.Namespace):
     scores_tsne.write_csv(div_dir / "tsne_scores.tsv", separator="\t")
     
     if args.group_col in df_meta.columns:
-        plot_ordination(
-            scores_pca, df_meta, 'Sample', args.group_col, 
-            df_loadings=loadings_pca,
-            title="PCA Biplot (Aitchison)", output_dir=div_dir, base_name="pca_biplot",
-            formats=plot_formats
-        )
-        plot_ordination(
-            scores_tsne, df_meta, 'Sample', args.group_col, 
-            x_col="tSNE1", y_col="tSNE2",
-            title="t-SNE", output_dir=div_dir, base_name="tsne_plot",
-            formats=plot_formats
-        )
-        
         logger.info(f"  -> Running PERMANOVA ({args.group_col})...")
         perm_seed = getattr(args, "seed", 42)
         perm_res = permanova_test(
@@ -195,6 +184,31 @@ def run_stage2_pipeline(args: argparse.Namespace):
         )
         with open(div_dir / "permanova_results.txt", "w") as f:
             f.write(str(perm_res))
+
+        plot_ordination(
+            scores_pca, df_meta, 'Sample', args.group_col, 
+            df_loadings=loadings_pca,
+            title="PCA Biplot (Aitchison)", output_dir=div_dir, base_name="pca_biplot",
+            formats=plot_formats,
+            variance_explained=pca_var_explained,
+            permanova_res=perm_res,
+        )
+        plot_ordination(
+            scores_tsne, df_meta, 'Sample', args.group_col, 
+            x_col="tSNE1", y_col="tSNE2",
+            title="t-SNE Ordination", output_dir=div_dir, base_name="tsne_plot",
+            formats=plot_formats,
+            permanova_res=perm_res,
+        )
+
+    # 2d. Taxonomic contribution stacked barplot (only written for stratified Taxon|PGPT tables)
+    plot_taxonomic_contribution(
+        df_raw,
+        sample_col="Sample",
+        output_dir=div_dir,
+        base_name="taxonomic_contribution",
+        formats=plot_formats,
+    )
 
     gc.collect()
 
@@ -445,6 +459,13 @@ def run_stage2_pipeline(args: argparse.Namespace):
                     n_jobs=n_jobs,
                 )
                 boruta_res.write_csv(ml_dir / "boruta_selection.tsv", separator="\t")
+                plot_boruta_selection(
+                    boruta_res,
+                    rf_df=rf_res,
+                    output_dir=ml_dir,
+                    base_name="boruta_importance",
+                    formats=plot_formats,
+                )
 
             ml_run_metadata = {
                 "clr_method": clr_method,

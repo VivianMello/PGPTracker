@@ -45,6 +45,7 @@ _ALPHA_PREFERRED_STEMS: Tuple[str, ...] = (
     "alpha_simpson",
     "pca_biplot",
     "tsne_plot",
+    "taxonomic_contribution",
 )
 
 _REPORT_CSS = """
@@ -345,7 +346,9 @@ def generate_stage2_html_report(
     # Figures per section
     div_figs = _find_figures(div_dir, _ALPHA_PREFERRED_STEMS)
     stats_figs = _find_figures(stats_dir, ["volcano_plot", "heatmap_significant"])
-    ml_figs = _find_figures(ml_dir, ["rf_importance", "lasso_importance", "heatmap_ml_top20"])
+    ml_figs = _find_figures(
+        ml_dir, ["rf_importance", "boruta_importance", "lasso_importance", "heatmap_ml_top20"]
+    )
 
     # Build optional profiling section
     profiling_section = ""
