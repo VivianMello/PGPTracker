@@ -409,6 +409,8 @@ def _prompt_analysis() -> argparse.Namespace:
     args.boruta_max_depth = 5
     args.boruta_max_iter = 100
     args.n_jobs = -1
+    args.min_group_size = 1
+    args.seed = 42
     args.generate_report = True
     args.export_mqc = False
     args.export_r = False

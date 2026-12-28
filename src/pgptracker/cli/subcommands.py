@@ -771,6 +771,10 @@ def register_analysis_command(subparsers):
                    help="Maximum Boruta iterations (default: 100)")
     p.add_argument("--n-jobs", type=int, default=-1,
                    help="Number of parallel worker jobs for ML models (default: -1)")
+    p.add_argument("--min-group-size", type=_positive_int, default=1,
+                   help="Minimum samples per --group-col class before PERMANOVA/stats/ML (default: 1; set 2 to drop singleton classes upfront)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="Random seed for deterministic PERMANOVA permutations (default: 42)")
     p.add_argument("--tsne-perplexity", type=float, default=30.0)
     p.add_argument("--no-report", dest="generate_report", action="store_false", default=True,
                    help="Disable offline HTML report generation at the end of Stage 2")

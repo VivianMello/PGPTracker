@@ -97,6 +97,49 @@ def run_stage2_pipeline(args: argparse.Namespace):
         logger.error(f"Normalization failed: {e}")
         sys.exit(1)
 
+    # --- OPTIONAL: GROUP SIZE FILTERING (--min-group-size) ---
+    min_group_size = int(getattr(args, "min_group_size", 1))
+    if min_group_size < 1:
+        raise ValueError(f"--min-group-size must be >= 1, got {min_group_size}.")
+    dropped_groups_info: dict[str, int] = {}
+    if min_group_size > 1 and args.group_col in df_meta.columns:
+        analysis_samples = df_clr.get_column("Sample").to_list()
+        matched_meta = df_meta.filter(pl.col("Sample").is_in(analysis_samples))
+        grp_counts_df = (
+            matched_meta
+            .drop_nulls(subset=[args.group_col])
+            .group_by(args.group_col)
+            .len()
+        )
+        small_grps_df = grp_counts_df.filter(pl.col("len") < min_group_size).sort(args.group_col)
+        if small_grps_df.height > 0:
+            dropped_groups_info = {
+                str(row[args.group_col]): int(row["len"])
+                for row in small_grps_df.iter_rows(named=True)
+            }
+            kept_grps = (
+                grp_counts_df
+                .filter(pl.col("len") >= min_group_size)
+                .get_column(args.group_col)
+                .to_list()
+            )
+            logger.warning(
+                "Dropping group(s) with < %d sample(s) from '%s' before PERMANOVA/KW/RF/Boruta: %s",
+                min_group_size,
+                args.group_col,
+                dropped_groups_info,
+            )
+            df_meta = df_meta.filter(pl.col(args.group_col).is_in(kept_grps))
+            kept_samples = set(df_meta.get_column("Sample").to_list())
+            df_clr = df_clr.filter(pl.col("Sample").is_in(kept_samples))
+            df_raw = df_raw.filter(pl.col("Sample").is_in(kept_samples))
+            logger.info(
+                "Retained %d sample(s) across %d group(s) after --min-group-size %d filtering.",
+                df_clr.height,
+                len(kept_grps),
+                min_group_size,
+            )
+
     # --- STEP 2: DIVERSITY & ORDINATION ---
     logger.info("Step 2: Calculating Diversity & Ordination...")
     div_dir = output_dir / "diversity"
@@ -146,7 +189,10 @@ def run_stage2_pipeline(args: argparse.Namespace):
         )
         
         logger.info(f"  -> Running PERMANOVA ({args.group_col})...")
-        perm_res = permanova_test(dm_aitchison, df_meta, 'Sample', f"~{args.group_col}")
+        perm_seed = getattr(args, "seed", 42)
+        perm_res = permanova_test(
+            dm_aitchison, df_meta, 'Sample', f"~{args.group_col}", seed=perm_seed
+        )
         with open(div_dir / "permanova_results.txt", "w") as f:
             f.write(str(perm_res))
 
@@ -417,6 +463,8 @@ def run_stage2_pipeline(args: argparse.Namespace):
                 "boruta_max_depth": boruta_max_depth,
                 "boruta_max_iter": boruta_max_iter,
                 "n_jobs": n_jobs,
+                "min_group_size": min_group_size,
+                "dropped_groups_prefilter": dropped_groups_info,
                 "singleton_classes_detected": singleton_classes_detected,
                 "cv_metrics_summary": {
                     "status": cv_metrics.get("status"),
