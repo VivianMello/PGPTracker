@@ -372,6 +372,7 @@ def _stream_ko_predicted_and_accumulate(
                 separator="\t",
                 schema=chunk_schema,
                 columns=select_cols,
+                null_values=["NA"],
                 comment_prefix=None,
                 try_parse_dates=False,
             )

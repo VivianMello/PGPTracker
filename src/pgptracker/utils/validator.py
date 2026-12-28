@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Any, Optional, Set, Union
 import numpy as np
 import polars as pl
+from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 ASV_ID_CANDIDATES: List[str] = [
     "OTU/ASV_ID",
@@ -399,6 +400,7 @@ def _extract_numeric_matrix(
         return None
 
 
+@profile_memory
 def validate_dataset(
     *,
     input_table: Optional[Union[str, Path]] = None,

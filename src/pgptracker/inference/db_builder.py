@@ -13,11 +13,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import gzip
+import http.client
 import json
 import logging
 from pathlib import Path
 import re
 import shutil
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 import urllib.error
 import urllib.request
@@ -336,8 +338,13 @@ def _download_file_verified(
     *,
     timeout: int = 120,
     verify_upstream_sha256: bool = True,
+    max_attempts: int = 3,
+    backoff_seconds: float = 1.0,
 ) -> None:
-    """Stream-download an upstream asset over HTTPS and verify bytes + SHA-256."""
+    """
+    Stream-download an upstream asset over HTTPS with bounded retry/backoff
+    on transient network errors, and verify bytes + SHA-256.
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     # Reuse already staged file if byte size and SHA-256 match
@@ -346,35 +353,59 @@ def _download_file_verified(
             logger.info("Reusing verified existing asset: %s", dst)
             return
 
+    attempts = max(1, int(max_attempts))
     tmp_dst = dst.with_suffix(dst.suffix + ".part")
-    req = urllib.request.Request(
-        spec.url,
-        headers={"User-Agent": "PGPTracker-DB-Builder/1.6"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", 200)
-            if status != 200:
-                raise RuntimeError(f"HTTP {status} while downloading {spec.url}")
-            with open(tmp_dst, "wb") as out_fh:
-                shutil.copyfileobj(resp, out_fh, length=1024 * 1024)
-        actual_bytes = tmp_dst.stat().st_size
-        if verify_upstream_sha256 and actual_bytes != spec.expected_bytes:
-            raise ManifestVerificationError(
-                f"Downloaded byte size mismatch for {spec.domain}.{spec.key} "
-                f"({spec.url}): expected {spec.expected_bytes}, got {actual_bytes}"
-            )
-        actual_sha = compute_file_sha256(tmp_dst)
-        if verify_upstream_sha256 and actual_sha != spec.expected_sha256:
-            raise ManifestVerificationError(
-                f"Downloaded SHA-256 mismatch for {spec.domain}.{spec.key} "
-                f"({spec.url}): expected {spec.expected_sha256}, got {actual_sha}"
-            )
-        tmp_dst.replace(dst)
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Failed to download {spec.url}: {exc}") from exc
-    finally:
-        tmp_dst.unlink(missing_ok=True)
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(
+            spec.url,
+            headers={"User-Agent": "PGPTracker-DB-Builder/1.6"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    raise RuntimeError(f"HTTP {status} while downloading {spec.url}")
+                with open(tmp_dst, "wb") as out_fh:
+                    shutil.copyfileobj(resp, out_fh, length=1024 * 1024)
+            actual_bytes = tmp_dst.stat().st_size
+            if verify_upstream_sha256 and actual_bytes != spec.expected_bytes:
+                tmp_dst.unlink(missing_ok=True)
+                raise ManifestVerificationError(
+                    f"Downloaded byte size mismatch for {spec.domain}.{spec.key} "
+                    f"({spec.url}): expected {spec.expected_bytes}, got {actual_bytes}"
+                )
+            actual_sha = compute_file_sha256(tmp_dst)
+            if verify_upstream_sha256 and actual_sha != spec.expected_sha256:
+                tmp_dst.unlink(missing_ok=True)
+                raise ManifestVerificationError(
+                    f"Downloaded SHA-256 mismatch for {spec.domain}.{spec.key} "
+                    f"({spec.url}): expected {spec.expected_sha256}, got {actual_sha}"
+                )
+            tmp_dst.replace(dst)
+            return
+        except (urllib.error.URLError, TimeoutError, http.client.IncompleteRead) as exc:
+            tmp_dst.unlink(missing_ok=True)
+            last_exc = exc
+            if attempt < attempts:
+                delay = backoff_seconds * (2 ** (attempt - 1))
+                logger.warning(
+                    "Transient download error for %s (attempt %d/%d): %s; retrying in %.1fs.",
+                    spec.url,
+                    attempt,
+                    attempts,
+                    exc,
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+        finally:
+            tmp_dst.unlink(missing_ok=True)
+
+    raise RuntimeError(
+        f"Failed to download {spec.url} after {attempts} attempts: {last_exc}"
+    ) from last_exc
 
 
 @profile_memory

@@ -293,6 +293,7 @@ def merge_marker_nsti_tables(
     return len(rows_by_seq)
 
 
+@profile_memory
 def merge_ko_predicted_tables(
     bac_ko_path: Path,
     arc_ko_path: Path,
@@ -810,14 +811,16 @@ class Phylo16SEpaNgPicBackend:
                 merge_marker_nsti_tables(marker_merge_inputs, marker_nsti_path)
 
                 # Export grafted tree(s)
-                if domain_tree_paths["bacteria"] is not None and bac_assigned:
+                has_bac_tree = domain_tree_paths["bacteria"] is not None and bool(bac_assigned)
+                has_arc_tree = domain_tree_paths["archaea"] is not None and bool(arc_assigned)
+                if has_bac_tree:
                     shutil.copy2(domain_tree_paths["bacteria"], placed_tree_path)
-                    if domain_tree_paths["archaea"] is not None and arc_assigned:
+                    if has_arc_tree:
                         shutil.copy2(
                             domain_tree_paths["archaea"],
                             output_dir / "placed_seqs_archaea.tre",
                         )
-                elif domain_tree_paths["archaea"] is not None and arc_assigned:
+                elif has_arc_tree:
                     shutil.copy2(domain_tree_paths["archaea"], placed_tree_path)
 
                 # Phase C: Sequential KO HSP only for domains with >= 1 assigned ASV

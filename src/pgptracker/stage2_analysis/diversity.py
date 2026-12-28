@@ -6,7 +6,7 @@ from skbio.stats.distance import DistanceMatrix
 import skbio.diversity
 import skbio.stats.distance
 from scipy.spatial.distance import pdist, squareform
-from typing import List, Literal, Dict, Any
+from typing import List, Literal, Dict, Any, Optional
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
 # Define the literal type for Pylance/MyPy
@@ -166,7 +166,8 @@ def permanova_test(
     distance_matrix: DistanceMatrix,
     metadata: pl.DataFrame,
     sample_id_col: str,
-    formula: str
+    formula: str,
+    seed: Optional[int] = 42,
 ) -> Dict[str, Any]:
     """
     Performs a PERMANOVA test on a distance matrix and metadata.
@@ -176,6 +177,7 @@ def permanova_test(
         metadata: A Polars DataFrame containing metadata.
         sample_id_col: The name of the sample ID column in the metadata.
         formula: The R-style formula (e.g., "~Group").
+        seed: Optional random seed for deterministic permutations (default: 42).
 
     Returns:
         A dictionary of PERMANOVA results.
@@ -209,7 +211,8 @@ def permanova_test(
             distance_matrix,
             metadata_pd,
             column=group_col,
-            permutations=999
+            permutations=999,
+            seed=seed,
         )
     except Exception as e:
         # Catch errors from skbio (e.g., bad column name)
@@ -238,5 +241,6 @@ def permanova_test(
         'p_value': float(results['p-value']),
         'test_statistic': float(results['test statistic']),
         'r_squared': r_squared,
-        'permutations': int(results['number of permutations'])
+        'permutations': int(results['number of permutations']),
+        'seed': int(seed) if seed is not None else None,
     }
