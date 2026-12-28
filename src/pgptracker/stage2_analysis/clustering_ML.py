@@ -3,11 +3,22 @@ import logging
 import warnings
 import polars as pl
 import numpy as np
+from sklearn.base import clone
 from sklearn.linear_model import LassoCV
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.feature_selection import SelectKBest, f_classif, f_regression
+from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
+    f1_score,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+    roc_auc_score,
+)
 from sklearn.model_selection import GridSearchCV, KFold, StratifiedKFold, cross_val_score
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import label_binarize
 from boruta import BorutaPy
 from typing import Literal, Tuple, Dict, Any, List, Optional
 from pgptracker.utils.profiling_tools.profiler import profile_memory
@@ -281,6 +292,337 @@ def _prepare_ml_data(
     return X, y, feature_names, target_map
 
 
+def inspect_classification_classes(
+    y: np.ndarray,
+    target_map: Dict[int, Any],
+    min_samples_per_class: int = 2,
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """
+    Summarize per-class sample counts and identify singleton/insufficient classes
+    with fewer than ``min_samples_per_class`` samples.
+
+    Returns:
+        Tuple of ``(all_class_counts, rare_class_counts)`` keyed by string label.
+    """
+    classes, counts = np.unique(y, return_counts=True)
+    all_counts: Dict[str, int] = {}
+    rare_counts: Dict[str, int] = {}
+    for cls_id, cnt in zip(classes, counts):
+        label = str(target_map.get(int(cls_id), cls_id))
+        cnt_int = int(cnt)
+        all_counts[label] = cnt_int
+        if cnt_int < min_samples_per_class:
+            rare_counts[label] = cnt_int
+    return all_counts, rare_counts
+
+
+def _filter_rare_classes_for_cv(
+    X: np.ndarray,
+    y: np.ndarray,
+    target_map: Dict[int, Any],
+    *,
+    min_samples_per_class: int = 2,
+    context: str = "StratifiedKFold CV",
+) -> Tuple[np.ndarray, np.ndarray, Dict[int, str], Dict[str, int], List[str]]:
+    """
+    Filter out singleton/rare classes (< ``min_samples_per_class`` samples) before
+    ``StratifiedKFold`` so CV never crashes or silently disables itself when a
+    singleton class (e.g. ``'not applicable'`` or ``'inoculum'``) is present.
+
+    Returns:
+        ``(X_cv, y_cv_reindexed, cv_target_map, dropped_rare_counts, warning_messages)``
+    """
+    classes, counts = np.unique(y, return_counts=True)
+    valid_ids = [int(c) for c, cnt in zip(classes, counts) if int(cnt) >= min_samples_per_class]
+    dropped: Dict[str, int] = {
+        str(target_map.get(int(c), c)): int(cnt)
+        for c, cnt in zip(classes, counts)
+        if int(cnt) < min_samples_per_class
+    }
+    warn_msgs: List[str] = []
+
+    if dropped:
+        msg = (
+            f"[{context}] Dropping {len(dropped)} singleton/insufficient class(es) with "
+            f"< {min_samples_per_class} samples before stratified CV: {dropped}."
+        )
+        logger.warning(msg)
+        warnings.warn(msg, UserWarning, stacklevel=3)
+        warn_msgs.append(msg)
+
+    if len(valid_ids) < 2:
+        msg = (
+            f"[{context}] Fewer than 2 classes have >= {min_samples_per_class} samples "
+            f"after filtering rare classes (remaining={len(valid_ids)}); skipping stratified CV."
+        )
+        logger.warning(msg)
+        warnings.warn(msg, UserWarning, stacklevel=3)
+        warn_msgs.append(msg)
+        return (
+            np.empty((0, X.shape[1]), dtype=X.dtype),
+            np.empty((0,), dtype=np.int64),
+            {},
+            dropped,
+            warn_msgs,
+        )
+
+    keep_mask = np.isin(y, valid_ids)
+    X_cv = X[keep_mask]
+    y_raw = y[keep_mask]
+    sorted_valid = sorted(valid_ids)
+    remap = {old_id: new_id for new_id, old_id in enumerate(sorted_valid)}
+    y_cv = np.array([remap[int(v)] for v in y_raw], dtype=np.int64)
+    cv_target_map = {new_id: str(target_map.get(old_id, old_id)) for old_id, new_id in remap.items()}
+    return X_cv, y_cv, cv_target_map, dropped, warn_msgs
+
+
+@profile_memory
+def evaluate_cv_metrics(
+    df_wide_N_D_clr: pl.DataFrame,
+    metadata: pl.DataFrame,
+    sample_id_col: str,
+    target_col: str,
+    analysis_type: Literal['classification', 'regression'],
+    *,
+    n_splits: int = 5,
+    random_state: int = 42,
+    n_jobs: int = -1,
+    ml_screen: Literal['unsupervised', 'supervised'] = 'unsupervised',
+    max_features: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Compute leak-free out-of-fold cross-validation generalization metrics.
+
+    - Classification: ``balanced_accuracy``, ``f1_macro``, ``roc_auc`` (when computable),
+      and ``auprc`` (when computable). Drops singleton classes (``n < 2``) from CV with
+      explicit warnings and adjusts ``n_splits`` to the minority class count.
+    - Regression: ``r2``, ``rmse``, and ``mae``.
+    - When ``ml_screen == "supervised"`` and ``max_features`` is specified, fits
+      ``SelectKBest`` strictly inside each training fold via a scikit-learn Pipeline.
+    """
+    X, y, _, target_map = _prepare_ml_data(
+        df_wide_N_D_clr, metadata, sample_id_col, target_col, analysis_type
+    )
+    n_samples_total, n_features = X.shape
+    warn_msgs: List[str] = []
+
+    def _build_estimator():
+        if analysis_type == 'classification':
+            base_model = RandomForestClassifier(
+                random_state=random_state, n_estimators=500, n_jobs=n_jobs
+            )
+            score_fn = f_classif
+        else:
+            base_model = RandomForestRegressor(
+                random_state=random_state, n_estimators=500, n_jobs=n_jobs
+            )
+            score_fn = f_regression
+
+        if ml_screen == 'supervised' and max_features is not None and max_features > 0:
+            k_val = max(1, min(int(max_features), n_features))
+            return Pipeline([
+                ("screen", SelectKBest(score_func=score_fn, k=k_val)),
+                ("model", base_model),
+            ])
+        return base_model
+
+    if analysis_type == 'classification':
+        all_counts, _ = inspect_classification_classes(y, target_map, min_samples_per_class=2)
+        X_cv, y_cv, cv_target_map, dropped_singletons, filter_warns = _filter_rare_classes_for_cv(
+            X, y, target_map, min_samples_per_class=2, context="evaluate_cv_metrics"
+        )
+        warn_msgs.extend(filter_warns)
+
+        if y_cv.size == 0 or len(cv_target_map) < 2:
+            return {
+                "status": "skipped",
+                "reason": "fewer than 2 classes with >= 2 samples",
+                "analysis_type": analysis_type,
+                "ml_screen": ml_screen,
+                "n_samples_total": int(n_samples_total),
+                "n_samples_evaluated": int(y_cv.size),
+                "n_classes_total": int(len(all_counts)),
+                "n_classes_evaluated": int(len(cv_target_map)),
+                "class_counts_total": all_counts,
+                "dropped_singleton_classes": dropped_singletons,
+                "n_splits_requested": int(n_splits),
+                "n_splits_used": 0,
+                "metrics": {
+                    "balanced_accuracy": None,
+                    "f1_macro": None,
+                    "roc_auc": None,
+                    "auprc": None,
+                },
+                "warnings": warn_msgs,
+            }
+
+        _, cv_counts = np.unique(y_cv, return_counts=True)
+        min_class = int(np.min(cv_counts))
+        actual_splits = min(int(n_splits), min_class)
+        if actual_splits < int(n_splits):
+            msg = (
+                f"[evaluate_cv_metrics] Adjusted CV n_splits from {n_splits} to {actual_splits} "
+                f"to match minority class size ({min_class})."
+            )
+            logger.warning(msg)
+            warn_msgs.append(msg)
+
+        cv = StratifiedKFold(n_splits=actual_splits, shuffle=True, random_state=random_state)
+        n_classes = len(cv_target_map)
+        y_pred_oof = np.empty(y_cv.shape[0], dtype=np.int64)
+        y_proba_oof = np.zeros((y_cv.shape[0], n_classes), dtype=np.float64)
+        fold_bacc: List[float] = []
+        fold_f1: List[float] = []
+
+        est_proto = _build_estimator()
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"Features \[.*\] are constant\.",
+                category=UserWarning,
+                module=r"sklearn\.feature_selection\._univariate_selection",
+            )
+            warnings.filterwarnings(
+                "ignore",
+                message=r"(invalid value|divide by zero) encountered in (true_)?divide",
+                category=RuntimeWarning,
+                module=r"sklearn\.feature_selection\._univariate_selection",
+            )
+            for tr_idx, va_idx in cv.split(X_cv, y_cv):
+                model = clone(est_proto)
+                model.fit(X_cv[tr_idx], y_cv[tr_idx])
+                preds = model.predict(X_cv[va_idx])
+                y_pred_oof[va_idx] = preds
+                if hasattr(model, "predict_proba"):
+                    proba = model.predict_proba(X_cv[va_idx])
+                    model_classes = (
+                        model.named_steps["model"].classes_
+                        if isinstance(model, Pipeline)
+                        else model.classes_
+                    )
+                    for col_i, cls_val in enumerate(model_classes):
+                        y_proba_oof[va_idx, int(cls_val)] = proba[:, col_i]
+                fold_bacc.append(float(balanced_accuracy_score(y_cv[va_idx], preds)))
+                fold_f1.append(float(f1_score(y_cv[va_idx], preds, average="macro", zero_division=0)))
+
+        bacc = float(balanced_accuracy_score(y_cv, y_pred_oof))
+        f1_mac = float(f1_score(y_cv, y_pred_oof, average="macro", zero_division=0))
+
+        roc_auc: Optional[float] = None
+        auprc: Optional[float] = None
+        try:
+            if n_classes == 2:
+                roc_auc = float(roc_auc_score(y_cv, y_proba_oof[:, 1]))
+                auprc = float(average_precision_score(y_cv, y_proba_oof[:, 1]))
+            else:
+                roc_auc = float(
+                    roc_auc_score(y_cv, y_proba_oof, multi_class="ovr", average="macro")
+                )
+                y_bin = label_binarize(y_cv, classes=list(range(n_classes)))
+                ap_scores = [
+                    float(average_precision_score(y_bin[:, c], y_proba_oof[:, c]))
+                    for c in range(n_classes)
+                ]
+                auprc = float(np.mean(ap_scores))
+        except Exception as exc:
+            logger.debug("Could not compute ROC-AUC/AUPRC for %s: %s", target_col, exc)
+
+        eval_counts = {
+            cv_target_map[int(c)]: int(cnt)
+            for c, cnt in zip(*np.unique(y_cv, return_counts=True))
+        }
+        return {
+            "status": "ok",
+            "analysis_type": analysis_type,
+            "ml_screen": ml_screen,
+            "n_samples_total": int(n_samples_total),
+            "n_samples_evaluated": int(y_cv.size),
+            "n_classes_total": int(len(all_counts)),
+            "n_classes_evaluated": int(n_classes),
+            "class_counts_total": all_counts,
+            "class_counts_evaluated": eval_counts,
+            "dropped_singleton_classes": dropped_singletons,
+            "n_splits_requested": int(n_splits),
+            "n_splits_used": int(actual_splits),
+            "metrics": {
+                "balanced_accuracy": bacc,
+                "f1_macro": f1_mac,
+                "roc_auc": roc_auc,
+                "auprc": auprc,
+            },
+            "fold_metrics": {
+                "balanced_accuracy": fold_bacc,
+                "f1_macro": fold_f1,
+            },
+            "warnings": warn_msgs,
+        }
+
+    # Regression CV metrics
+    if n_samples_total < 2:
+        msg = f"[evaluate_cv_metrics] Fewer than 2 samples ({n_samples_total}); skipping regression CV."
+        logger.warning(msg)
+        warn_msgs.append(msg)
+        return {
+            "status": "skipped",
+            "reason": "fewer than 2 samples",
+            "analysis_type": analysis_type,
+            "ml_screen": ml_screen,
+            "n_samples_total": int(n_samples_total),
+            "n_samples_evaluated": int(n_samples_total),
+            "n_splits_requested": int(n_splits),
+            "n_splits_used": 0,
+            "metrics": {"r2": None, "rmse": None, "mae": None},
+            "warnings": warn_msgs,
+        }
+
+    actual_splits = min(int(n_splits), n_samples_total)
+    if actual_splits < int(n_splits):
+        msg = (
+            f"[evaluate_cv_metrics] Adjusted regression CV n_splits from {n_splits} "
+            f"to {actual_splits} to match sample count ({n_samples_total})."
+        )
+        logger.warning(msg)
+        warn_msgs.append(msg)
+
+    cv = KFold(n_splits=actual_splits, shuffle=True, random_state=random_state)
+    y_pred_oof = np.empty(n_samples_total, dtype=np.float64)
+    est_proto = _build_estimator()
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Features \[.*\] are constant\.",
+            category=UserWarning,
+            module=r"sklearn\.feature_selection\._univariate_selection",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r"(invalid value|divide by zero) encountered in (true_)?divide",
+            category=RuntimeWarning,
+            module=r"sklearn\.feature_selection\._univariate_selection",
+        )
+        for tr_idx, va_idx in cv.split(X, y):
+            model = clone(est_proto)
+            model.fit(X[tr_idx], y[tr_idx])
+            y_pred_oof[va_idx] = model.predict(X[va_idx])
+
+    return {
+        "status": "ok",
+        "analysis_type": analysis_type,
+        "ml_screen": ml_screen,
+        "n_samples_total": int(n_samples_total),
+        "n_samples_evaluated": int(n_samples_total),
+        "n_splits_requested": int(n_splits),
+        "n_splits_used": int(actual_splits),
+        "metrics": {
+            "r2": float(r2_score(y, y_pred_oof)),
+            "rmse": float(np.sqrt(mean_squared_error(y, y_pred_oof))),
+            "mae": float(mean_absolute_error(y, y_pred_oof)),
+        },
+        "warnings": warn_msgs,
+    }
+
+
 @profile_memory
 def run_supervised_cv_pipeline(
     df_wide_N_D_clr: pl.DataFrame,
@@ -299,14 +641,19 @@ def run_supervised_cv_pipeline(
     evaluated with nested cross-validation.
 
     SelectKBest is strictly fit within each training fold so out-of-fold CV
-    scores remain unbiased even under high dimensionality.
+    scores remain unbiased even under high dimensionality. Singleton classes
+    (``n < 2``) are dropped with explicit warnings before ``StratifiedKFold``
+    so CV does not silently disable itself or crash.
     """
-    X, y, feats, _ = _prepare_ml_data(
+    X, y, feats, target_map = _prepare_ml_data(
         df_wide_N_D_clr, metadata, sample_id_col, target_col, analysis_type
     )
     n_samples, n_features = X.shape
     max_k = min(max_features, n_features) if (max_features is not None and max_features > 0) else n_features
     max_k = max(1, max_k)
+
+    dropped_singletons: Dict[str, int] = {}
+    X_cv, y_cv = X, y
 
     if analysis_type == 'classification':
         score_func = f_classif
@@ -314,12 +661,21 @@ def run_supervised_cv_pipeline(
         estimator = RandomForestClassifier(
             random_state=random_state, n_estimators=500, n_jobs=n_jobs
         )
-        _, class_counts = np.unique(y, return_counts=True)
-        min_class = int(np.min(class_counts))
-        outer_k = min(n_splits, min_class)
-        inner_k = min(inner_splits, max(1, min_class - 1))
-        outer_cv = StratifiedKFold(n_splits=outer_k, shuffle=True, random_state=random_state) if outer_k >= 2 else None
-        inner_cv = StratifiedKFold(n_splits=inner_k, shuffle=True, random_state=random_state) if inner_k >= 2 else None
+        X_cv, y_cv, cv_tmap, dropped_singletons, _ = _filter_rare_classes_for_cv(
+            X, y, target_map, min_samples_per_class=2, context="run_supervised_cv_pipeline"
+        )
+        if y_cv.size > 0 and len(cv_tmap) >= 2:
+            _, class_counts = np.unique(y_cv, return_counts=True)
+            min_class = int(np.min(class_counts))
+            outer_k = min(n_splits, min_class)
+            inner_k = min(inner_splits, max(1, min_class - 1))
+            outer_cv = StratifiedKFold(n_splits=outer_k, shuffle=True, random_state=random_state) if outer_k >= 2 else None
+            inner_cv = StratifiedKFold(n_splits=inner_k, shuffle=True, random_state=random_state) if inner_k >= 2 else None
+        else:
+            outer_k = 0
+            inner_k = 0
+            outer_cv = None
+            inner_cv = None
     else:
         score_func = f_regression
         scoring = 'r2'
@@ -370,16 +726,16 @@ def run_supervised_cv_pipeline(
                     n_jobs=1,
                 )
                 cv_scores = cross_val_score(
-                    nested_estimator, X, y, cv=outer_cv, scoring=scoring, n_jobs=1
+                    nested_estimator, X_cv, y_cv, cv=outer_cv, scoring=scoring, n_jobs=1
                 )
-                nested_estimator.fit(X, y)
+                nested_estimator.fit(X_cv, y_cv)
                 best_k = int(nested_estimator.best_params_["screen__k"])
                 fitted_pipe = nested_estimator.best_estimator_
             else:
                 cv_scores = cross_val_score(
-                    base_pipe, X, y, cv=outer_cv, scoring=scoring, n_jobs=1
+                    base_pipe, X_cv, y_cv, cv=outer_cv, scoring=scoring, n_jobs=1
                 )
-                fitted_pipe = base_pipe.fit(X, y)
+                fitted_pipe = base_pipe.fit(X_cv, y_cv)
         else:
             fitted_pipe = base_pipe.fit(X, y)
 
@@ -397,6 +753,7 @@ def run_supervised_cv_pipeline(
         "analysis_type": analysis_type,
         "scoring": scoring,
         "outer_splits": int(outer_k) if outer_cv is not None else 0,
+        "dropped_singleton_classes": dropped_singletons,
         "cv_scores": [float(s) for s in cv_scores],
         "cv_mean": float(np.mean(cv_scores)) if cv_scores.size > 0 else float("nan"),
         "cv_std": float(np.std(cv_scores)) if cv_scores.size > 0 else float("nan"),
@@ -491,6 +848,9 @@ def run_boruta(
     Uses max_depth=5 by default (recommended by BorutaPy to prevent overfitting
     to shadow features and reduce runtime) and exposes max_iter and n_jobs.
     """
+    if not isinstance(max_depth, int) or isinstance(max_depth, bool) or max_depth < 1:
+        raise ValueError(f"max_depth must be a positive integer (>= 1), got {max_depth!r}.")
+
     X, y, feats, _ = _prepare_ml_data(
         df_wide_N_D_clr, metadata, sample_id_col, 
         target_col, 'classification'

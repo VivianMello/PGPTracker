@@ -425,3 +425,56 @@ def test_apply_clr_sparse_equivalence_with_dense_and_duplicates(tmp_path):
     assert_frame_equal(got_clr_N_D, ref_clr_N_D, check_dtypes=False, abs_tol=1e-6)
     assert_frame_equal(got_raw_D_N, ref_raw_D_N, check_dtypes=False, abs_tol=1e-6)
     assert_frame_equal(got_clr_split, ref_clr_split, check_dtypes=False, abs_tol=1e-6)
+
+
+def test_rclr_dense_and_sparse_preserve_zeros_and_center_positive_entries(tmp_path):
+    """Verifies rCLR computes log-ratio over strictly positive entries and leaves zeros as 0.0."""
+    # Dense N_D: S1 has a zero on Feat3; S2 is strictly positive; S3 is all zeros; S4 has 1 positive
+    df_nd = pl.DataFrame({
+        "Sample": ["S1", "S2", "S3_zero", "S4_one"],
+        "Feat1": [10.0, 5.0, 0.0, 42.0],
+        "Feat2": [40.0, 20.0, 0.0, 0.0],
+        "Feat3": [0.0, 80.0, 0.0, 0.0],
+    })
+    res_rclr = _clr_wide_N_D(df_nd, clr_method="rclr")
+
+    # S1: positive [10, 40] -> log=[ln10, ln40], mean=ln20 -> [-ln2, +ln2, 0.0]
+    s1 = res_rclr.filter(pl.col("Sample") == "S1")
+    assert s1["Feat1"].item() == pytest.approx(-np.log(2.0), abs=1e-12)
+    assert s1["Feat2"].item() == pytest.approx(np.log(2.0), abs=1e-12)
+    assert s1["Feat3"].item() == pytest.approx(0.0, abs=1e-12)
+
+    # S2: strictly positive -> matches standard multiplicative CLR identically
+    res_mult = _clr_wide_N_D(df_nd, clr_method="multiplicative")
+    for col in ("Feat1", "Feat2", "Feat3"):
+        assert res_rclr.filter(pl.col("Sample") == "S2")[col].item() == pytest.approx(
+            res_mult.filter(pl.col("Sample") == "S2")[col].item(), abs=1e-10
+        )
+
+    # S3_zero and S4_one -> all 0.0
+    for s_lbl in ("S3_zero", "S4_one"):
+        for col in ("Feat1", "Feat2", "Feat3"):
+            assert res_rclr.filter(pl.col("Sample") == s_lbl)[col].item() == pytest.approx(0.0)
+
+    # Sparse long path matches dense rCLR identically
+    df_long = pl.DataFrame({
+        "Family": ["Fam1", "Fam2", "Fam1", "Fam2", "Fam3"],
+        "Lv3":    ["A",    "B",    "A",    "B",    "C"],
+        "Sample": ["S1",   "S1",   "S2",   "S2",   "S2"],
+        "Total_PGPT_Abundance": [10.0, 40.0, 5.0, 20.0, 80.0],
+    })
+    long_file = _create_test_file(tmp_path, df_long, "long_rclr.tsv")
+    paths = apply_clr(
+        input_path=long_file,
+        input_format="long",
+        output_dir=tmp_path / "out_rclr_long",
+        base_name="rclr",
+        clr_method="rclr",
+    )
+    got_long = pl.read_csv(paths["clr_wide_N_D"], separator="\t")
+    assert got_long.filter(pl.col("Sample") == "S1")["Fam1|A"].item() == pytest.approx(-np.log(2.0), abs=1e-10)
+    assert got_long.filter(pl.col("Sample") == "S1")["Fam2|B"].item() == pytest.approx(np.log(2.0), abs=1e-10)
+    assert got_long.filter(pl.col("Sample") == "S1")["Fam3|C"].item() == pytest.approx(0.0, abs=1e-12)
+
+    with pytest.raises(ValueError, match="Invalid 'clr_method'"):
+        _clr_wide_N_D(df_nd, clr_method="invalid_method")

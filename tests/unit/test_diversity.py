@@ -205,3 +205,35 @@ class TestDiversity:
             for j in range(n_samples):
                 expected = euclidean(mat[i], mat[j])
                 assert dm[samples[i], samples[j]] == pytest.approx(expected, abs=1e-12)
+
+    def test_permanova_r_squared_and_native_python_scalars(self):
+        """Verifies exact PERMANOVA R^2 (SS_between / SS_total) and native scalar serialization."""
+        from skbio.stats.distance import DistanceMatrix
+
+        # Known 1D Euclidean distance matrix: Group A = [0, 2], Group B = [10, 12]
+        # Group means: 1 and 11, grand mean: 6
+        # SS_within = (1^2 + 1^2) + (1^2 + 1^2) = 4
+        # SS_between = 2*(1-6)^2 + 2*(11-6)^2 = 100
+        # SS_total = 104, R^2 = 100 / 104
+        coords = np.array([0.0, 2.0, 10.0, 12.0])
+        dmat = np.abs(coords[:, None] - coords[None, :])
+        dm = DistanceMatrix(dmat, ids=["S1", "S2", "S3", "S4"])
+        meta = pl.DataFrame({
+            "Sample": ["S1", "S2", "S3", "S4"],
+            "Group": ["A", "A", "B", "B"],
+        })
+
+        res = permanova_test(dm, meta, sample_id_col="Sample", formula="~Group")
+
+        assert type(res["p_value"]) is float
+        assert type(res["test_statistic"]) is float
+        assert type(res["r_squared"]) is float
+        assert type(res["permutations"]) is int
+        assert "np.float" not in str(res)
+        assert "np.int" not in str(res)
+
+        expected_r2 = 100.0 / 104.0
+        assert res["r_squared"] == pytest.approx(expected_r2, abs=1e-12)
+        # Verify exact algebraic identity with pseudo-F: R^2 = F*(G-1) / (F*(G-1) + (N-G))
+        f_stat = res["test_statistic"]
+        assert res["r_squared"] == pytest.approx(f_stat / (f_stat + 2.0), abs=1e-12)

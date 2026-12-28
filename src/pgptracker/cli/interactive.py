@@ -321,7 +321,8 @@ def _prompt_clr() -> argparse.Namespace:
         args.wide_id_col = "Lv3"
         args.long_sample_col = _ask_string("Sample column name", default="Sample")
         args.long_value_col = _ask_string("Value/abundance column name", default="Total_PGPT_Abundance")
-        
+
+    args.clr_method = "multiplicative"
     return args
 
 def _prompt_analysis() -> argparse.Namespace:
@@ -397,11 +398,13 @@ def _prompt_analysis() -> argparse.Namespace:
 
     # --- CRITICAL DEFAULTS ---
     # These are required by pipeline_st2 but not asked interactively to keep it simple
+    args.clr_method = 'multiplicative'
     args.ml_screen = 'unsupervised'
     args.ml_min_prevalence = 0.1
     args.ml_min_variance = 0.0
     args.ml_max_features = 2000
     args.lasso_max_features = None
+    args.boruta_max_depth = 5
     args.boruta_max_iter = 100
     args.n_jobs = -1
     args.generate_report = True

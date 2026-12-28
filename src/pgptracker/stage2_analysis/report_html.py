@@ -311,6 +311,14 @@ def generate_stage2_html_report(
         except Exception as exc:
             logger.warning("Could not read supervised CV summary (%s): %s", cv_path, exc)
 
+    cv_metrics: Optional[Dict[str, Any]] = None
+    cv_metrics_path = ml_dir / "cv_metrics.json"
+    if cv_metrics_path.exists():
+        try:
+            cv_metrics = json.loads(cv_metrics_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Could not read CV metrics (%s): %s", cv_metrics_path, exc)
+
     prof_info = _collect_profiling_info(profiling_summary)
 
     # KPI cards
@@ -363,6 +371,11 @@ def generate_stage2_html_report(
 
     # Build ML sub-blocks
     ml_blocks: List[str] = []
+    if cv_metrics:
+        ml_blocks.append(
+            f"<h3>Out-of-Fold Cross-Validation Metrics</h3>"
+            f"<pre class='code-box'>{html.escape(json.dumps(cv_metrics, indent=2))}</pre>"
+        )
     if cv_summary:
         ml_blocks.append(
             f"<h3>Supervised Nested-CV Summary</h3>"

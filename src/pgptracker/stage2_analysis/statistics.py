@@ -64,8 +64,9 @@ def kruskal_wallis_test(
     Performs vectorized Kruskal-Wallis H-test on each feature, grouped by group_col.
 
     Uses rank-based vectorization with exact tie correction across all clean columns,
-    returns NaN for constant columns, and falls back to `scipy.stats.kruskal` for
-    columns containing NaN values.
+    computes Kruskal-Wallis effect size ``epsilon_sq = clip((H - k + 1) / (n - k), 0, 1)``
+    (Tomczak & Tomczak, 2014; NaN when ``n <= k`` or ``H`` is NaN), returns NaN for
+    constant columns, and falls back to ``scipy.stats.kruskal`` for columns containing NaN.
     
     Args:
         df_wide_N_D: The N×D (samples x features) CLR-transformed data.
@@ -76,10 +77,15 @@ def kruskal_wallis_test(
         value_col: Name to give the 'value' column in the output (e.g., "Value").
 
     Returns:
-        A Polars DataFrame: [Feature, test_statistic, p_value]
+        A Polars DataFrame: [Feature, test_statistic, p_value, epsilon_sq]
     """
     print(f"Running Kruskal-Wallis on '{feature_col}' grouped by '{group_col}'...")
-    empty_schema = {"Feature": pl.String, "test_statistic": pl.Float64, "p_value": pl.Float64}
+    empty_schema = {
+        "Feature": pl.String,
+        "test_statistic": pl.Float64,
+        "p_value": pl.Float64,
+        "epsilon_sq": pl.Float64,
+    }
 
     try:
         X, groups, feature_cols = _prepare_stats_matrix(
@@ -95,6 +101,7 @@ def kruskal_wallis_test(
 
     stats = np.full(n_features, np.nan, dtype=np.float64)
     pvals = np.full(n_features, np.nan, dtype=np.float64)
+    eps_sq = np.full(n_features, np.nan, dtype=np.float64)
 
     unique_groups = np.unique(groups)
     group_indices = [np.flatnonzero(groups == g) for g in unique_groups]
@@ -103,7 +110,12 @@ def kruskal_wallis_test(
 
     if n_groups < 2:
         return pl.DataFrame(
-            {"Feature": feature_cols, "test_statistic": stats, "p_value": pvals},
+            {
+                "Feature": feature_cols,
+                "test_statistic": stats,
+                "p_value": pvals,
+                "epsilon_sq": eps_sq,
+            },
             schema=empty_schema,
         ).sort("Feature")
 
@@ -150,12 +162,21 @@ def kruskal_wallis_test(
             valid_corr = tie_corr > 0.0
             h_vals = np.full(m_cols, np.nan, dtype=np.float64)
             p_vals = np.full(m_cols, np.nan, dtype=np.float64)
+            e_vals = np.full(m_cols, np.nan, dtype=np.float64)
             h_vals[valid_corr] = h0[valid_corr] / tie_corr[valid_corr]
             p_vals[valid_corr] = ss.chi2.sf(h_vals[valid_corr], df=n_groups - 1)
+            if n_samples > n_groups:
+                denom = float(n_samples - n_groups)
+                e_vals[valid_corr] = np.clip(
+                    (h_vals[valid_corr] - float(n_groups) + 1.0) / denom,
+                    0.0,
+                    1.0,
+                )
 
             target_cols = clean_cols[active_rel]
             stats[target_cols] = h_vals
             pvals[target_cols] = p_vals
+            eps_sq[target_cols] = e_vals
 
     # Fallback for columns containing NaN values
     nan_cols = np.flatnonzero(nan_mask)
@@ -168,11 +189,20 @@ def kruskal_wallis_test(
             st, pv = ss.kruskal(*g_arrays)
             stats[j] = st
             pvals[j] = pv
+            k_j = len(g_arrays)
+            n_j = sum(len(arr) for arr in g_arrays)
+            if n_j > k_j and np.isfinite(st):
+                eps_sq[j] = float(np.clip((st - float(k_j) + 1.0) / float(n_j - k_j), 0.0, 1.0))
         except ValueError:
             pass
 
     return pl.DataFrame(
-        {"Feature": feature_cols, "test_statistic": stats, "p_value": pvals},
+        {
+            "Feature": feature_cols,
+            "test_statistic": stats,
+            "p_value": pvals,
+            "epsilon_sq": eps_sq,
+        },
         schema=empty_schema,
     ).sort("Feature")
 
@@ -189,13 +219,20 @@ def mann_whitney_u_test(
     group_2: str
 ) -> pl.DataFrame:
     """
-    Performs vectorized pairwise Mann-Whitney U-test (`axis=0`) on each feature
-    between two groups.
-    
-    (See kruskal_wallis_test for arg descriptions)
+    Performs vectorized pairwise Mann-Whitney U-test (``axis=0``) on each feature
+    between two groups, along with Cliff's Delta effect size via
+    ``cliffs_delta_matrix``.
+
+    Returns:
+        A Polars DataFrame: [Feature, test_statistic, p_value, cliffs_delta]
     """
     print(f"Running Mann-Whitney U between '{group_1}' and '{group_2}'...")
-    empty_schema = {"Feature": pl.String, "test_statistic": pl.Float64, "p_value": pl.Float64}
+    empty_schema = {
+        "Feature": pl.String,
+        "test_statistic": pl.Float64,
+        "p_value": pl.Float64,
+        "cliffs_delta": pl.Float64,
+    }
 
     try:
         X, groups, feature_cols = _prepare_stats_matrix(
@@ -211,6 +248,7 @@ def mann_whitney_u_test(
 
     stats = np.full(n_features, np.nan, dtype=np.float64)
     pvals = np.full(n_features, np.nan, dtype=np.float64)
+    deltas = np.full(n_features, np.nan, dtype=np.float64)
 
     g1_mask = groups == str(group_1)
     g2_mask = groups == str(group_2)
@@ -220,7 +258,12 @@ def mann_whitney_u_test(
     n1, n2 = X_g1.shape[0], X_g2.shape[0]
     if n1 == 0 or n2 == 0:
         return pl.DataFrame(
-            {"Feature": feature_cols, "test_statistic": stats, "p_value": pvals},
+            {
+                "Feature": feature_cols,
+                "test_statistic": stats,
+                "p_value": pvals,
+                "cliffs_delta": deltas,
+            },
             schema=empty_schema,
         ).sort("Feature")
 
@@ -250,6 +293,8 @@ def mann_whitney_u_test(
             stats[clean_cols] = res.statistic
             pvals[clean_cols] = res.pvalue
 
+        deltas[clean_cols] = cliffs_delta_matrix(X_g1[:, clean_cols], X_g2[:, clean_cols])
+
     # Fallback for columns containing NaN values
     for j in np.flatnonzero(nan_mask):
         a1 = X_g1[:, j][~np.isnan(X_g1[:, j])]
@@ -260,11 +305,17 @@ def mann_whitney_u_test(
             st, pv = ss.mannwhitneyu(a1, a2, alternative="two-sided")
             stats[j] = st
             pvals[j] = pv
+            deltas[j] = cliffs_delta(a1, a2)
         except ValueError:
             pass
 
     return pl.DataFrame(
-        {"Feature": feature_cols, "test_statistic": stats, "p_value": pvals},
+        {
+            "Feature": feature_cols,
+            "test_statistic": stats,
+            "p_value": pvals,
+            "cliffs_delta": deltas,
+        },
         schema=empty_schema,
     ).sort("Feature")
 

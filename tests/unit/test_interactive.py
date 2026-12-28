@@ -292,11 +292,13 @@ def test_interactive_prompt_analysis_sets_ml_defaults_and_matches_cli(tmp_path):
 
     assert interactive_args.output_dir == "results_stage2"
     for attr in (
+        "clr_method",
         "ml_screen",
         "ml_min_prevalence",
         "ml_min_variance",
         "ml_max_features",
         "lasso_max_features",
+        "boruta_max_depth",
         "boruta_max_iter",
         "n_jobs",
         "generate_report",

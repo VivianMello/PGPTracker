@@ -249,6 +249,17 @@ def stratify_pgpt_command(args: argparse.Namespace) -> int:
         print(f"\n[ERROR] Stratified analysis failed: {e}", file=sys.stderr)
         return 1
 
+def _positive_int(value: str) -> int:
+    """Argparse type validator for strictly positive integers (>= 1)."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got '{value}'.") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"Value must be >= 1, got {parsed}.")
+    return parsed
+
+
 # --- Stage 2 Handlers ---
 
 def clr_command(args: argparse.Namespace) -> int:
@@ -266,6 +277,7 @@ def clr_command(args: argparse.Namespace) -> int:
             wide_id_col=getattr(args, "wide_id_col", "Lv3"),
             long_sample_col=getattr(args, "long_sample_col", "Sample"),
             long_value_col=getattr(args, "long_value_col", "Total_PGPT_Abundance"),
+            clr_method=getattr(args, "clr_method", "multiplicative"),
         )
         return 0
     except Exception as e:
@@ -571,6 +583,12 @@ def register_clr_command(subparsers):
     p.add_argument("--id-col", "--feature-col-name", dest="wide_id_col", default="Lv3")
     p.add_argument("--sample-col", dest="long_sample_col", default="Sample")
     p.add_argument("--value-col", dest="long_value_col", default="Total_PGPT_Abundance")
+    p.add_argument(
+        "--clr-method",
+        default="multiplicative",
+        choices=["multiplicative", "rclr"],
+        help="CLR zero-handling method: multiplicative replacement (default) or robust CLR (rclr)",
+    )
     p.set_defaults(func=clr_command)
 
 def register_analysis_command(subparsers):
@@ -584,6 +602,12 @@ def register_analysis_command(subparsers):
     p.add_argument("--feature-col-name", default="Lv3")
     p.add_argument("--input-format", default="wide")
     p.add_argument("--metadata-id-col", default="#SampleID")
+    p.add_argument(
+        "--clr-method",
+        default="multiplicative",
+        choices=["multiplicative", "rclr"],
+        help="CLR zero-handling method: multiplicative replacement (default) or robust CLR (rclr)",
+    )
     p.add_argument("--no-stats", dest="run_stats", action="store_false", default=True)
     p.add_argument("--no-ml", dest="run_ml", action="store_false", default=True)
     p.add_argument("--ml-type", default="classification", choices=["classification", "regression"])
@@ -597,6 +621,8 @@ def register_analysis_command(subparsers):
                    help="Maximum number of features retained for RF/Boruta models (default: 2000)")
     p.add_argument("--lasso-max-features", type=int, default=None,
                    help="Optional maximum number of features for LassoCV (default: None, uses all prevalence/variance-filtered features)")
+    p.add_argument("--boruta-max-depth", type=_positive_int, default=5,
+                   help="Maximum tree depth for Boruta Random Forest estimator (positive int, default: 5)")
     p.add_argument("--boruta-max-iter", type=int, default=100,
                    help="Maximum Boruta iterations (default: 100)")
     p.add_argument("--n-jobs", type=int, default=-1,

@@ -292,7 +292,8 @@ def plot_heatmap(
     metric: str = "euclidean",
     output_dir: Path = Path("."),
     base_name: str = "heatmap_clustering",
-    formats: List[str] = ['png', 'pdf']
+    formats: List[str] = ['png', 'pdf'],
+    title: Optional[str] = None,
 ) -> None:
     """
     Generates a clustered heatmap with improved layout and readability.
@@ -385,9 +386,14 @@ def plot_heatmap(
             fontsize=10)
 
     # Title adjustments
-    g.figure.suptitle(
-        f"Top {len(final_feats)} Significant Features (Diversity Filtered)\nCLR-Normalized Abundance", 
-        y=1.02, fontsize=16, fontweight='bold')
+    if title is not None:
+        resolved_title = title.format(n=len(final_feats)) if "{n}" in title else title
+    else:
+        resolved_title = (
+            f"Top {len(final_feats)} Significant Features (Diversity Filtered)\n"
+            "CLR-Normalized Abundance"
+        )
+    g.figure.suptitle(resolved_title, y=1.02, fontsize=16, fontweight='bold')
     
     export_figure(g.figure, base_name, output_dir, formats=formats)
     plt.close(g.figure)

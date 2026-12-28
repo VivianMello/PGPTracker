@@ -10,6 +10,38 @@ import shutil
 import gc
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
+VALID_CLR_METHODS = ("multiplicative", "rclr")
+
+
+def _validate_clr_method(clr_method: str) -> str:
+    """Validate and return the normalized CLR method name."""
+    if clr_method not in VALID_CLR_METHODS:
+        raise ValueError(
+            f"Invalid 'clr_method': '{clr_method}'. Must be one of {list(VALID_CLR_METHODS)}."
+        )
+    return clr_method
+
+
+def _rclr_dense_matrix(abundance_matrix: np.ndarray) -> np.ndarray:
+    """
+    Compute robust Centered Log-Ratio (rCLR) row-wise over strictly positive
+    entries per sample, leaving zero/non-positive entries at 0.0.
+    """
+    mat = np.asarray(abundance_matrix, dtype=np.float64)
+    n_samples, n_features = mat.shape
+    out = np.zeros((n_samples, n_features), dtype=np.float64)
+    if n_samples == 0 or n_features <= 1:
+        return out
+
+    for i in range(n_samples):
+        row = mat[i]
+        pos_mask = row > 0.0
+        if np.any(pos_mask):
+            log_pos = np.log(row[pos_mask])
+            out[i, pos_mask] = log_pos - float(np.mean(log_pos))
+    return out
+
+
 @profile_memory
 def apply_clr(
     input_path: Path,
@@ -25,7 +57,10 @@ def apply_clr(
     
     # --- Explicit params for 'wide' format  ---
     wide_orientation: str = "D_N",
-    wide_id_col: str = "Lv3"
+    wide_id_col: str = "Lv3",
+
+    # --- CLR method selection ---
+    clr_method: str = "multiplicative",
 
 ) -> Dict[str, Path]:
     """
@@ -53,6 +88,7 @@ def apply_clr(
     Returns:
         Dictionary mapping format names to Path objects
     """
+    clr_method = _validate_clr_method(clr_method)
     output_dir.mkdir(parents=True, exist_ok=True)
     output_paths: Dict[str, Path] = {}
     
@@ -89,6 +125,7 @@ def apply_clr(
                 base_name=base_name,
                 export_sparcc_format=export_sparcc_format,
                 keep_feature_cols_separate=keep_feature_cols_separate,
+                clr_method=clr_method,
             )
         )
         del csr_matrix
@@ -142,7 +179,10 @@ def apply_clr(
             output_dir=output_dir,
             base_name=base_name,
             export_sparcc_format=export_sparcc_format,
-            keep_feature_cols_separate=keep_feature_cols_separate))
+            keep_feature_cols_separate=keep_feature_cols_separate,
+            clr_method=clr_method,
+        )
+    )
     
     del df_wide_N_D  # Free memory
     gc.collect()
@@ -155,7 +195,8 @@ def _process_and_export_N_D(
     output_dir: Path,
     base_name: str,
     export_sparcc_format: bool,
-    keep_feature_cols_separate: bool
+    keep_feature_cols_separate: bool,
+    clr_method: str = "multiplicative",
 ) -> Dict[str, Path]:
     """
     Handles all processing (CLR) and exporting from the N×D table.
@@ -169,7 +210,7 @@ def _process_and_export_N_D(
     output_paths['raw_wide_N_D'] = raw_wide_N_D_path
     
     # 2. Apply CLR to N×D
-    df_clr_wide_N_D = _clr_wide_N_D(df_wide_N_D)
+    df_clr_wide_N_D = _clr_wide_N_D(df_wide_N_D, clr_method=clr_method)
     
     # 3. Save clr_wide_N_D
     clr_wide_N_D_path = output_dir / f"clr_wide_N_D_{base_name}.tsv"
@@ -395,13 +436,16 @@ def _stream_clr_N_D_tsv(
     feature_names: List[str],
     output_path: Path,
     keep_clr_matrix: bool = False,
+    clr_method: str = "multiplicative",
 ) -> Optional[np.ndarray]:
     """
-    Compute CLR row-by-row from a canonical CSR matrix and stream to ``clr_wide_N_D``.
+    Compute CLR (multiplicative replacement or rCLR) row-by-row from a canonical
+    CSR matrix and stream to ``clr_wide_N_D``.
 
     Returns the dense N×D CLR array only when ``keep_clr_matrix=True`` (for
     subsequent D×N split export); otherwise returns None to keep peak RAM minimal.
     """
+    clr_method = _validate_clr_method(clr_method)
     n_samples, n_features = csr_matrix.shape
     row_buf = np.zeros(n_features, dtype=np.float64)
     clr_buf = (
@@ -416,10 +460,20 @@ def _stream_clr_N_D_tsv(
             start, end = csr_matrix.indptr[i], csr_matrix.indptr[i + 1]
             if n_features > 1 and start < end:
                 row_buf.fill(0.0)
-                row_buf[csr_matrix.indices[start:end]] = csr_matrix.data[start:end]
-                clr_row = clr(multi_replace(row_buf))
+                if clr_method == "rclr":
+                    row_vals = csr_matrix.data[start:end]
+                    row_cols = csr_matrix.indices[start:end]
+                    pos_mask = row_vals > 0.0
+                    if np.any(pos_mask):
+                        log_pos = np.log(row_vals[pos_mask])
+                        row_buf[row_cols[pos_mask]] = log_pos - float(np.mean(log_pos))
+                    clr_row = row_buf
+                else:
+                    row_buf[csr_matrix.indices[start:end]] = csr_matrix.data[start:end]
+                    clr_row = clr(multi_replace(row_buf))
             else:
-                clr_row = np.zeros(n_features, dtype=np.float64)
+                row_buf.fill(0.0)
+                clr_row = row_buf
 
             if clr_buf is not None:
                 clr_buf[i, :] = clr_row
@@ -460,11 +514,13 @@ def _process_and_export_sparse_N_D(
     base_name: str,
     export_sparcc_format: bool,
     keep_feature_cols_separate: bool,
+    clr_method: str = "multiplicative",
 ) -> Dict[str, Path]:
     """
     Processes a canonical N×D CSR matrix (produced by ``_long_to_sparse_csr``),
     computes CLR row-by-row, and streams all requested TSV outputs to disk.
     """
+    clr_method = _validate_clr_method(clr_method)
     output_paths: Dict[str, Path] = {}
 
     # Validate split consistency early if keep_feature_cols_separate is requested
@@ -487,6 +543,7 @@ def _process_and_export_sparse_N_D(
         feature_names,
         clr_wide_N_D_path,
         keep_clr_matrix=keep_feature_cols_separate,
+        clr_method=clr_method,
     )
     output_paths['clr_wide_N_D'] = clr_wide_N_D_path
 
@@ -606,30 +663,22 @@ def _transpose_D_N_to_N_D(df: pl.DataFrame, id_col_name: str) -> pl.DataFrame:
     return df_N_D
 
 @profile_memory
-def _clr_wide_N_D(df: pl.DataFrame) -> pl.DataFrame:
+def _clr_wide_N_D(df: pl.DataFrame, clr_method: str = "multiplicative") -> pl.DataFrame:
     """
-    Applies CLR transformation to wide N×D format (samples × features).
+    Applies CLR transformation (multiplicative zero-replacement or rCLR) to
+    wide N×D format (samples × features).
     Assumes first non-numeric column is the ID column (e.g., 'Sample').
 
     Args:
         df: DataFrame in N×D format (samples × features)
+        clr_method: ``"multiplicative"`` (default, skbio ``multi_replace`` + ``clr``)
+            or ``"rclr"`` (robust CLR over strictly positive entries per sample,
+            keeping zeros at ``0.0``).
 
     Returns:
         CLR-transformed N×D DataFrame
-
-    Example (N×D input):
-        Input:
-            Sample | Feat1 | Feat2
-            -------|-------|-------
-            S1     | 10    | 15
-            S2     | 5     | 20
-        
-        Output:
-            Sample | Feat1     | Feat2
-            -------|-----------|-----------
-            S1     | -0.223144 | 0.223144
-            S2     | -0.693147 | 0.693147
     """
+    clr_method = _validate_clr_method(clr_method)
     numeric_cols = [c for c in df.columns if df[c].dtype.is_numeric()]
     numeric_set = set(numeric_cols)
     id_cols = [c for c in df.columns if c not in numeric_set]
@@ -648,22 +697,24 @@ def _clr_wide_N_D(df: pl.DataFrame) -> pl.DataFrame:
         return df
     
     # Apply CLR row-wise (axis=1)
-    clr_matrix = np.zeros_like(abundance_matrix, dtype=float)
-    
-    # Guard rail: skbio.clr fails if D=1
-    if D > 1:
-        # Guard rail: skbio.multi_replace fails on all-zero rows
-        valid_rows_mask = np.any(abundance_matrix != 0, axis=1)
-        
-        if np.any(valid_rows_mask):
-            valid_abundance_matrix = abundance_matrix[valid_rows_mask]
+    if clr_method == "rclr":
+        clr_matrix = _rclr_dense_matrix(abundance_matrix)
+    else:
+        clr_matrix = np.zeros_like(abundance_matrix, dtype=float)
+        # Guard rail: skbio.clr fails if D=1
+        if D > 1:
+            # Guard rail: skbio.multi_replace fails on all-zero rows
+            valid_rows_mask = np.any(abundance_matrix != 0, axis=1)
             
-            # multi_replace handles 0s by replacing them with a small delta
-            filled_matrix = multi_replace(valid_abundance_matrix)
-            
-            # clr applies transformation
-            valid_clr_matrix = clr(filled_matrix)
-            clr_matrix[valid_rows_mask] = valid_clr_matrix
+            if np.any(valid_rows_mask):
+                valid_abundance_matrix = abundance_matrix[valid_rows_mask]
+                
+                # multi_replace handles 0s by replacing them with a small delta
+                filled_matrix = multi_replace(valid_abundance_matrix)
+                
+                # clr applies transformation
+                valid_clr_matrix = clr(filled_matrix)
+                clr_matrix[valid_rows_mask] = valid_clr_matrix
     
     # Reconstruct DataFrame
     clr_df = pl.DataFrame(

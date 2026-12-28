@@ -431,3 +431,95 @@ class TestUnsupervisedPrefilterEquivalence:
 
         assert kept == ["F1"]
         assert any(p.function_name == "unsupervised_feature_prefilter" for p in profiles)
+
+
+class TestSingletonClassesAndOOFMetrics:
+    def test_singleton_class_filtered_with_warning_in_cv_and_nested_cv(self):
+        """
+        Reproduces PRJNA686132 singleton scenario ('not applicable' / 'inoculum' with n=1)
+        alongside well-populated classes: emits warning, excludes singleton from StratifiedKFold,
+        and computes valid out-of-fold metrics without crashing.
+        """
+        import warnings
+        from pgptracker.stage2_analysis.clustering_ML import (
+            evaluate_cv_metrics,
+            run_supervised_cv_pipeline,
+        )
+
+        rng = np.random.default_rng(42)
+        labels = ["root"] * 6 + ["rhizosphere"] * 6 + ["bulk"] * 4 + ["inoculum"] * 1
+        n = len(labels)
+        samples = [f"S{i:02d}" for i in range(n)]
+        signal = np.array([5.0] * 6 + [0.0] * 6 + [-5.0] * 4 + [2.0])
+        df_clr = pl.DataFrame({
+            "Sample": samples,
+            "F_sig": signal + rng.normal(0.0, 0.2, size=n),
+            "F_noise1": rng.normal(0.0, 1.0, size=n),
+            "F_noise2": rng.normal(0.0, 1.0, size=n),
+        })
+        meta = pl.DataFrame({"Sample": samples, "sample_type": labels})
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cv_res = evaluate_cv_metrics(
+                df_clr, meta, "Sample", "sample_type", "classification",
+                n_splits=5, random_state=42, n_jobs=1,
+            )
+
+        assert cv_res["status"] == "ok"
+        assert cv_res["dropped_singleton_classes"] == {"inoculum": 1}
+        assert cv_res["n_splits_used"] == 4  # adjusted to minority class 'bulk' (n=4)
+        assert cv_res["n_samples_evaluated"] == 16
+        assert any("inoculum" in str(w.message) for w in caught)
+        metrics = cv_res["metrics"]
+        assert 0.0 <= metrics["balanced_accuracy"] <= 1.0
+        assert 0.0 <= metrics["f1_macro"] <= 1.0
+        assert 0.0 <= metrics["roc_auc"] <= 1.0
+        assert 0.0 <= metrics["auprc"] <= 1.0
+
+        with warnings.catch_warnings(record=True) as caught_sup:
+            warnings.simplefilter("always")
+            _, sup_summary = run_supervised_cv_pipeline(
+                df_clr, meta, "Sample", "sample_type", "classification",
+                max_features=3, n_splits=5, inner_splits=3, random_state=42, n_jobs=1,
+            )
+        assert sup_summary["dropped_singleton_classes"] == {"inoculum": 1}
+        assert sup_summary["outer_splits"] == 4
+        assert len(sup_summary["cv_scores"]) == 4
+        assert any("inoculum" in str(w.message) for w in caught_sup)
+
+    def test_singleton_only_leaves_insufficient_classes_skips_cv_cleanly(self):
+        """When dropping n=1 classes leaves < 2 valid classes, CV skips cleanly without crashing."""
+        import warnings
+        from pgptracker.stage2_analysis.clustering_ML import evaluate_cv_metrics
+
+        samples = [f"S{i}" for i in range(6)]
+        df_clr = pl.DataFrame({"Sample": samples, "F1": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]})
+        meta = pl.DataFrame({"Sample": samples, "Group": ["A", "A", "A", "A", "A", "not applicable"]})
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cv_res = evaluate_cv_metrics(
+                df_clr, meta, "Sample", "Group", "classification", n_splits=5, n_jobs=1
+            )
+        assert cv_res["status"] == "skipped"
+        assert cv_res["dropped_singleton_classes"] == {"not applicable": 1}
+        assert cv_res["n_splits_used"] == 0
+        assert any("not applicable" in str(w.message) for w in caught)
+
+    def test_evaluate_cv_metrics_regression_and_boruta_max_depth_validation(self, df_ml_N_D_clr, metadata_reg, metadata_class):
+        from pgptracker.stage2_analysis.clustering_ML import evaluate_cv_metrics
+
+        cv_reg = evaluate_cv_metrics(
+            df_ml_N_D_clr, metadata_reg, "Sample", "Value", "regression",
+            n_splits=3, random_state=42, n_jobs=1,
+        )
+        assert cv_reg["status"] == "ok"
+        assert cv_reg["n_splits_used"] == 3
+        assert cv_reg["metrics"]["r2"] > 0.5
+        assert cv_reg["metrics"]["rmse"] >= 0.0
+        assert cv_reg["metrics"]["mae"] >= 0.0
+
+        with pytest.raises(ValueError, match="max_depth"):
+            run_boruta(df_ml_N_D_clr, metadata_class, "Sample", "Group", max_depth=0)
+

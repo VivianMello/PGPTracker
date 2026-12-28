@@ -43,7 +43,8 @@ class TestStatistics:
             value_col='Value'
         )
         
-        assert results.shape == (2, 3)
+        assert results.shape == (2, 4)
+        assert "epsilon_sq" in results.columns
         
         res_p1 = results.filter(pl.col('Feature') == 'PGPT_1')
         res_p2 = results.filter(pl.col('Feature') == 'PGPT_2')
@@ -51,9 +52,13 @@ class TestStatistics:
         # PGPT_1: Groups are perfectly separated -> low p-value
         # **BUG FIX**: Updated p-value to match scipy's output
         assert res_p1['p_value'][0] == pytest.approx(0.0495346)
+        expected_eps1 = np.clip((res_p1['test_statistic'][0] - 2 + 1) / (6 - 2), 0.0, 1.0)
+        assert res_p1['epsilon_sq'][0] == pytest.approx(expected_eps1, abs=1e-12)
         
         # PGPT_2: Groups are mixed -> high p-value
         assert res_p2['p_value'][0] == pytest.approx(0.2752335)
+        expected_eps2 = np.clip((res_p2['test_statistic'][0] - 2 + 1) / (6 - 2), 0.0, 1.0)
+        assert res_p2['epsilon_sq'][0] == pytest.approx(expected_eps2, abs=1e-12)
 
     def test_mann_whitney_u(self, df_wide_N_D_stats, metadata_stats):
         """Validates the numerical output of Mann-Whitney U."""
@@ -68,13 +73,18 @@ class TestStatistics:
             group_2='B'
         )
         
-        assert results.shape == (2, 3)
+        assert results.shape == (2, 4)
+        assert "cliffs_delta" in results.columns
         
         res_p1 = results.filter(pl.col('Feature') == 'PGPT_1')
         res_p2 = results.filter(pl.col('Feature') == 'PGPT_2')
 
         assert res_p1['p_value'][0] == pytest.approx(0.1)
+        assert res_p1['cliffs_delta'][0] == pytest.approx(-1.0)
         assert res_p2['p_value'][0] == pytest.approx(0.4)
+        assert res_p2['cliffs_delta'][0] == pytest.approx(
+            cliffs_delta(np.array([1.0, 10.0, 2.0]), np.array([9.0, 3.0, 11.0]))
+        )
 
     @pytest.mark.parametrize("g1, g2, expected_delta", [
         # Case 1: Perfect separation (G2 > G1)
@@ -267,3 +277,25 @@ class TestStatistics:
         for j in range(5):
             assert vec_deltas[j] == pytest.approx(cliffs_delta(g1[:, j], g2[:, j]), abs=1e-12)
         assert np.isnan(vec_deltas[5])
+
+    def test_kruskal_wallis_epsilon_sq_three_groups_and_nan_fallback(self):
+        """Verifies epsilon_sq = clip((H - k + 1)/(n - k), 0, 1) across 3 groups, ties, constant, and NaN."""
+        samples = [f"S{i}" for i in range(9)]
+        meta = pl.DataFrame({"Sample": samples, "Group": ["A"] * 3 + ["B"] * 3 + ["C"] * 3})
+        df = pl.DataFrame({
+            "Sample": samples,
+            "Sep": [1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 20.0, 21.0, 22.0],
+            "Const": [5.0] * 9,
+            "WithNaN": [1.0, np.nan, 2.0, 10.0, 11.0, 12.0, 20.0, 21.0, 22.0],
+        })
+        res = kruskal_wallis_test(df, meta, "Sample", "Feature", "Group", "Value")
+        m = {r["Feature"]: r for r in res.iter_rows(named=True)}
+
+        # Sep: n=9, k=3 -> H = 7.2, epsilon_sq = (7.2 - 3 + 1) / (9 - 3) = 5.2 / 6
+        assert m["Sep"]["epsilon_sq"] == pytest.approx((m["Sep"]["test_statistic"] - 2.0) / 6.0, abs=1e-12)
+        assert 0.0 <= m["Sep"]["epsilon_sq"] <= 1.0
+        assert np.isnan(m["Const"]["epsilon_sq"])
+        # WithNaN: n=8 non-NaN, k=3 -> (H - 2) / 5
+        assert m["WithNaN"]["epsilon_sq"] == pytest.approx(
+            np.clip((m["WithNaN"]["test_statistic"] - 2.0) / 5.0, 0.0, 1.0), abs=1e-12
+        )

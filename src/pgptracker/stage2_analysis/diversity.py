@@ -203,22 +203,40 @@ def permanova_test(
         # --- BUG FIX END ---
     )
 
+    group_col = formula.replace("~", "").strip()
     try:
         results = skbio.stats.distance.permanova(
             distance_matrix,
             metadata_pd,
-            column=formula.replace("~", "").strip(),
+            column=group_col,
             permutations=999
         )
     except Exception as e:
         # Catch errors from skbio (e.g., bad column name)
         raise ValueError(f"Failed to run PERMANOVA: {e}")
 
-    # **BUG FIX**: skbio results key is 'p-value' (hyphen), not 'p_value'
+    # Compute exact PERMANOVA R^2 = SS_between / SS_total (Anderson, 2001)
+    d_sq = np.square(np.asarray(distance_matrix.data, dtype=np.float64))
+    n_samples = d_sq.shape[0]
+    ss_total = float(np.sum(d_sq) / (2.0 * n_samples)) if n_samples > 0 else 0.0
+    group_labels = metadata_pd[group_col].to_numpy()
+    ss_within = 0.0
+    for grp in np.unique(group_labels):
+        idx = np.flatnonzero(group_labels == grp)
+        if idx.size > 0:
+            ss_within += float(np.sum(d_sq[np.ix_(idx, idx)]) / (2.0 * idx.size))
+    ss_between = ss_total - ss_within
+    if ss_total > 0.0:
+        r_squared = float(np.clip(ss_between / ss_total, 0.0, 1.0))
+    else:
+        r_squared = 0.0
+
+    # Cast numpy scalars to native Python types for clean serialization
     return {
         'method': 'PERMANOVA',
-        'formula': formula,
-        'p_value': results['p-value'],
-        'test_statistic': results['test statistic'],
-        'permutations': results['number of permutations']
+        'formula': str(formula),
+        'p_value': float(results['p-value']),
+        'test_statistic': float(results['test statistic']),
+        'r_squared': r_squared,
+        'permutations': int(results['number of permutations'])
     }

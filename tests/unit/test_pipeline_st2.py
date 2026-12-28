@@ -437,3 +437,115 @@ def test_ml_feature_caps_lasso_vs_boruta_and_metadata(tmp_path, mocker, monkeypa
     assert meta_cls["boruta_max_depth"] == 5
     assert meta_cls["boruta_max_iter"] == 10
 
+
+def test_stage2_v16_upgrades_heatmap_title_permanova_effect_size_cv_rclr_and_depth(tmp_path, mocker, monkeypatch):
+    """
+    Verifies all v1.6 Stage 2 fixes & upgrades end-to-end:
+    - heatmap_significant relabeled clearly when 0 features pass FDR q < 0.05
+    - permanova_results.txt includes r_squared and no np.float64(...)
+    - differential_abundance_results.tsv includes epsilon_sq (k>=3) and cliffs_delta (k==2)
+    - cv_metrics.json written and summarized in ml_run_metadata.json
+    - --boruta-max-depth and --clr-method rclr wired from CLI through pipeline_st2
+    """
+    import json
+    import pytest
+    from pgptracker.cli.cli import create_parser
+    from pgptracker.stage2_analysis import clustering_ML, pipeline_st2
+
+    orig_rfc = clustering_ML.RandomForestClassifier
+    monkeypatch.setattr(
+        clustering_ML,
+        "RandomForestClassifier",
+        lambda *a, **kw: orig_rfc(*a, **{**kw, "n_estimators": 20}),
+    )
+
+    # Pure noise 2-group wide D_N table (0 features pass FDR q < 0.05) + zeros for rCLR
+    samples = [f"S{i:02d}" for i in range(1, 9)]
+    df_noise = pl.DataFrame({
+        "Lv3": ["PGPT_1", "PGPT_2", "PGPT_3", "PGPT_4"],
+        "S01": [10.0, 20.0, 0.0, 5.0],
+        "S02": [11.0, 19.0, 0.0, 6.0],
+        "S03": [10.5, 20.5, 1.0, 5.5],
+        "S04": [9.5, 21.0, 0.0, 4.5],
+        "S05": [10.2, 20.2, 0.0, 5.2],
+        "S06": [10.8, 19.8, 1.0, 5.8],
+        "S07": [9.8, 20.4, 0.0, 4.8],
+        "S08": [10.1, 20.1, 0.0, 5.1],
+    })
+    table_p = tmp_path / "noise_wide.tsv"
+    df_noise.write_csv(table_p, separator="\t")
+
+    meta_p = tmp_path / "meta_2grp.tsv"
+    pl.DataFrame({
+        "#SampleID": samples,
+        "Treatment": ["Ctrl", "Ctrl", "Ctrl", "Ctrl", "Trt", "Trt", "Trt", "Trt"],
+    }).write_csv(meta_p, separator="\t")
+
+    parser = create_parser()
+    # Invalid --boruta-max-depth <= 0 rejected by parser
+    with pytest.raises(SystemExit):
+        parser.parse_args([
+            "analysis", "-i", str(table_p), "-m", str(meta_p),
+            "--group-col", "Treatment", "--boruta-max-depth", "0",
+        ])
+
+    out_dir = tmp_path / "out_v16"
+    args = parser.parse_args([
+        "analysis",
+        "-i", str(table_p),
+        "-m", str(meta_p),
+        "-o", str(out_dir),
+        "--group-col", "Treatment",
+        "--clr-method", "rclr",
+        "--boruta-max-depth", "3",
+        "--boruta-max-iter", "10",
+        "--n-jobs", "1",
+        "--tsne-perplexity", "2.0",
+        "--plot-formats", "png",
+        "--export-mqc",
+    ])
+    args.target_col = args.group_col
+
+    heatmap_spy = mocker.spy(pipeline_st2, "plot_heatmap")
+    run_stage2_pipeline(args)
+
+    # 1. heatmap_significant title must NOT say "Significant" when 0 pass FDR q < 0.05
+    stats_hm_calls = [
+        c for c in heatmap_spy.call_args_list
+        if c.kwargs.get("base_name") == "heatmap_significant"
+    ]
+    assert len(stats_hm_calls) == 1
+    hm_title = stats_hm_calls[0].kwargs.get("title", "")
+    assert "0 passed FDR q < 0.05" in hm_title
+    assert "Significant" not in hm_title
+
+    # 2. permanova_results.txt has r_squared and no np.float64
+    perm_txt = (out_dir / "diversity" / "permanova_results.txt").read_text(encoding="utf-8")
+    assert "np.float" not in perm_txt
+    assert "'r_squared':" in perm_txt
+
+    # 3. 2-group Mann-Whitney U table includes cliffs_delta
+    df_stats = pl.read_csv(out_dir / "statistics" / "differential_abundance_results.tsv", separator="\t")
+    assert "cliffs_delta" in df_stats.columns
+    assert "q_value" in df_stats.columns
+
+    # 4. rCLR preserved exact zeros in normalized table
+    df_clr = pl.read_csv(out_dir / "normalization" / "clr_wide_N_D_data.tsv", separator="\t")
+    assert df_clr.filter(pl.col("Sample") == "S01")["PGPT_3"].item() == pytest.approx(0.0)
+
+    # 5. cv_metrics.json & ml_run_metadata.json record CV metrics, boruta_max_depth=3, clr_method=rclr
+    cv_data = json.loads((out_dir / "machine_learning" / "cv_metrics.json").read_text(encoding="utf-8"))
+    assert cv_data["status"] == "ok"
+    assert "balanced_accuracy" in cv_data["metrics"]
+    assert "f1_macro" in cv_data["metrics"]
+
+    ml_meta = json.loads((out_dir / "machine_learning" / "ml_run_metadata.json").read_text(encoding="utf-8"))
+    assert ml_meta["boruta_max_depth"] == 3
+    assert ml_meta["clr_method"] == "rclr"
+    assert ml_meta["cv_metrics_summary"]["status"] == "ok"
+
+    # 6. HTML report and MultiQC export remain intact and backward-compatible
+    assert (out_dir / "stage2_report.html").exists()
+    assert (out_dir / "multiqc" / "pgptracker_diff_abundance_mqc.tsv").exists()
+
+
