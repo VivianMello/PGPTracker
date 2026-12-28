@@ -104,6 +104,7 @@ def create_parser() -> argparse.ArgumentParser:
     gui_parser.set_defaults(func=gui_command)
 
     # Subcommands registration
+    subcommands.register_db_command(subparsers)
     subcommands.register_denoise_command(subparsers)
     subcommands.register_export_command(subparsers)
     subcommands.register_infer_command(subparsers)
@@ -145,6 +146,15 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         default=None,
         help="External reference database directory containing db_manifest.json (defaults to $PGPTRACKER_DB_DIR)",
+    )
+    params_group.add_argument(
+        "--domain-mode",
+        default=None,
+        choices=["dual_bac_arc", "single_bacteria"],
+        help=(
+            "Reference domain mode (default: dual_bac_arc when archaea is present in "
+            "db_manifest.json, else single_bacteria)"
+        ),
     )
     params_group.add_argument(
         "--min-align",

@@ -92,6 +92,70 @@ def denoise_command(args: argparse.Namespace) -> int:
         print(f"\n[ERROR] Denoise failed: {e}", file=sys.stderr)
         return 1
 
+def db_build_command(args: argparse.Namespace) -> int:
+    """Build and verify an external reference database directory and db_manifest.json."""
+    from pgptracker.inference.db_builder import build_external_database
+
+    try:
+        out_dir = Path(args.out_dir)
+        from_dir = Path(args.from_dir) if getattr(args, "from_dir", None) else None
+        download_upstream = bool(getattr(args, "download_manifest", False))
+        domains = getattr(args, "domains", None)
+        verified = build_external_database(
+            out_dir=out_dir,
+            from_dir=from_dir,
+            download_upstream=download_upstream,
+            domains=domains,
+            database_id=getattr(args, "database_id", None),
+            database_version=getattr(args, "database_version", "2024-12-04"),
+            force=bool(getattr(args, "force", False)),
+        )
+        m = verified.manifest
+        print(f"Database built and verified: {m.database_id} ({m.domain_mode})")
+        print(f"  Manifest: {m.manifest_path}")
+        print(f"  Manifest SHA-256: {m.manifest_sha256}")
+        for dom_name, dom in m.domains.items():
+            print(
+                f"  Domain '{dom_name}': alignment_columns={dom.alignment_columns}, "
+                f"hmm_match_states={dom.hmm_match_states}, files={len(dom.all_files())}"
+            )
+        return 0
+    except Exception as e:
+        print(f"[ERROR] Database build failed: {e}", file=sys.stderr)
+        return 1
+
+
+def db_verify_command(args: argparse.Namespace) -> int:
+    """Verify every asset listed in db_manifest.json (presence, byte size, SHA-256)."""
+    from pgptracker.inference.db_builder import verify_external_database
+
+    try:
+        report = verify_external_database(Path(args.db_dir))
+        m = report.manifest
+        if report.ok:
+            print(
+                f"Database verified OK: {m.database_id} ({m.domain_mode}, "
+                f"{len(report.verified_files_sha256)} files)"
+            )
+            print(f"  Manifest: {m.manifest_path}")
+            print(f"  Manifest SHA-256: {m.manifest_sha256}")
+            return 0
+        print(
+            f"[ERROR] Database verification failed for {m.manifest_path} "
+            f"({len(report.issues)} mismatch(es)):",
+            file=sys.stderr,
+        )
+        for issue in report.issues:
+            print(
+                f"  - {issue.asset_key} ({issue.path}): {issue.reason}",
+                file=sys.stderr,
+            )
+        return 1
+    except Exception as e:
+        print(f"[ERROR] Database verification failed: {e}", file=sys.stderr)
+        return 1
+
+
 def infer_command(args: argparse.Namespace) -> int:
     """Run pluggable functional inference backend (default: phylo16s_epang_pic)."""
     from pgptracker.inference import InferenceRequest, get_backend
@@ -106,6 +170,7 @@ def infer_command(args: argparse.Namespace) -> int:
             feature_table_path=Path(args.feature_table) if getattr(args, "feature_table", None) else None,
             output_dir=output_dir,
             db_dir=Path(args.db_dir) if getattr(args, "db_dir", None) else None,
+            domain_mode=getattr(args, "domain_mode", None),
             threads=threads,
             ram_budget_gb=getattr(args, "ram_budget_gb", None),
             tmp_dir=Path(args.tmp_dir) if getattr(args, "tmp_dir", None) else None,
@@ -380,6 +445,76 @@ def fetch_command(args: argparse.Namespace) -> int:
 parent_parser = argparse.ArgumentParser(add_help=False)
 parent_parser.add_argument('--profile', choices=['production', 'debug', 'minimal'], nargs='?', const='production', default=None)
 
+def register_db_command(subparsers):
+    p = subparsers.add_parser(
+        "db",
+        parents=[parent_parser],
+        help="Build and verify external 16S reference databases (outside repo/wheel)",
+    )
+    db_sub = p.add_subparsers(dest="db_action", required=True)
+
+    p_build = db_sub.add_parser(
+        "build",
+        parents=[parent_parser],
+        help="Stage external reference assets and generate verified db_manifest.json",
+    )
+    p_build.add_argument(
+        "--out-dir",
+        required=True,
+        help="Destination directory for external database assets and db_manifest.json",
+    )
+    source_grp = p_build.add_mutually_exclusive_group(required=True)
+    source_grp.add_argument(
+        "--from-dir",
+        default=None,
+        help="User-provided local directory containing reference files (read-only copy)",
+    )
+    source_grp.add_argument(
+        "--download-manifest",
+        "--download-upstream",
+        dest="download_manifest",
+        action="store_true",
+        default=False,
+        help="Download verified public upstream reference assets over HTTPS at runtime",
+    )
+    p_build.add_argument(
+        "--domains",
+        nargs="+",
+        choices=["bacteria", "archaea"],
+        default=None,
+        help="Domains to include (default: auto-detect for --from-dir; bacteria archaea for download)",
+    )
+    p_build.add_argument(
+        "--database-id",
+        default=None,
+        help="Optional database_id recorded in db_manifest.json",
+    )
+    p_build.add_argument(
+        "--database-version",
+        default="2024-12-04",
+        help="Database version string recorded in db_manifest.json (default: 2024-12-04)",
+    )
+    p_build.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Overwrite an existing db_manifest.json in --out-dir",
+    )
+    p_build.set_defaults(func=db_build_command)
+
+    p_verify = db_sub.add_parser(
+        "verify",
+        parents=[parent_parser],
+        help="Verify presence, byte size, and SHA-256 digest of every database asset",
+    )
+    p_verify.add_argument(
+        "--db-dir",
+        required=True,
+        help="External database directory containing db_manifest.json",
+    )
+    p_verify.set_defaults(func=db_verify_command)
+
+
 def register_export_command(subparsers):
     p = subparsers.add_parser("export", parents=[parent_parser], help="Export QZA to FNA/BIOM")
     p.add_argument("--rep-seqs", required=True)
@@ -472,6 +607,15 @@ def register_infer_command(subparsers):
         "--db-dir",
         default=None,
         help="External database directory containing db_manifest.json (defaults to $PGPTRACKER_DB_DIR)",
+    )
+    p.add_argument(
+        "--domain-mode",
+        default=None,
+        choices=["dual_bac_arc", "single_bacteria"],
+        help=(
+            "Reference domain mode (default: dual_bac_arc when archaea is present in "
+            "db_manifest.json, else single_bacteria)"
+        ),
     )
     p.add_argument(
         "--ram-budget-gb",

@@ -295,6 +295,7 @@ def plan_resources(
     epa_chunk_size: int,
     hsp_chunk_size: int,
     active_columns: Optional[int] = None,
+    domain_specs: Optional[Iterable[DomainMemorySpec]] = None,
     ram_budget_gb: Optional[float] = None,
     available_ram_gb: Optional[float] = None,
 ) -> ResourcePlan:
@@ -339,15 +340,28 @@ def plan_resources(
         logger.warning(msg)
         budget_gb = round(avail_gb * DEFAULT_RAM_BUDGET_FRACTION, 3)
 
-    est_gb = estimate_peak_memory_gb(
-        n_ref_tips=n_ref_tips,
-        alignment_columns=alignment_columns,
-        n_queries=n_queries,
-        epa_chunk_size=cur_epa_chunk,
-        hsp_chunk_size=cur_hsp_chunk,
-        threads=cur_threads,
-        active_columns=active_columns,
-    )
+    spec_list = list(domain_specs) if domain_specs is not None else None
+
+    def _estimate(epa_c: int, hsp_c: int, th: int) -> float:
+        if spec_list:
+            return estimate_multi_domain_peak_memory_gb(
+                spec_list,
+                default_n_queries=n_queries,
+                epa_chunk_size=epa_c,
+                hsp_chunk_size=hsp_c,
+                threads=th,
+            )
+        return estimate_peak_memory_gb(
+            n_ref_tips=n_ref_tips,
+            alignment_columns=alignment_columns,
+            n_queries=n_queries,
+            epa_chunk_size=epa_c,
+            hsp_chunk_size=hsp_c,
+            threads=th,
+            active_columns=active_columns,
+        )
+
+    est_gb = _estimate(cur_epa_chunk, cur_hsp_chunk, cur_threads)
 
     # Auto-downscale epa_chunk_size -> hsp_chunk_size -> threads down to minimums
     while est_gb > budget_gb:
@@ -371,15 +385,7 @@ def plan_resources(
         if not changed:
             break
 
-        est_gb = estimate_peak_memory_gb(
-            n_ref_tips=n_ref_tips,
-            alignment_columns=alignment_columns,
-            n_queries=n_queries,
-            epa_chunk_size=cur_epa_chunk,
-            hsp_chunk_size=cur_hsp_chunk,
-            threads=cur_threads,
-            active_columns=active_columns,
-        )
+        est_gb = _estimate(cur_epa_chunk, cur_hsp_chunk, cur_threads)
 
     if (
         cur_threads != threads

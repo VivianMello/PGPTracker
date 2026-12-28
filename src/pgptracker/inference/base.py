@@ -51,6 +51,7 @@ class InferenceRequest:
     min_edge_length: float = 1e-5
     filter_acc_lwr: float = 0.99
     filter_max: int = 100
+    domain_mode: Optional[str] = None
     conda_env: Optional[str] = None
     extra_params: Dict[str, Any] = field(default_factory=dict)
     schema_version: str = CONTRACT_SCHEMA_VERSION
@@ -76,6 +77,14 @@ class InferenceRequest:
             raise ValueError(f"hsp_chunk_size must be >= 1, got {self.hsp_chunk_size}")
         if self.min_edge_length <= 0.0:
             raise ValueError(f"min_edge_length must be > 0, got {self.min_edge_length}")
+        if self.domain_mode is not None and self.domain_mode not in (
+            "dual_bac_arc",
+            "single_bacteria",
+        ):
+            raise ValueError(
+                f"domain_mode must be 'dual_bac_arc', 'single_bacteria', or None; "
+                f"got {self.domain_mode!r}"
+            )
 
 
 @dataclass

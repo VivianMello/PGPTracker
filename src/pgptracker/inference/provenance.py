@@ -69,6 +69,10 @@ def build_provenance(
     peak_tmp_disk_mb: float,
     swap_used_delta_mb: float,
     warnings: Optional[List[str]] = None,
+    domain_mode: Optional[str] = None,
+    n_bacteria_assigned: Optional[int] = None,
+    n_archaea_assigned: Optional[int] = None,
+    n_unassigned: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Assemble the canonical ``provenance.json`` dictionary."""
     rep_sha = compute_file_sha256(rep_seqs_path) if rep_seqs_path.is_file() else ""
@@ -77,6 +81,23 @@ def build_provenance(
         if feature_table_path is not None and feature_table_path.is_file()
         else None
     )
+
+    inputs_section: Dict[str, Any] = {
+        "rep_seqs_sha256": rep_sha,
+        "feature_table_sha256": table_sha,
+        "n_input_asvs": int(n_input_asvs),
+        "n_aligned_kept": int(n_aligned_kept),
+        "n_poor_align_excluded": int(n_poor_align_excluded),
+        "n_nsti_excluded": int(n_nsti_excluded),
+    }
+    if domain_mode is not None:
+        inputs_section["domain_mode"] = str(domain_mode)
+    if n_bacteria_assigned is not None:
+        inputs_section["n_bacteria_assigned"] = int(n_bacteria_assigned)
+    if n_archaea_assigned is not None:
+        inputs_section["n_archaea_assigned"] = int(n_archaea_assigned)
+    if n_unassigned is not None:
+        inputs_section["n_unassigned"] = int(n_unassigned)
 
     return {
         "schema_version": PROVENANCE_SCHEMA_VERSION,
@@ -95,14 +116,7 @@ def build_provenance(
             "verified_files_sha256": dict(sorted(verified_files_sha256.items())),
         },
         "parameters": dict(parameters),
-        "inputs": {
-            "rep_seqs_sha256": rep_sha,
-            "feature_table_sha256": table_sha,
-            "n_input_asvs": int(n_input_asvs),
-            "n_aligned_kept": int(n_aligned_kept),
-            "n_poor_align_excluded": int(n_poor_align_excluded),
-            "n_nsti_excluded": int(n_nsti_excluded),
-        },
+        "inputs": inputs_section,
         "runtime_telemetry": {
             "wall_seconds_total": round(float(wall_seconds_total), 4),
             "wall_seconds_by_step": {

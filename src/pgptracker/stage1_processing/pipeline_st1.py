@@ -41,6 +41,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     inference_backend_name = getattr(args, "inference_backend", "phylo16s_epang_pic") or "phylo16s_epang_pic"
     db_dir = getattr(args, "db_dir", None)
+    domain_mode = getattr(args, "domain_mode", None)
     ram_budget_gb = getattr(args, "ram_budget_gb", None)
     tmp_dir = getattr(args, "tmp_dir", None)
     strict_tmp_disk = bool(getattr(args, "strict_tmp_disk", False))
@@ -108,6 +109,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 feature_table_path=exported['table'],
                 output_dir=inference_dir,
                 db_dir=Path(db_dir) if db_dir else None,
+                domain_mode=domain_mode,
                 threads=threads,
                 ram_budget_gb=ram_budget_gb,
                 tmp_dir=Path(tmp_dir) if tmp_dir else None,

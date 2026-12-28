@@ -507,6 +507,7 @@ def run_hmmalign_chunked(
     chunk_size: int = 2000,
     conda_env: Optional[str] = None,
     records: Optional[Sequence[Tuple[str, str]]] = None,
+    allow_empty: bool = False,
 ) -> AlignmentChunkResult:
     """
     Run chunked ``hmmalign --trim --dna --mapali`` via PATH-first execution,
@@ -655,7 +656,7 @@ def run_hmmalign_chunked(
             suffix,
         )
 
-    if not kept_ids:
+    if not kept_ids and not allow_empty:
         raise RuntimeError(
             f"All {n_input} input sequences aligned poorly to the reference HMM "
             f"(--min-align {min_align}). No sequences remain for phylogenetic placement."

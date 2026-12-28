@@ -41,6 +41,9 @@ class PlacementRecord:
     lwr: Optional[float]
     edge_num: Optional[int]
     domain: str
+    alt_domain_nsti: Optional[float] = None
+    bac_nsti: Optional[float] = None
+    arc_nsti: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -339,6 +342,7 @@ def parse_and_filter_jplace(
     jplace_out: Path,
     *,
     domain: str = "bacteria",
+    allow_empty: bool = False,
 ) -> List[PlacementRecord]:
     """
     Parse a ``.jplace`` file retaining deterministically 1 placement per ASV
@@ -347,6 +351,8 @@ def parse_and_filter_jplace(
     """
     tree_str, fields, metadata, version, selected = _iter_jplace_top_level(jplace_in)
     if not selected:
+        if allow_empty:
+            return []
         raise RuntimeError(
             f"epa-ng produced 0 placements in '{jplace_in}'; refusing to pass an empty "
             ".jplace file to gappa/HSP."
@@ -401,6 +407,8 @@ def parse_and_filter_jplace(
 def write_placement_summary(
     records: Sequence[PlacementRecord],
     output_path: Path,
+    *,
+    include_domain_nsti: bool = False,
 ) -> Path:
     """Write ``placement_summary.tsv`` sorted lexicographically by sequence ID."""
     output_path = Path(output_path)
@@ -408,11 +416,26 @@ def write_placement_summary(
     sorted_recs = sorted(records, key=lambda r: r.sequence)
 
     with open(output_path, "w", encoding="utf-8") as fh:
-        fh.write("sequence\tstatus\tlwr\tedge_num\tdomain\n")
+        if include_domain_nsti:
+            fh.write(
+                "sequence\tstatus\tlwr\tedge_num\tdomain\t"
+                "alt_domain_nsti\tbac_nsti\tarc_nsti\n"
+            )
+        else:
+            fh.write("sequence\tstatus\tlwr\tedge_num\tdomain\n")
         for r in sorted_recs:
             lwr_s = f"{r.lwr:.8g}" if r.lwr is not None else "NA"
             edge_s = str(r.edge_num) if r.edge_num is not None else "NA"
-            fh.write(f"{r.sequence}\t{r.status}\t{lwr_s}\t{edge_s}\t{r.domain}\n")
+            if include_domain_nsti:
+                alt_s = f"{r.alt_domain_nsti:.8g}" if r.alt_domain_nsti is not None else "NA"
+                bac_s = f"{r.bac_nsti:.8g}" if r.bac_nsti is not None else "NA"
+                arc_s = f"{r.arc_nsti:.8g}" if r.arc_nsti is not None else "NA"
+                fh.write(
+                    f"{r.sequence}\t{r.status}\t{lwr_s}\t{edge_s}\t{r.domain}\t"
+                    f"{alt_s}\t{bac_s}\t{arc_s}\n"
+                )
+            else:
+                fh.write(f"{r.sequence}\t{r.status}\t{lwr_s}\t{edge_s}\t{r.domain}\n")
 
     return output_path
 
@@ -522,6 +545,7 @@ def run_epa_ng_and_graft(
     filter_acc_lwr: float = 0.99,
     filter_max: int = 100,
     conda_env: Optional[str] = None,
+    allow_empty: bool = False,
 ) -> PlacementOutput:
     """
     Execute ``epa-ng`` placement (using exact active-column slicing with
@@ -598,47 +622,49 @@ def run_epa_ng_and_graft(
             raw_jplace,
             parsed_jplace,
             domain=domain,
+            allow_empty=allow_empty,
         )
         peak_tmp_mb = max(peak_tmp_mb, get_dir_size_mb(work_dir))
         # Remove raw multi-placement jplace immediately to reclaim disk
         raw_jplace.unlink(missing_ok=True)
 
-        t1 = time.perf_counter()
-        gappa_cmd = [
-            "gappa",
-            "examine",
-            "graft",
-            "--jplace-path",
-            str(parsed_jplace),
-            "--fully-resolve",
-            "--out-dir",
-            str(gappa_dir),
-            "--allow-file-overwriting",
-        ]
-        try:
-            run_tool_command(
-                gappa_cmd,
-                capture_output=True,
-                check=True,
-                conda_env=conda_env,
-                tmp_dir=tmp_dir,
-            )
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(format_subprocess_error("gappa examine graft", exc)) from exc
-        gappa_seconds = time.perf_counter() - t1
-        peak_tmp_mb = max(peak_tmp_mb, get_dir_size_mb(work_dir))
-
-        grafted_newick = gappa_dir / "epa_result_parsed.newick"
-        if not grafted_newick.is_file():
-            # Fallback: find any .newick produced in gappa_dir
-            candidates = sorted(gappa_dir.glob("*.newick"))
-            if not candidates:
-                raise RuntimeError(
-                    f"gappa examine graft did not produce a .newick tree in {gappa_dir}"
+        if placed_records:
+            t1 = time.perf_counter()
+            gappa_cmd = [
+                "gappa",
+                "examine",
+                "graft",
+                "--jplace-path",
+                str(parsed_jplace),
+                "--fully-resolve",
+                "--out-dir",
+                str(gappa_dir),
+                "--allow-file-overwriting",
+            ]
+            try:
+                run_tool_command(
+                    gappa_cmd,
+                    capture_output=True,
+                    check=True,
+                    conda_env=conda_env,
+                    tmp_dir=tmp_dir,
                 )
-            grafted_newick = candidates[0]
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(format_subprocess_error("gappa examine graft", exc)) from exc
+            gappa_seconds = time.perf_counter() - t1
+            peak_tmp_mb = max(peak_tmp_mb, get_dir_size_mb(work_dir))
 
-        shutil.move(str(grafted_newick), str(output_tree))
+            grafted_newick = gappa_dir / "epa_result_parsed.newick"
+            if not grafted_newick.is_file():
+                # Fallback: find any .newick produced in gappa_dir
+                candidates = sorted(gappa_dir.glob("*.newick"))
+                if not candidates:
+                    raise RuntimeError(
+                        f"gappa examine graft did not produce a .newick tree in {gappa_dir}"
+                    )
+                grafted_newick = candidates[0]
+
+            shutil.move(str(grafted_newick), str(output_tree))
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
