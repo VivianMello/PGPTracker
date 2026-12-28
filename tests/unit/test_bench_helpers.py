@@ -73,3 +73,46 @@ def test_check_mass_conservation_pass_and_fail(tmp_path: Path):
     res_fail = check_mass_conservation(unstrat, strat_ku, tax_level="Family", tol=1e-6)
     assert res_fail["passed"] is False
     assert res_fail["max_abs_error"] == pytest.approx(6.0)
+
+
+def test_validate_orthogonal_correlations_and_transforms(tmp_path: Path):
+    from scripts.bench.validate_orthogonal import benjamini_hochberg, compare_orthogonal
+
+    pred_tsv = tmp_path / "pred_ko.tsv"
+    ref_tsv = tmp_path / "ref_qpcr.tsv"
+
+    pl.DataFrame({
+        "function": ["ko:K02588", "ko:K01083", "ko:K99999"],
+        "S1": [10.0, 100.0, 10.0],
+        "S2": [20.0, 80.0, 10.0],
+        "S3": [30.0, 60.0, 10.0],
+        "S4": [40.0, 40.0, 10.0],
+        "S5": [50.0, 20.0, 10.0],
+        "S_ONLY_PRED": [99.0, 99.0, 99.0],
+    }).write_csv(pred_tsv, separator="\t")
+
+    pl.DataFrame({
+        "#SampleID": ["S1", "S2", "S3", "S4", "S5", "S_ONLY_REF"],
+        "ko:K02588": [1.0, 2.0, 4.0, 8.0, 20.0, 9.0],
+        "ko:K01083": [10.0, 20.0, 35.0, 60.0, 100.0, 9.0],
+        "ko:K99999": [5.0, 5.0, 5.0, 5.0, 5.0, 9.0],
+    }).write_csv(ref_tsv, separator="\t")
+
+    for xform in ("none", "log10", "clr"):
+        df_res = compare_orthogonal(pred_tsv, ref_tsv, transform=xform)
+        assert df_res.height == 3
+        row_pos = df_res.filter(pl.col("feature") == "ko:K02588")
+        row_neg = df_res.filter(pl.col("feature") == "ko:K01083")
+        assert row_pos["n"].item() == 5
+        assert row_pos["spearman_rho"].item() == pytest.approx(1.0)
+        assert row_pos["kendall_tau"].item() == pytest.approx(1.0)
+        assert row_neg["spearman_rho"].item() == pytest.approx(-1.0)
+        assert row_neg["kendall_tau"].item() == pytest.approx(-1.0)
+        assert 0.0 <= row_pos["spearman_q"].item() <= 1.0
+        assert 0.0 <= row_pos["kendall_q"].item() <= 1.0
+
+    qs = benjamini_hochberg([0.01, 0.04, 0.2, float("nan")])
+    assert qs[0] == pytest.approx(0.03)
+    assert qs[1] == pytest.approx(0.06)
+    assert qs[2] == pytest.approx(0.2)
+    assert qs[3] != qs[3]  # NaN preserved

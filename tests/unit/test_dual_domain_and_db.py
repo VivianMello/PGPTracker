@@ -518,3 +518,143 @@ def test_plan_resources_uses_largest_domain_sequentially():
         available_ram_gb=32.0,
     )
     assert plan_dual.estimated_peak_gb == pytest.approx(plan_single.estimated_peak_gb)
+
+
+def test_dual_bac_arc_100pct_archaea_creates_placed_tree(tmp_path: Path, monkeypatch):
+    """When 0 bacterial sequences pass alignment in dual_bac_arc, placed_seqs.tre is written from archaea."""
+    from pgptracker.inference import backend_phylo16s
+
+    src = _create_raw_source_tree(tmp_path / "src_dual_arc", include_archaea=True)
+    db_dir = tmp_path / "db_dual_arc"
+    build_external_database(out_dir=db_dir, from_dir=src)
+
+    rep_seqs = tmp_path / "rep_arc.fna"
+    rep_seqs.write_text(">Q1\nTGCAT\n>Q2\nTGCAA\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        backend_phylo16s,
+        "_detect_tool_version",
+        lambda binary, v_args, **kw: {"path": f"/bin/{binary}", "version": "1.0", "mode": "path_first"},
+    )
+
+    def _fake_hmmalign(*, ref_msa, output_aligned_fasta, alignment_columns, allow_empty=False, **kw):
+        if "bac_ref" in str(ref_msa):
+            output_aligned_fasta.write_text("", encoding="utf-8")
+            return AlignmentChunkResult(
+                aligned_query_fasta=output_aligned_fasta,
+                n_input_asvs=2,
+                n_aligned_kept=0,
+                n_poor_align_excluded=2,
+                kept_ids=(),
+                poor_align_ids=("Q1", "Q2"),
+                alignment_columns=alignment_columns,
+                hmm_match_states=5,
+                peak_tmp_disk_mb=0.1,
+            )
+        output_aligned_fasta.write_text(">Q1\nTGCAT\n>Q2\nTGCAA\n", encoding="utf-8")
+        return AlignmentChunkResult(
+            aligned_query_fasta=output_aligned_fasta,
+            n_input_asvs=2,
+            n_aligned_kept=2,
+            n_poor_align_excluded=0,
+            kept_ids=("Q1", "Q2"),
+            poor_align_ids=(),
+            alignment_columns=alignment_columns,
+            hmm_match_states=4,
+            peak_tmp_disk_mb=0.1,
+        )
+
+    def _fake_epa(*, output_tree, placement_summary_path, domain, **kw):
+        assert domain == "archaea"
+        output_tree.write_text("((A1:0.1,Q1:0.02):0.05,(A2:0.2,Q2:0.03):0.05);\n", encoding="utf-8")
+        recs = (
+            PlacementRecord("Q1", "placed", 0.99, 1, "archaea"),
+            PlacementRecord("Q2", "placed", 0.98, 2, "archaea"),
+        )
+        return PlacementOutput(
+            placed_tree_path=output_tree,
+            placement_summary_path=placement_summary_path,
+            records=recs,
+            n_placed=2,
+            n_unmatched=0,
+            epa_seconds=0.01,
+            gappa_seconds=0.01,
+            peak_tmp_disk_mb=0.1,
+        )
+
+    monkeypatch.setattr(backend_phylo16s, "run_hmmalign_chunked", _fake_hmmalign)
+    monkeypatch.setattr(backend_phylo16s, "run_epa_ng_and_graft", _fake_epa)
+
+    out_dir = tmp_path / "inf_arc_only"
+    res = Phylo16SEpaNgPicBackend().run(
+        InferenceRequest(
+            rep_seqs_path=rep_seqs,
+            output_dir=out_dir,
+            db_dir=db_dir,
+            tmp_dir=tmp_path / "tmp_arc",
+            domain_mode="dual_bac_arc",
+        )
+    )
+    assert res.metrics["n_bacteria_assigned"] == 0
+    assert res.metrics["n_archaea_assigned"] == 2
+    assert res.placed_tree_path.is_file()
+    assert "A1:" in res.placed_tree_path.read_text(encoding="utf-8")
+    assert not (out_dir / "placed_seqs_archaea.tre").exists()
+
+
+def test_download_file_verified_retries_and_cleans_partial_on_mismatch(tmp_path: Path, monkeypatch):
+    import http.client
+    import io
+    import urllib.error
+    from pgptracker.inference import db_builder
+
+    payload = b"hello world"
+    spec = UpstreamAssetSpec(
+        domain="archaea",
+        key="ref_model",
+        upstream_rel_path="archaea/arc_ref/arc_ref.model",
+        staged_rel_path="archaea/arc_ref/arc_ref.model",
+        expected_bytes=len(payload),
+        expected_sha256=__import__("hashlib").sha256(payload).hexdigest(),
+    )
+
+    # 1. Two transient errors followed by success
+    calls = {"n": 0}
+
+    class _FakeResp(io.BytesIO):
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.close()
+
+    def _flaky_urlopen(req, timeout=120):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.URLError("transient reset")
+        if calls["n"] == 2:
+            raise http.client.IncompleteRead(b"partial")
+        return _FakeResp(payload)
+
+    monkeypatch.setattr(db_builder.urllib.request, "urlopen", _flaky_urlopen)
+    monkeypatch.setattr(db_builder.time, "sleep", lambda _s: None)
+
+    dst = tmp_path / "asset.model"
+    db_builder._download_file_verified(spec, dst, max_attempts=3, backoff_seconds=0.0)
+    assert calls["n"] == 3
+    assert dst.read_bytes() == payload
+    assert not dst.with_suffix(dst.suffix + ".part").exists()
+
+    # 2. Checksum mismatch removes partial file and raises immediately without retry
+    bad_calls = {"n": 0}
+    def _bad_sha_urlopen(req, timeout=120):
+        bad_calls["n"] += 1
+        return _FakeResp(b"WRONG_BYTES")
+
+    monkeypatch.setattr(db_builder.urllib.request, "urlopen", _bad_sha_urlopen)
+    bad_dst = tmp_path / "bad.model"
+    with pytest.raises(ManifestVerificationError, match="SHA-256 mismatch"):
+        db_builder._download_file_verified(spec, bad_dst, max_attempts=3, backoff_seconds=0.0)
+    assert bad_calls["n"] == 1
+    assert not bad_dst.exists()
+    assert not bad_dst.with_suffix(bad_dst.suffix + ".part").exists()

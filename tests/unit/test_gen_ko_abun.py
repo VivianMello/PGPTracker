@@ -382,3 +382,45 @@ def test_compute_unstrat_ko_df_chunked_matches_dense_and_non_finite_semantics():
     assert math.isnan(k4["S1"].item())
     assert math.isnan(k4["S2"].item())
     assert k4["S_zero"].item() == pytest.approx(0.0)
+
+
+def test_run_metagenome_pipeline_parses_literal_na_in_ko_predicted(tmp_path):
+    """Literal 'NA' strings in KO_predicted.tsv(.gz) parse safely without crashing."""
+    import math
+
+    table_path = tmp_path / "table.tsv"
+    marker_path = tmp_path / "marker.tsv.gz"
+    ko_path = tmp_path / "ko.tsv.gz"
+    out_dir = tmp_path / "out_na"
+
+    table_path.write_text("ASV_ID\tS1\tS2\nASV1\t10\t20\nASV2\t5\t0\n", encoding="utf-8")
+    with gzip.open(marker_path, "wt", encoding="utf-8") as fh:
+        fh.write("sequence\tmetadata_NSTI\t16S_rRNA_Count\n")
+        fh.write("ASV1\t0.1\t1\n")
+        fh.write("ASV2\t0.2\t1\n")
+    with gzip.open(ko_path, "wt", encoding="utf-8") as fh:
+        fh.write("sequence\tko:K00001\tko:K00002\n")
+        fh.write("ASV1\t1.0\tNA\n")
+        fh.write("ASV2\t2.0\t3.0\n")
+
+    res = run_metagenome_pipeline(
+        table_path=table_path,
+        marker_path=marker_path,
+        ko_predicted_path=ko_path,
+        output_dir=out_dir,
+        max_nsti=1.7,
+    )
+    df_u = pl.read_csv(res["pred_metagenome_unstrat"], separator="\t").sort("function")
+    assert df_u.filter(pl.col("function") == "ko:K00001")["S1"].item() == pytest.approx(20.0)
+    assert math.isnan(df_u.filter(pl.col("function") == "ko:K00002")["S1"].item())
+
+    # strict_finite=True rejects non-finite propagation from literal NA
+    with pytest.raises(ValueError, match="Non-finite"):
+        run_metagenome_pipeline(
+            table_path=table_path,
+            marker_path=marker_path,
+            ko_predicted_path=ko_path,
+            output_dir=tmp_path / "out_na_strict",
+            max_nsti=1.7,
+            strict_finite=True,
+        )

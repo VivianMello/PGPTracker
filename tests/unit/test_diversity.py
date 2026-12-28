@@ -237,3 +237,25 @@ class TestDiversity:
         # Verify exact algebraic identity with pseudo-F: R^2 = F*(G-1) / (F*(G-1) + (N-G))
         f_stat = res["test_statistic"]
         assert res["r_squared"] == pytest.approx(f_stat / (f_stat + 2.0), abs=1e-12)
+
+    def test_permanova_deterministic_seed(self):
+        """Verifies permanova_test passes seed deterministically and records it."""
+        from skbio.stats.distance import DistanceMatrix
+
+        dmat = np.array([
+            [0.0, 1.0, 2.5, 3.0, 1.8, 2.2],
+            [1.0, 0.0, 2.1, 2.7, 1.5, 2.0],
+            [2.5, 2.1, 0.0, 0.9, 1.4, 1.1],
+            [3.0, 2.7, 0.9, 0.0, 1.9, 1.3],
+            [1.8, 1.5, 1.4, 1.9, 0.0, 0.8],
+            [2.2, 2.0, 1.1, 1.3, 0.8, 0.0],
+        ])
+        ids = ["S1", "S2", "S3", "S4", "S5", "S6"]
+        dm = DistanceMatrix(dmat, ids=ids)
+        meta = pl.DataFrame({"Sample": ids, "Group": ["A", "A", "B", "B", "C", "C"]})
+
+        r1 = permanova_test(dm, meta, "Sample", "~Group", seed=42)
+        r2 = permanova_test(dm, meta, "Sample", "~Group", seed=42)
+        assert r1["seed"] == 42
+        assert r1["p_value"] == r2["p_value"]
+        assert r1["test_statistic"] == r2["test_statistic"]

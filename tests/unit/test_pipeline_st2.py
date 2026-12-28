@@ -549,3 +549,74 @@ def test_stage2_v16_upgrades_heatmap_title_permanova_effect_size_cv_rclr_and_dep
     assert (out_dir / "multiqc" / "pgptracker_diff_abundance_mqc.tsv").exists()
 
 
+def test_stage2_min_group_size_2_drops_singletons_upfront(tmp_path, capsys, monkeypatch):
+    """--min-group-size 2 drops singleton classes before PERMANOVA/KW/RF/Boruta and logs them."""
+    import json
+    from pgptracker.cli.cli import create_parser
+    from pgptracker.stage2_analysis import clustering_ML
+
+    orig_rfc = clustering_ML.RandomForestClassifier
+    monkeypatch.setattr(
+        clustering_ML,
+        "RandomForestClassifier",
+        lambda *a, **kw: orig_rfc(*a, **{**kw, "n_estimators": 20}),
+    )
+
+    samples = [f"S{i:02d}" for i in range(1, 10)]
+    pl.DataFrame({
+        "Lv3": ["PGPT_1", "PGPT_2", "PGPT_3", "PGPT_4"],
+        "S01": [10.0, 20.0, 5.0, 2.0],
+        "S02": [11.0, 19.0, 6.0, 3.0],
+        "S03": [12.0, 18.0, 5.5, 2.5],
+        "S04": [9.5, 21.0, 4.5, 1.5],
+        "S05": [2.0, 5.0, 20.0, 15.0],
+        "S06": [3.0, 6.0, 19.0, 14.0],
+        "S07": [2.5, 5.5, 21.0, 16.0],
+        "S08": [1.5, 4.5, 18.0, 15.5],
+        "S09": [50.0, 1.0, 1.0, 1.0],
+    }).write_csv(tmp_path / "tbl.tsv", separator="\t")
+
+    pl.DataFrame({
+        "#SampleID": samples,
+        "Group": ["A", "A", "A", "A", "B", "B", "B", "B", "SingletonC"],
+    }).write_csv(tmp_path / "meta.tsv", separator="\t")
+
+    parser = create_parser()
+    out_dir = tmp_path / "out_min_grp"
+    args = parser.parse_args([
+        "analysis",
+        "-i", str(tmp_path / "tbl.tsv"),
+        "-m", str(tmp_path / "meta.tsv"),
+        "-o", str(out_dir),
+        "--group-col", "Group",
+        "--min-group-size", "2",
+        "--seed", "123",
+        "--boruta-max-iter", "10",
+        "--n-jobs", "1",
+        "--tsne-perplexity", "2.0",
+        "--plot-formats", "png",
+        "--no-report",
+        "-v",
+    ])
+    args.target_col = args.group_col
+
+    run_stage2_pipeline(args)
+
+    captured = capsys.readouterr()
+    assert "SingletonC" in captured.err
+    assert "Dropping group(s)" in captured.err
+
+    # Dropped singleton sample must be absent from PCA scores and PERMANOVA records seed=123
+    df_pca = pl.read_csv(out_dir / "diversity" / "pca_scores.tsv", separator="\t")
+    assert "S09" not in df_pca["Sample"].to_list()
+    assert df_pca.height == 8
+
+    perm_txt = (out_dir / "diversity" / "permanova_results.txt").read_text(encoding="utf-8")
+    assert "'seed': 123" in perm_txt
+
+    ml_meta = json.loads((out_dir / "machine_learning" / "ml_run_metadata.json").read_text(encoding="utf-8"))
+    assert ml_meta["min_group_size"] == 2
+    assert ml_meta["dropped_groups_prefilter"] == {"SingletonC": 1}
+    assert ml_meta["singleton_classes_detected"] == {}
+
+
