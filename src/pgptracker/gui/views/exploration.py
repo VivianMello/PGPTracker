@@ -4,19 +4,78 @@ Data exploration view with interactive visualizations.
 
 import streamlit as st
 import plotly.express as px
+import plotly.graph_objects as go
+import plotly.io as pio
 import polars as pl
 import numpy as np
+
+from pgptracker.stage2_analysis.plot_funcs import OKABE_ITO_PALETTE
+
+PGPTRACKER_PLOTLY_TEMPLATE = "pgptracker_clean"
+PGPTRACKER_ACCENT_COLOR = OKABE_ITO_PALETTE[0]
+
+
+def register_pgptracker_plotly_template() -> str:
+    """Register a single Plotly template aligned with static Okabe-Ito figures."""
+    if PGPTRACKER_PLOTLY_TEMPLATE not in pio.templates:
+        pio.templates[PGPTRACKER_PLOTLY_TEMPLATE] = go.layout.Template(
+            layout=go.Layout(
+                colorway=list(OKABE_ITO_PALETTE),
+                font=dict(
+                    family="Arial, Helvetica, Liberation Sans, DejaVu Sans, sans-serif",
+                    size=12,
+                    color="#1A202C",
+                ),
+                title=dict(font=dict(size=14, color="#1A202C"), x=0.0, xanchor="left"),
+                paper_bgcolor="white",
+                plot_bgcolor="white",
+                xaxis=dict(
+                    showline=True,
+                    linecolor="#2D3748",
+                    linewidth=0.8,
+                    mirror=False,
+                    ticks="outside",
+                    tickcolor="#2D3748",
+                    showgrid=False,
+                    zeroline=False,
+                ),
+                yaxis=dict(
+                    showline=True,
+                    linecolor="#2D3748",
+                    linewidth=0.8,
+                    mirror=False,
+                    ticks="outside",
+                    tickcolor="#2D3748",
+                    showgrid=True,
+                    gridcolor="#E2E8F0",
+                    gridwidth=0.6,
+                    zeroline=False,
+                ),
+                legend=dict(
+                    bgcolor="rgba(255,255,255,0)",
+                    borderwidth=0,
+                    font=dict(size=11, color="#1A202C"),
+                ),
+                hoverlabel=dict(
+                    bgcolor="white",
+                    bordercolor=PGPTRACKER_ACCENT_COLOR,
+                    font=dict(color="#1A202C", size=11),
+                ),
+            )
+        )
+    return PGPTRACKER_PLOTLY_TEMPLATE
 
 
 def render():
     """Render the data exploration view."""
+    plotly_template = register_pgptracker_plotly_template()
 
     # Check if data is loaded
     if not st.session_state.get('data_loaded', False):
-        st.warning("⚠️ Please load data first in the 'Upload Data' tab.")
+        st.warning("Load data first in the 'Upload Data' tab.")
         return
 
-    st.markdown("## 🔍 Interactive Data Exploration")
+    st.markdown("## Data Exploration")
 
     # Get data from session state
     df_merged = st.session_state.df_merged
@@ -48,20 +107,20 @@ def render():
 
         # Safety check: ensure we have valid taxons and pgpts
         if not taxon_list or not pgpt_list:
-            st.error(f"⚠️ **Invalid WIDE-STRATIFIED format**: Expected 'Taxon|PGPT' columns but found {len(taxon_list)} unique Taxons and {len(pgpt_list)} unique PGPTs")
-            st.info("Check that your column names follow the pattern: `TaxonName|PGPT_Name` (e.g., `Bacteroidaceae|NITROGEN_FIXATION`)")
+            st.error(f"**Invalid WIDE-STRATIFIED format**: Expected 'Taxon|PGPT' columns but found {len(taxon_list)} unique Taxons and {len(pgpt_list)} unique PGPTs")
+            st.info("Check that column names follow the pattern: `TaxonName|PGPT_Name` (e.g., `Bacteroidaceae|NITROGEN_FIXATION`)")
             st.stop()
 
     # Show format info
     if format_type_normalized == "long":
-        st.info("📊 **LONG/STRATIFIED Format** detected - Using Abundance column for visualization")
+        st.caption("Format: LONG/STRATIFIED (Abundance column)")
     elif is_stratified:
-        st.info(f"📊 **WIDE-STRATIFIED Format** - {len(taxon_list)} unique Taxons × {len(pgpt_list)} unique PGPTs = {len(feature_cols)} features")
+        st.caption(f"Format: WIDE-STRATIFIED ({len(taxon_list)} Taxons x {len(pgpt_list)} PGPTs = {len(feature_cols)} features)")
     else:
-        st.info("📊 **WIDE Format** detected - Each column is a separate feature")
+        st.caption(f"Format: WIDE ({len(feature_cols)} features)")
 
     # Control panel
-    st.markdown("### 📊 Plot Controls")
+    st.markdown("### Plot Controls")
 
     col1, col2 = st.columns(2)
 
@@ -115,10 +174,10 @@ def render():
 
     # Visualization tabs
     viz_tab1, viz_tab2, viz_tab3, viz_tab4 = st.tabs([
-        "📦 Boxplot",
-        "📈 Scatter Plot",
-        "📋 Summary Table",
-        "📊 Statistical Tests"
+        "Boxplot",
+        "Scatter Plot",
+        "Summary Table",
+        "Statistical Tests",
     ])
 
     with viz_tab1:
@@ -145,7 +204,7 @@ def render():
                     title=f"Abundance Distribution by {group_col}"
                 )
             else:
-                st.error("⚠️ Could not find Abundance/Count/Value column in data")
+                st.error("Could not find Abundance/Count/Value column in data.")
                 fig = None
         else:
             # WIDE or WIDE-STRATIFIED format
@@ -175,7 +234,7 @@ def render():
                         )
                         agg_method = "SUM"
 
-                    st.caption(f"📊 Aggregating {len(matching_cols)} features using {agg_method}: {view_by} = {feature_col}")
+                    st.caption(f"Aggregating {len(matching_cols)} features using {agg_method}: {view_by} = {feature_col}")
 
                     # Create boxplot with aggregated values
                     fig = px.box(
@@ -187,7 +246,7 @@ def render():
                         title=f"Distribution of {feature_col} ({view_by}) by {group_col}"
                     )
                 else:
-                    st.error(f"⚠️ No features found for {view_by} = {feature_col}")
+                    st.error(f"No features found for {view_by} = {feature_col}")
                     fig = None
             else:
                 # Regular wide format
@@ -206,7 +265,7 @@ def render():
             fig.update_layout(
                 height=500,
                 showlegend=True,
-                template="plotly_white"
+                template=plotly_template
             )
             # High-resolution download config
             config = {
@@ -228,9 +287,7 @@ def render():
 
         if format_type_normalized == "long":
             # LONG FORMAT: Cross-Feature Analysis (Taxon vs PGPT)
-            # Allows plotting "Bacteroidaceae abundance" vs "NITROGEN_FIXATION abundance"
-            # where dots are SAMPLES
-            st.info("🔬 **LONG Format Mode**: Compare Taxon abundance vs PGPT abundance across samples")
+            st.caption("LONG format: compare Taxon abundance vs PGPT abundance across samples.")
 
             # Detect abundance column
             abundance_col = None
@@ -240,7 +297,7 @@ def render():
                     break
 
             if not abundance_col:
-                st.error("⚠️ Could not find abundance column")
+                st.error("Could not find abundance column.")
             else:
                 # Separate Taxon and PGPT columns
                 # Common taxonomy column names: Taxonomy, Taxon, Family, LV3, Genus, Species
@@ -262,7 +319,7 @@ def render():
                     pgpt_values = sorted(df_merged[pgpt_col].unique().to_list())
 
                     if not taxon_values or not pgpt_values:
-                        st.error("⚠️ **No entities found**: The feature columns appear to be empty")
+                        st.error("No entities found: feature columns appear to be empty.")
                         st.stop()
 
                     col_x, col_y, col_color = st.columns(3)
@@ -322,7 +379,7 @@ def render():
                         df_metadata_subset = df_merged.select(["Sample", scatter_color]).unique()
                         df_scatter = df_scatter.join(df_metadata_subset, on="Sample", how="left")
 
-                    st.caption(f"📊 X-axis: aggregating {n_taxon_rows} rows | Y-axis: aggregating {n_pgpt_rows} rows")
+                    st.caption(f"X-axis: aggregating {n_taxon_rows} rows | Y-axis: aggregating {n_pgpt_rows} rows")
 
                     # Create scatter plot
                     fig_scatter = px.scatter(
@@ -335,12 +392,12 @@ def render():
                         labels={"Taxon_Abundance": selected_taxon, "PGPT_Abundance": selected_pgpt}
                     )
 
-                    st.caption(f"📊 Showing {len(df_scatter)} samples")
+                    st.caption(f"Showing {len(df_scatter)} samples")
 
                 else:
                     # Fallback: Use old generic entity selection if can't separate Taxon/PGPT
-                    st.warning(f"⚠️ Could not detect separate Taxon and PGPT columns. Using generic entity selection.")
-                    st.info(f"Detected feature columns: {feature_cols}")
+                    st.warning("Could not detect separate Taxon and PGPT columns. Using generic entity selection.")
+                    st.caption(f"Detected feature columns: {feature_cols}")
 
                     # Get all unique values from all feature columns combined
                     all_entities = {}
@@ -353,7 +410,7 @@ def render():
                     entity_list = sorted(all_entities.keys())
 
                     if not entity_list:
-                        st.error("⚠️ **No entities found**: The feature columns appear to be empty")
+                        st.error("No entities found: feature columns appear to be empty.")
                         st.stop()
 
                     col_x, col_y, col_color = st.columns(3)
@@ -421,11 +478,11 @@ def render():
                         labels={"Value_X": entity_x, "Value_Y": entity_y}
                     )
 
-                    st.caption(f"📊 Showing {len(df_scatter)} samples")
+                    st.caption(f"Showing {len(df_scatter)} samples")
 
         elif is_stratified:
             # WIDE-STRATIFIED: Taxon vs PGPT scatter plot
-            st.info("🔬 **WIDE-STRATIFIED Mode**: Compare Taxon abundance vs PGPT abundance across samples")
+            st.caption("WIDE-STRATIFIED mode: compare Taxon abundance vs PGPT abundance across samples.")
 
             col_x, col_y, col_color = st.columns(3)
 
@@ -474,7 +531,7 @@ def render():
                     ]).select(["Sample", "Taxon_Abundance", "PGPT_Abundance"] + metadata_cols)
                     agg_method = "summing"
 
-                st.caption(f"📊 X-axis: {agg_method} {len(taxon_cols)} columns | Y-axis: {agg_method} {len(pgpt_cols)} columns")
+                st.caption(f"X-axis: {agg_method} {len(taxon_cols)} columns | Y-axis: {agg_method} {len(pgpt_cols)} columns")
 
                 # Create scatter plot
                 fig_scatter = px.scatter(
@@ -487,7 +544,7 @@ def render():
                     labels={"Taxon_Abundance": selected_taxon, "PGPT_Abundance": selected_pgpt}
                 )
             else:
-                st.error(f"⚠️ No features found for Taxon={selected_taxon} or PGPT={selected_pgpt}")
+                st.error(f"No features found for Taxon={selected_taxon} or PGPT={selected_pgpt}")
                 fig_scatter = None
 
         else:
@@ -528,10 +585,10 @@ def render():
 
         # Common styling and display
         if fig_scatter is not None:
-            fig_scatter.update_traces(marker=dict(size=10, opacity=0.7))
+            fig_scatter.update_traces(marker=dict(size=9, opacity=0.78))
             fig_scatter.update_layout(
                 height=500,
-                template="plotly_white"
+                template=plotly_template
             )
 
             # High-resolution download config
@@ -589,7 +646,7 @@ def render():
                     .sort(group_col)
                 )
             else:
-                st.error("⚠️ Could not find Abundance/Count/Value column in data")
+                st.error("Could not find Abundance/Count/Value column in data.")
                 summary = None
         elif is_stratified:
             # For wide-stratified format, use the aggregated abundance column from boxplot
@@ -621,7 +678,7 @@ def render():
                     .sort(group_col)
                 )
             else:
-                st.error(f"⚠️ No features found for {view_by} = {feature_col}")
+                st.error(f"No features found for {view_by} = {feature_col}")
                 summary = None
         else:
             # For regular wide format, compute stats on selected feature column
@@ -651,8 +708,8 @@ def render():
             )
 
     with viz_tab4:
-        st.markdown("### 📊 Statistical Hypothesis Tests")
-        st.markdown("Run inferential tests to compare groups (using functions from `stage2_analysis/statistics.py`)")
+        st.markdown("### Statistical Hypothesis Tests")
+        st.caption("Inferential group comparisons and continuous correlations using stage2_analysis/statistics.py.")
 
         # Only available for wide format with numeric features
         if format_type_normalized == "wide":
@@ -667,21 +724,19 @@ def render():
             if is_continuous:
                 from pgptracker.stage2_analysis.statistics import fdr_correction
 
-                st.warning(f"⚠️ **{group_col}** appears to be a CONTINUOUS variable ({num_groups} unique values: {min(unique_groups):.2f} - {max(unique_groups):.2f})")
-                st.info("💡 **Recommendation:** Continuous variables (pH, temperature, etc.) should use **Correlation Analysis**, not group comparisons.")
+                st.warning(f"{group_col} appears to be a continuous variable ({num_groups} unique values: {min(unique_groups):.2f} to {max(unique_groups):.2f}).")
+                st.caption("Use correlation analysis for continuous variables.")
 
-                # Offer correlation analysis instead
-                st.markdown("---")
-                st.markdown("#### 🔗 Correlation Analysis")
+                st.markdown("#### Correlation Analysis")
                 st.markdown(f"Compute correlations between **{group_col}** and all features")
 
                 corr_method = st.radio(
                     "Correlation method:",
-                    ["Spearman (rank-based, robust)", "Pearson (linear)"],
+                    ["Spearman (rank-based)", "Pearson (linear)"],
                     help="Spearman is recommended for non-normal distributions (microbiome data)"
                 )
 
-                if st.button("🧪 Run Correlation Analysis", type="primary"):
+                if st.button("Run Correlation Analysis", type="primary"):
                     with st.spinner("Computing correlations..."):
                         import scipy.stats as ss
 
@@ -726,7 +781,7 @@ def render():
                             pl.col("correlation").abs().alias("abs_correlation")
                         ])
 
-                        st.success(f"✅ Correlation analysis completed for {results.height} features!")
+                        st.success(f"Correlation analysis completed for {results.height} features.")
 
                         # Summary metrics
                         col1, col2, col3 = st.columns(3)
@@ -746,7 +801,7 @@ def render():
                         # Download button
                         csv_stats = results_sorted.write_csv()
                         st.download_button(
-                            label="📥 Download Correlation Results as CSV",
+                            label="Download Correlation Results (CSV)",
                             data=csv_stats,
                             file_name=f"correlation_{group_col}_{corr_method.split()[0]}.csv",
                             mime="text/csv"
@@ -755,7 +810,7 @@ def render():
                 # Don't show group comparison tests for continuous variables
                 test_options = []
             else:
-                st.info(f"🔢 Detected **{num_groups}** groups in **{group_col}**: {', '.join(map(str, unique_groups[:10]))}{' ...' if num_groups > 10 else ''}")
+                st.caption(f"Detected {num_groups} groups in {group_col}: {', '.join(map(str, unique_groups[:10]))}{' ...' if num_groups > 10 else ''}")
 
                 # Select test type
                 if num_groups >= 3:
@@ -763,13 +818,13 @@ def render():
                 elif num_groups == 2:
                     test_options = ["Mann-Whitney U-test (2 groups)"]
                 else:
-                    st.warning("⚠️ Need at least 2 groups to run statistical tests.")
+                    st.warning("Need at least 2 groups to run statistical tests.")
                     test_options = []
 
             if test_options:
                 selected_test = st.radio("Select test:", test_options)
 
-                if st.button("🧪 Run Statistical Test", type="primary"):
+                if st.button("Run Statistical Test", type="primary"):
                     with st.spinner("Running statistical analysis..."):
                         # Import statistical functions
                         from pgptracker.stage2_analysis.statistics import (
@@ -803,7 +858,7 @@ def render():
                                 (pl.col("q_value") < 0.05).alias("q_sig")
                             ])
 
-                            st.success(f"✅ Kruskal-Wallis test completed for {results.height} features!")
+                            st.success(f"Kruskal-Wallis test completed for {results.height} features.")
 
                         elif "Mann-Whitney" in selected_test:
                             # Select 2 groups to compare
@@ -835,14 +890,14 @@ def render():
                                     (pl.col("q_value") < 0.05).alias("q_sig")
                                 ])
 
-                                st.success(f"✅ Mann-Whitney U test completed: {group_1} vs {group_2}")
+                                st.success(f"Mann-Whitney U test completed: {group_1} vs {group_2}")
                             else:
-                                st.error("⚠️ Please select two different groups.")
+                                st.error("Select two different groups.")
                                 results = None
 
                         # Display results
                         if results is not None and results.height > 0:
-                            st.markdown("#### 📋 Results:")
+                            st.markdown("#### Results")
 
                             # Summary metrics
                             col1, col2, col3 = st.columns(3)
@@ -863,21 +918,19 @@ def render():
                             # Download button
                             csv_stats = results_sorted.write_csv()
                             st.download_button(
-                                label="📥 Download Results as CSV",
+                                label="Download Results (CSV)",
                                 data=csv_stats,
                                 file_name=f"statistical_tests_{group_col}_{selected_test.split()[0]}.csv",
                                 mime="text/csv"
                             )
         else:
-            st.info("ℹ️ Statistical tests are optimized for WIDE format data. "
-                   "Long format statistical testing coming soon!")
+            st.info("Statistical hypothesis tests require WIDE format tables.")
 
     # Side-by-Side Feature Comparison
     st.markdown("---")
-    st.markdown("## 🔬 Side-by-Side Feature Comparison")
-    st.markdown("Compare multiple features (PGPTs/Taxa) across groups simultaneously")
+    st.markdown("## Side-by-Side Feature Comparison")
 
-    with st.expander("⚖️ Compare Features", expanded=False):
+    with st.expander("Compare Features", expanded=False):
         # Let user select multiple features to compare
         if format_type_normalized == "wide":
             # For wide format, select multiple feature columns
@@ -918,7 +971,7 @@ def render():
                     fig_comp.update_layout(
                         height=400,
                         showlegend=False,
-                        template="plotly_white",
+                        template=plotly_template,
                         margin=dict(l=20, r=20, t=40, b=20)
                     )
                     config_comp = {
@@ -939,23 +992,21 @@ def render():
                         pl.col(feat).mean().alias("Mean"),
                         pl.col(feat).std().alias("Std")
                     ])
-                    st.caption(f"📊 Stats")
+                    st.caption("Summary Stats")
                     st.dataframe(mini_stats, height=150, width='content')
 
         else:
-            # For long format: comparison doesn't make as much sense since we plot abundances
-            st.info("ℹ️ Side-by-side comparison is optimized for WIDE format. "
-                   "In LONG format, use the main boxplot tab to compare different features by switching the selector.")
+            st.info("Side-by-side comparison requires WIDE format. In LONG format, switch features in the Boxplot tab.")
 
     # Full data table
     st.markdown("---")
-    st.markdown("### 📄 Full Data Table")
+    st.markdown("### Full Data Table")
 
     # Initialize with full data
     df_filtered = df_merged
 
     # Add filters
-    with st.expander("🔎 Filter Data"):
+    with st.expander("Filter Data"):
         filter_col = st.selectbox("Filter by column:", options=metadata_cols + feature_cols)
 
         if filter_col in metadata_cols:
@@ -982,7 +1033,7 @@ def render():
                 (pl.col(filter_col) <= range_val[1])
             )
 
-        st.info(f"Showing {len(df_filtered)} / {len(df_merged)} samples")
+        st.caption(f"Showing {len(df_filtered)} / {len(df_merged)} samples")
 
     # Display table
     st.dataframe(
@@ -994,7 +1045,7 @@ def render():
     # Download button (use Polars native CSV export)
     csv = df_filtered.write_csv()
     st.download_button(
-        label="💾 Download Filtered Data as CSV",
+        label="Download Filtered Data (CSV)",
         data=csv,
         file_name="pgptracker_filtered_data.csv",
         mime="text/csv",

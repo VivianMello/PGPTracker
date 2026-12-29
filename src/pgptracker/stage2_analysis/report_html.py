@@ -50,8 +50,8 @@ _ALPHA_PREFERRED_STEMS: Tuple[str, ...] = (
 
 _REPORT_CSS = """
   :root {
-    --bg: #f7f9fc; --card: #ffffff; --ink: #1b2430;
-    --muted: #5c6b7a; --accent: #1d6f5c; --border: #dfe6ee;
+    --bg: #f8fafc; --card: #ffffff; --ink: #1a202c;
+    --muted: #4a5568; --accent: #0072b2; --border: #e2e8f0;
   }
   * { box-sizing: border-box; }
   body {
@@ -90,7 +90,7 @@ _REPORT_CSS = """
     border-radius: 6px; overflow-x: auto; font-size: 0.84rem;
   }
   .fig-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; margin-top: 12px; }
-  .fig-card { margin: 0; border: 1px solid var(--border); border-radius: 6px; padding: 10px; background: #fff; }
+  .fig-card { margin: 0; padding: 6px; background: #fff; }
   .fig-card img { width: 100%; height: auto; display: block; }
   .fig-card figcaption { margin-top: 8px; font-size: 0.85rem; color: var(--muted); text-align: center; }
   footer { text-align: center; color: var(--muted); font-size: 0.82rem; margin-top: 24px; }
@@ -411,8 +411,8 @@ def generate_stage2_html_report(
 </head>
 <body>
 <header>
-  <h1>PGPTracker &mdash; Stage 2 Analysis Report</h1>
-  <p>Generated offline on {html.escape(generated_at)} &bull; Output directory: <code>{html.escape(str(output_dir))}</code></p>
+  <h1>PGPTracker: Stage 2 Analysis Report</h1>
+  <p>Generated offline on {html.escape(generated_at)} | Output directory: <code>{html.escape(str(output_dir))}</code></p>
 </header>
 
 <div class="kpi-grid">{kpi_html}</div>
@@ -441,7 +441,7 @@ def generate_stage2_html_report(
 
 {profiling_section}
 
-<footer>PGPTracker Stage 2 Offline Report &bull; Self-contained HTML (no external assets)</footer>
+<footer>PGPTracker Stage 2 Offline Report | Self-contained HTML (no external assets)</footer>
 </body>
 </html>
 """

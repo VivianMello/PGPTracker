@@ -97,30 +97,30 @@ def auto_load_from_directory(results_dir: Path):
 def render():
     """Render the upload/data loading view."""
 
-    st.markdown("## 📁 Data Loading")
+    st.markdown("## Data Loading")
 
     # Show auto-load status
     if st.session_state.get('results_dir'):
-        st.info(f"📂 Results directory: `{st.session_state.results_dir}`")
+        st.info(f"Results directory: `{st.session_state.results_dir}`")
 
         # Display auto-load status messages
         auto_status = st.session_state.get('auto_load_status')
         if auto_status == "success":
-            st.success(f"✅ Auto-loaded data from results directory")
+            st.success("Auto-loaded data from results directory.")
         elif auto_status == "files_not_found":
-            st.warning("⚠️ Expected files (clr_wide_N_D.tsv, metadata.tsv) not found in results directory")
+            st.warning("Expected files (clr_wide_N_D.tsv, metadata.tsv) not found in results directory.")
         elif auto_status and auto_status.startswith("error:"):
-            st.error(f"❌ {auto_status}")
+            st.error(auto_status)
         elif auto_status == "needs_manual_selection":
-            st.info("ℹ️ Sample ID column could not be auto-detected. Please select manually below.")
+            st.info("Sample ID column could not be auto-detected. Select it manually below.")
 
     # Check if data already loaded
     if st.session_state.get('data_loaded', False):
-        st.success("✅ Data successfully loaded!")
+        st.success("Data loaded.")
 
         # Show format type
         format_type = st.session_state.get('format_type', 'wide')
-        st.info(f"📊 Data format detected: **{format_type.upper()}**")
+        st.caption(f"Detected table format: {format_type.upper()}")
 
         # Show summary
         col1, col2, col3, col4 = st.columns(4)
@@ -134,7 +134,7 @@ def render():
             st.metric("Format", format_type.upper())
 
         # Show preview (Streamlit supports Polars DataFrames directly)
-        st.markdown("### 👀 Data Preview")
+        st.markdown("### Data Preview")
         st.dataframe(
             st.session_state.df_merged.head(10),
             width='stretch',
@@ -142,7 +142,7 @@ def render():
         )
 
         # Option to reset
-        if st.button("🗑️ Clear Data & Load Different Files", type="secondary"):
+        if st.button("Clear Data and Load Different Files", type="secondary"):
             # Clear all data from session state
             for key in ['data_loaded', 'df_merged', 'metadata_cols', 'feature_cols',
                        'format_type', 'n_samples', 'n_features', 'n_metadata_cols',
@@ -153,7 +153,7 @@ def render():
 
     else:
         # Manual upload interface
-        st.markdown("### 📤 Manual Upload")
+        st.markdown("### Manual Upload")
 
         col1, col2 = st.columns(2)
 
@@ -186,7 +186,7 @@ def render():
 
                     # Detect format (using filename for better accuracy)
                     format_type = utils.detect_table_format(df_clr, filename=clr_file.name)
-                    st.info(f"📊 Detected format: **{format_type.upper()}** (from: {clr_file.name})")
+                    st.caption(f"Detected format: {format_type.upper()} ({clr_file.name})")
 
                     # Let user select sample column
                     st.markdown("#### 3. Select Sample ID Column")
@@ -199,7 +199,7 @@ def render():
                         index=default_index
                     )
 
-                    if st.button("✅ Load Data", type="primary"):
+                    if st.button("Load Data", type="primary"):
                         # Merge data
                         df_merged, metadata_cols, feature_cols, format_type, is_clr = utils.merge_data(
                             df_clr, df_metadata, metadata_sample_col, clr_filename=clr_file.name
@@ -218,7 +218,7 @@ def render():
 
                         # Show data type detection result
                         data_type = "CLR-transformed" if is_clr else "Raw counts"
-                        st.success(f"✅ Data loaded successfully! Detected: **{data_type}**")
+                        st.success(f"Data loaded. Scale detected: {data_type}.")
                         st.rerun()
 
                 except Exception as e:

@@ -9,11 +9,23 @@ import warnings
 from pathlib import Path
 
 import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 import pytest
 from PIL import Image
 
+from pgptracker.stage2_analysis.plot_funcs import (
+    DEFAULT_PLOT_FORMATS,
+    JOURNAL_PRESETS,
+    OKABE_ITO_PALETTE,
+    export_figure,
+    journal_figsize,
+    journal_rcparams,
+    label_points_no_overlap,
+    panel_label,
+    publication_style,
+)
 from pgptracker.stage2_analysis.plot_labels import (
     deduplicate_labels,
     format_feature_label,
@@ -22,6 +34,7 @@ from pgptracker.stage2_analysis.plot_labels import (
     format_taxon_name,
     split_stratified_feature,
 )
+from pgptracker.stage2_analysis.report_html import generate_stage2_html_report
 from pgptracker.stage2_analysis.visualizations import (
     plot_alpha_diversity,
     plot_boruta_selection,
@@ -198,7 +211,7 @@ def test_plot_heatmap_boruta_and_taxonomic_contribution(tmp_path):
         output_dir=tmp_path,
         base_name="heatmap_test",
         formats=["png"],
-        title="Top {n} Features by Nominal p-value (0 passed FDR q < 0.05)",
+        n_significant_fdr=0,
     )
     _assert_valid_png(tmp_path / "heatmap_test.png")
 
@@ -233,21 +246,141 @@ def test_plot_heatmap_boruta_and_taxonomic_contribution(tmp_path):
     _assert_valid_png(tmp_path / "boruta_importance.png")
 
 
+def test_journal_presets_stateless_rcparams_and_vector_export(tmp_path):
+    """Verify physical mm figsize math, pdf.fonttype=42, no global rcParams leak, and TIFF export."""
+    w_els, h_els = journal_figsize("elsevier_double", aspect=0.5)
+    assert w_els == pytest.approx(190.0 / 25.4, rel=1e-6)
+    assert h_els == pytest.approx((190.0 / 25.4) * 0.5, rel=1e-6)
+
+    w_nat2, _ = journal_figsize("nature_double", aspect=0.6)
+    assert w_nat2 == pytest.approx(183.0 / 25.4, rel=1e-6)
+
+    w_nat1, h_nat1 = journal_figsize("nature_single", height_mm=60.0)
+    assert w_nat1 == pytest.approx(89.0 / 25.4, rel=1e-6)
+    assert h_nat1 == pytest.approx(60.0 / 25.4, rel=1e-6)
+
+    assert panel_label(0, "nature_double") == "a"
+    assert panel_label(2, "nature_single") == "c"
+    assert panel_label(0, "elsevier_double") == "A"
+    assert DEFAULT_PLOT_FORMATS == ("pdf", "svg", "png")
+
+    rc_els = journal_rcparams("elsevier_double")
+    assert rc_els["pdf.fonttype"] == 42
+    assert rc_els["ps.fonttype"] == 42
+    assert rc_els["svg.fonttype"] == "none"
+    assert rc_els["font.size"] == 7.5
+    assert rc_els["axes.titlesize"] == 9.0
+    assert rc_els["axes.spines.top"] is False
+    assert rc_els["axes.spines.right"] is False
+    assert rc_els["axes.linewidth"] == pytest.approx(0.6)
+    assert rc_els["legend.frameon"] is False
+    assert rc_els["savefig.dpi"] == 300
+
+    rc_nat = journal_rcparams("nature_single")
+    assert rc_nat["font.size"] == 6.0
+    assert rc_nat["axes.titlesize"] == 7.0
+    assert JOURNAL_PRESETS["nature_single"]["panel_pt"] == 8.0
+
+    # Ensure publication_style does not leak global rcParams
+    prev_font_size = plt.rcParams["font.size"]
+    with publication_style("nature_single"):
+        assert plt.rcParams["font.size"] == 6.0
+        assert plt.rcParams["pdf.fonttype"] == 42
+        fig, ax = plt.subplots(figsize=journal_figsize("nature_single", aspect=0.7), layout="constrained")
+        ax.scatter([0.1, 0.5, 0.9], [0.2, 0.6, 0.8])
+        artists = label_points_no_overlap(
+            ax, ["Alpha", "Beta", "Gamma"], [0.1, 0.5, 0.9], [0.2, 0.6, 0.8], use_adjust_text=False
+        )
+        assert len(artists) == 3
+        written = export_figure(fig, "vector_check", tmp_path, formats=["pdf", "svg", "png", "tiff"], tiff_dpi=500)
+    assert plt.rcParams["font.size"] == prev_font_size
+    assert {p.suffix for p in written} == {".pdf", ".svg", ".png", ".tiff"}
+    for p in written:
+        assert p.stat().st_size > 1_000
+
+
+def test_plot_heatmap_zero_fdr_title_never_says_significant(tmp_path, monkeypatch):
+    """When 0 features pass FDR, plot_heatmap must state 0 passed FDR and never say 'Significant'."""
+    captured_titles = []
+    orig_export = export_figure
+
+    def _capture_export(fig, base_name, output_dir, **kwargs):
+        if fig._suptitle is not None:
+            captured_titles.append(fig._suptitle.get_text())
+        return orig_export(fig, base_name, output_dir, **kwargs)
+
+    monkeypatch.setattr("pgptracker.stage2_analysis.visualizations.export_figure", _capture_export)
+
+    df_clr = pl.DataFrame({
+        "Sample": ["S1", "S2", "S3", "S4"],
+        "NITROGEN_ACQUISITION": [1.0, -1.0, 0.5, -0.5],
+        "IRON_ACQUISITION": [-0.5, 0.8, -0.2, 0.1],
+        "PHOSPHATE_SOLUBILIZATION": [0.2, 0.4, -0.3, -0.1],
+    })
+    df_meta = pl.DataFrame({"Sample": ["S1", "S2", "S3", "S4"], "Group": ["A", "A", "B", "B"]})
+
+    plot_heatmap(
+        df_clr,
+        df_meta,
+        "Sample",
+        "Group",
+        output_dir=tmp_path,
+        base_name="heatmap_zero_fdr",
+        formats=["png"],
+        n_significant_fdr=0,
+    )
+    assert len(captured_titles) == 1
+    assert "0 passed FDR" in captured_titles[0]
+    assert "significant" not in captured_titles[0].lower()
+
+
+def test_custom_plotly_template_and_offline_html_report(tmp_path):
+    """Verify custom Okabe-Ito Plotly template, GUI unslop, and zero external URLs in stage2_report.html."""
+    import plotly.io as pio
+    from pgptracker.gui.views.exploration import (
+        PGPTRACKER_PLOTLY_TEMPLATE,
+        register_pgptracker_plotly_template,
+    )
+
+    tpl_name = register_pgptracker_plotly_template()
+    assert tpl_name == PGPTRACKER_PLOTLY_TEMPLATE
+    assert tpl_name in pio.templates
+    tpl = pio.templates[tpl_name]
+    assert list(tpl.layout.colorway) == list(OKABE_ITO_PALETTE)
+    assert tpl.layout.paper_bgcolor == "white"
+
+    # Verify exploration.py has no bare plotly_white templates left
+    repo_root = Path(__file__).resolve().parents[2]
+    expl_src = (repo_root / "src/pgptracker/gui/views/exploration.py").read_text(encoding="utf-8")
+    assert 'template="plotly_white"' not in expl_src
+
+    # Verify generated HTML report has zero external http:// or https:// URLs
+    report_path = generate_stage2_html_report(tmp_path, group_col="Group", n_samples=4, n_features=3)
+    html_text = report_path.read_text(encoding="utf-8")
+    assert "http://" not in html_text
+    assert "https://" not in html_text
+
+
 def test_make_figures_cli_help_and_synthetic_manifest(tmp_path):
     script = Path(__file__).resolve().parents[2] / "scripts" / "paper" / "make_figures.py"
     assert script.exists()
 
     res_help = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, check=True)
     assert "--manifest-tsv" in res_help.stdout
+    assert "--journal" in res_help.stdout
+    assert "--check-cvd" in res_help.stdout
     assert "--smoke-test" in res_help.stdout
 
-    # Build minimal synthetic dataset directory for 2 datasets
+    # Build minimal synthetic dataset directory for 2 datasets (including stratified CLR + orthogonal TSV)
     manifest_rows = []
     for ds_idx, ds_name in enumerate(["DS_A", "DS_B"]):
         s1 = tmp_path / ds_name / "stage1"
-        s2 = tmp_path / ds_name / "stage2" / "statistics"
-        s1.mkdir(parents=True, exist_ok=True)
-        s2.mkdir(parents=True, exist_ok=True)
+        s2_stats = tmp_path / ds_name / "stage2" / "statistics"
+        s2_div = tmp_path / ds_name / "stage2" / "diversity"
+        s2_ml = tmp_path / ds_name / "stage2" / "machine_learning"
+        s2_norm = tmp_path / ds_name / "stage2" / "normalization"
+        for d in (s1, s2_stats, s2_div, s2_ml, s2_norm):
+            d.mkdir(parents=True, exist_ok=True)
 
         (s1 / "bench_summary.json").write_text(
             json.dumps({
@@ -285,10 +418,29 @@ def test_make_figures_cli_help_and_synthetic_manifest(tmp_path):
 
         pl.DataFrame({
             "Feature": ["NITROGEN_ACQUISITION", "PHOSPHATE_SOLUBILIZATION", "IRON_ACQUISITION"],
-            "epsilon_sq": [0.45, 0.25 + ds_idx * 0.1, 0.02],
-            "p_value": [0.001, 0.01, 0.6],
-            "q_value": [0.003, 0.015, 0.6],
-        }).write_csv(s2 / "differential_abundance_results.tsv", separator="\t")
+            "epsilon_sq": [0.45 - ds_idx * 0.1, 0.25 + ds_idx * 0.2, 0.02],
+            "p_value": [0.001 + ds_idx * 0.01, 0.01 - ds_idx * 0.008, 0.6],
+            "q_value": [0.003 + ds_idx * 0.01, 0.015 - ds_idx * 0.01, 0.6],
+        }).write_csv(s2_stats / "differential_abundance_results.tsv", separator="\t")
+
+        (s2_div / "permanova_results.txt").write_text(
+            f"{{'test_statistic': {12.5 + ds_idx}, 'r_squared': {0.42 + ds_idx * 0.15}, 'p_value': 0.001}}\n",
+            encoding="utf-8",
+        )
+        (s2_ml / "cv_metrics.json").write_text(
+            json.dumps({"balanced_accuracy": 0.78 + ds_idx * 0.08}),
+            encoding="utf-8",
+        )
+
+        # Stratified CLR table on dataset 0 to exercise Plate 2 stratified branch
+        if ds_idx == 0:
+            pl.DataFrame({
+                "Sample": ["S1", "S2", "S3", "S4"],
+                "Pseudomonadaceae|NITROGEN_ACQUISITION": [1.2, 0.9, -0.8, -1.1],
+                "Bacillaceae|PHOSPHATE_SOLUBILIZATION": [-0.7, -0.4, 0.9, 1.3],
+                "Rhizobiaceae|COLONIZATION-SURFACE_ATTACHMENT": [0.5, -0.2, 0.4, -0.6],
+                "Pseudomonadaceae|PHYTOHORMONE-ETHYLENE_DEGRADATION": [0.8, 0.3, -0.5, -0.9],
+            }).write_csv(s2_norm / "clr_wide_N_D_strat.tsv", separator="\t")
 
         manifest_rows.append({
             "dataset_id": ds_name,
@@ -302,16 +454,31 @@ def test_make_figures_cli_help_and_synthetic_manifest(tmp_path):
     out_figs = tmp_path / "out_figs"
 
     res_run = subprocess.run(
-        [sys.executable, str(script), "--manifest-tsv", str(manifest_path), "--out-dir", str(out_figs), "--formats", "png"],
+        [
+            sys.executable,
+            str(script),
+            "--manifest-tsv",
+            str(manifest_path),
+            "--out-dir",
+            str(out_figs),
+            "--journal",
+            "nature_double",
+            "--formats",
+            "pdf",
+            "png",
+            "--check-cvd",
+        ],
         capture_output=True,
         text=True,
         check=True,
     )
-    assert "Generated 4 figure file(s)" in res_run.stdout
+    assert "Generated 8 figure file(s)" in res_run.stdout
     for stem in (
         "fig1_scaling_runtime_rss",
-        "fig2_archaea_nsti_summary",
-        "fig3_cross_dataset_effects",
-        "fig4_conservation_summary",
+        "fig2_taxon_function_stratification",
+        "fig3_cross_dataset_synthesis",
+        "fig4_ranking_validation",
     ):
         _assert_valid_png(out_figs / f"{stem}.png")
+        assert (out_figs / f"{stem}.pdf").exists()
+        assert (out_figs / f"{stem}_cvd_qa.png").exists()

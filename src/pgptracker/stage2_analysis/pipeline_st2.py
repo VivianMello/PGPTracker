@@ -48,8 +48,12 @@ def run_stage2_pipeline(args: argparse.Namespace):
     input_table = Path(args.input_table)
     input_metadata = Path(args.metadata)
     
-    # Setup formats
-    plot_formats = args.plot_formats if hasattr(args, 'plot_formats') else ['png', 'pdf']
+    # Setup formats (default vector-safe PDF, SVG, and 300 DPI PNG; CLI --plot-formats overrides)
+    plot_formats = (
+        args.plot_formats
+        if hasattr(args, 'plot_formats') and args.plot_formats
+        else ['pdf', 'svg', 'png']
+    )
 
     if not input_table.exists() or not input_metadata.exists():
         logger.error(f"Input files not found: {input_table} or {input_metadata}")
@@ -276,7 +280,8 @@ def run_stage2_pipeline(args: argparse.Namespace):
                     top_n_features=50, 
                     output_dir=stats_dir, base_name="heatmap_significant",
                     formats=plot_formats,
-                    title=heatmap_title)
+                    title=heatmap_title,
+                    n_significant_fdr=n_sig_fdr)
 
     gc.collect()
 

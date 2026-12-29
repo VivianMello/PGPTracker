@@ -1,0 +1,26 @@
+name: pgptracker-paper
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python>=3.10,<3.13
+  - pip
+  - matplotlib>=3.9,<3.12
+  - numpy>=1.26
+  - scipy>=1.11
+  - pandas>=2.1
+  - polars>=1.0
+  - pillow>=10.0
+  - pip:
+      - ultraplot>=2.8.0
+      - marsilea
+      - PyComplexHeatmap>=1.8.5
+      - pycirclize>=1.10.1
+      - adjustText>=1.4.0
+      - pypalettes
+      - pyfonts
+      - morethemes
+      - drawarrow
+      - bumplot
+      - SciencePlots
+      - realcolor  # optional/beta CVD simulation package; make_figures.py has a NumPy LMS fallback
