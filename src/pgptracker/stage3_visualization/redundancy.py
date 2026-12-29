@@ -188,8 +188,11 @@ def build_functional_redundancy(
     ax.set_facecolor(BG_WHITE)
 
     # Quadrant guide lines
-    ax.axvline(x_med, color=RULE_HAIRLINE, lw=0.9, ls="--", zorder=1)
-    ax.axhline(y_med, color=RULE_HAIRLINE, lw=0.9, ls="--", zorder=1)
+    ax.axvline(x_med, color=INK_MUTED, lw=1.0, ls="--", alpha=0.75, zorder=1)
+    ax.axhline(y_med, color=INK_MUTED, lw=1.0, ls="--", alpha=0.75, zorder=1)
+
+    def _bubble_size(dom_share_arr: np.ndarray) -> np.ndarray:
+        return 22.0 + 210.0 * (1.0 - np.clip(dom_share_arr, 0.0, 1.0))
 
     for lv2 in sorted(plot_df["Lv2"].unique()):
         sub = plot_df[plot_df["Lv2"] == lv2]
@@ -197,7 +200,7 @@ def build_functional_redundancy(
         ax.scatter(
             sub["x_val"],
             sub[y_col],
-            s=36 + 110 * (1.0 - np.clip(sub["Dominant_Family_Share"].to_numpy(dtype=float), 0.0, 1.0)),
+            s=_bubble_size(sub["Dominant_Family_Share"].to_numpy(dtype=float)),
             c=meta["color"],
             alpha=0.84,
             edgecolors=BG_WHITE,
@@ -219,7 +222,7 @@ def build_functional_redundancy(
                 row.x_val,
                 getattr(row, y_col),
                 row.Display_Name,
-                fontsize=max(5.6, fonts["tick_pt"] - 0.8),
+                fontsize=max(5.5, fonts["tick_pt"] - 0.9),
                 color=INK_PRIMARY,
                 zorder=5,
             )
@@ -230,23 +233,40 @@ def build_functional_redundancy(
                 texts,
                 ax=ax,
                 arrowprops={"arrowstyle": "-", "color": INK_MUTED, "lw": 0.45, "alpha": 0.75},
-                expand=(1.15, 1.2),
+                expand=(1.35, 1.45),
+                force_text=(0.55, 0.75),
+                force_points=(0.35, 0.45),
             )
         except Exception:
             pass
 
-    # Subtle quadrant annotations
+    # Subtle honest quadrant annotations (add top headroom so top-right labels clear text)
     xlim = ax.get_xlim()
     ylim = ax.get_ylim()
-    ax.text(xlim[0] + 0.02 * (xlim[1] - xlim[0]), ylim[1] - 0.04 * (ylim[1] - ylim[0]),
-            "Resilient generalists\n(high redundancy)", fontsize=max(5.5, fonts["tick_pt"] - 1.1),
-            color=COL_TURQUOISE, va="top", ha="left", weight="medium")
-    ax.text(xlim[1] - 0.02 * (xlim[1] - xlim[0]), ylim[0] + 0.04 * (ylim[1] - ylim[0]),
-            "Specialist / vulnerable\n(low redundancy)", fontsize=max(5.5, fonts["tick_pt"] - 1.1),
-            color=COL_AMBER, va="bottom", ha="right", weight="medium")
+    ax.set_ylim(ylim[0], ylim[1] + 0.14 * (ylim[1] - ylim[0]))
+    ylim = ax.get_ylim()
+    q_fs = max(5.2, fonts["tick_pt"] - 1.3)
+    ax.text(
+        xlim[0] + 0.02 * (xlim[1] - xlim[0]),
+        ylim[1] - 0.03 * (ylim[1] - ylim[0]),
+        "Widespread generalists\n(low habitat divergence)",
+        fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="left", weight="medium",
+    )
+    ax.text(
+        xlim[1] - 0.02 * (xlim[1] - xlim[0]),
+        ylim[1] - 0.03 * (ylim[1] - ylim[0]),
+        "Differentiated generalists",
+        fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="right", weight="medium",
+    )
+    ax.text(
+        xlim[1] - 0.02 * (xlim[1] - xlim[0]),
+        ylim[0] + 0.04 * (ylim[1] - ylim[0]),
+        "Habitat-driven specialists\n(low redundancy)",
+        fontsize=q_fs, color=COL_AMBER, va="bottom", ha="right", weight="medium",
+    )
 
     ax.set_xlabel(x_label, fontsize=fonts["label_pt"], color=INK_PRIMARY)
-    ax.set_ylabel("Effective contributing families (2^H)", fontsize=fonts["label_pt"], color=INK_PRIMARY)
+    ax.set_ylabel("Effective contributing families ($2^H$)", fontsize=fonts["label_pt"], color=INK_PRIMARY)
     ax.tick_params(labelsize=fonts["tick_pt"], colors=INK_SECONDARY)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -259,15 +279,36 @@ def build_functional_redundancy(
     fig.text(0.03, 0.98, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
     fig.text(0.03, 0.925, subtitle, fontsize=max(6.4, fonts["base_pt"] - 0.6), color=INK_SECONDARY, ha="left", va="top")
 
-    ax.legend(
+    cat_legend = ax.legend(
         loc="upper center",
         bbox_to_anchor=(0.5, -0.17),
         ncol=min(4, max(2, plot_df["Lv2"].nunique())),
         frameon=False,
-        fontsize=max(5.6, fonts["legend_pt"] - 0.6),
+        fontsize=max(5.5, fonts["legend_pt"] - 0.7),
         labelcolor=INK_SECONDARY,
     )
-    fig.subplots_adjust(top=0.84, bottom=0.24, left=0.10, right=0.97)
+    ax.add_artist(cat_legend)
+
+    size_handles = [
+        ax.scatter([], [], s=float(_bubble_size(np.array([share]))[0]),
+                   color=INK_MUTED, alpha=0.65, edgecolors=BG_WHITE, lw=0.5,
+                   label=f"{int(round(share * 100))}% dom.")
+        for share in (0.20, 0.50, 0.80)
+    ]
+    ax.legend(
+        handles=size_handles,
+        title="Bubble size: dominant-family share",
+        title_fontsize=max(5.2, fonts["legend_pt"] - 0.9),
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.34),
+        ncol=3,
+        frameon=False,
+        fontsize=max(5.2, fonts["legend_pt"] - 0.9),
+        labelcolor=INK_SECONDARY,
+        handletextpad=0.35,
+        columnspacing=1.2,
+    )
+    fig.subplots_adjust(top=0.84, bottom=0.30, left=0.10, right=0.97)
 
     written = save_figure(fig, out_dir, stem, formats=formats, dpi=dpi)
     plt.close(fig)

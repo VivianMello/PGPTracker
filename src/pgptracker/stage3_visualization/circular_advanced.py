@@ -75,6 +75,17 @@ def _extract_boruta_confirmed(boruta_df: Optional[pd.DataFrame]) -> set[str]:
     return confirmed
 
 
+def _safe_arc_label(lv2_key: str, n_items: int) -> str:
+    """Return arc label sized to avoid sector-edge clipping on circular multi-track/network plots."""
+    if lv2_key == "PHYTOHORMONE|PLANT_SIGNAL_PRODUCTION":
+        if n_items <= 1:
+            return "Phyto."
+        if n_items <= 6:
+            return "Phytohormones"
+        return "Phytohormones & Sig."
+    return get_arc_label(lv2_key, n_items)
+
+
 def _ordered_groups(meta_df: pd.DataFrame, group_col: str) -> List[str]:
     groups = sorted(meta_df[group_col].dropna().astype(str).unique().tolist())
     emp_pref = [
@@ -152,19 +163,21 @@ def build_circular_multitrack_heatmap(
     eff_col = "epsilon_sq" if "epsilon_sq" in da_df.columns else (
         "cliffs_delta" if "cliffs_delta" in da_df.columns else None
     )
+    has_eff = eff_col is not None
 
     df = da_df.copy()
     df["Feature"] = df["Feature"].astype(str)
     df["Lv2"] = df["Feature"].map(lambda f: get_lv2_category(f, lv3_map))
     df["display"] = df["Feature"].map(format_pgpt_name)
     df["neglog10_q"] = -np.log10(np.clip(df["q_value"].astype(float), 1e-300, 1.0))
-    df["eff_abs"] = df[eff_col].astype(float).abs() if eff_col else df["neglog10_q"]
+    df["eff_abs"] = df[eff_col].astype(float).abs() if has_eff else np.nan
+    df["sort_key"] = df["eff_abs"].fillna(df["neglog10_q"])
     df = df[df["Feature"].isin(clr_df.index)].copy()
     if df.empty:
         return []
 
     if len(df) > 30 and top_n is not None:
-        df = df.sort_values(["eff_abs", "neglog10_q"], ascending=[False, False]).head(top_n).copy()
+        df = df.sort_values(["sort_key", "neglog10_q"], ascending=[False, False]).head(top_n).copy()
 
     groups = _ordered_groups(meta_df, group_col)
     if not groups:
@@ -192,8 +205,8 @@ def build_circular_multitrack_heatmap(
             has_red = any(f in red_map for f in df["Feature"])
     red_max = max(1.0, max((red_map.get(f, 0.0) for f in df["Feature"]), default=1.0)) if has_red else 1.0
 
-    eff_max = float(df["eff_abs"].max())
-    eff_axis_max = max(0.1, math.ceil(eff_max * 10.0) / 10.0)
+    eff_max = float(df["eff_abs"].max()) if has_eff else 0.0
+    eff_axis_max = max(0.1, math.ceil(eff_max * 10.0) / 10.0) if has_eff else 1.0
     nlq_max = float(df["neglog10_q"].max())
     nlq_axis_max = max(2.0, float(math.ceil(nlq_max)))
     q05 = -math.log10(0.05)
@@ -204,33 +217,34 @@ def build_circular_multitrack_heatmap(
 
     r_band = (86.0, 91.5)
     r_label = 94.0
-    hm_height = min(19.0, max(9.5, 3.0 * len(groups)))
+    hm_height = min(18.0, max(9.5, 2.8 * len(groups)))
     r_hm = (r_band[0] - 2.0 - hm_height, r_band[0] - 2.0)
-    r_scat = (r_hm[0] - 15.0, r_hm[0] - 2.5)
-    r_eff = (r_scat[0] - 14.5, r_scat[0] - 2.5)
-    r_red = (max(18.0, r_eff[0] - 7.5), r_eff[0] - 2.0) if has_red else None
+    r_scat = (r_hm[0] - 15.5, r_hm[0] - 3.5)
+    r_eff = (r_scat[0] - 15.0, r_scat[0] - 3.8) if has_eff else None
+    red_top = (r_eff[0] - 2.8) if r_eff is not None else (r_scat[0] - 3.2)
+    r_red = (max(17.0, red_top - 5.8), red_top) if has_red else None
 
     for s_idx, sector in enumerate(circos.sectors):
         lv2 = sector.name
         lmeta = LV2_META.get(lv2, LV2_META["OTHER"])
         color = lmeta["color"]
-        sub = df[df["Lv2"] == lv2].sort_values("eff_abs", ascending=False).reset_index(drop=True)
+        sub = df[df["Lv2"] == lv2].sort_values("sort_key", ascending=False).reset_index(drop=True)
         xs = np.arange(len(sub)) + 0.5
 
         t_band = sector.add_track(r_band)
         t_band.axis(fc=color, ec=BG_WHITE, lw=0.8)
         t_band.text(
-            get_arc_label(lv2, len(sub)),
+            _safe_arc_label(lv2, len(sub)),
             x=sector.center,
             r=(r_band[0] + r_band[1]) / 2.0,
             color=BG_WHITE,
-            size=max(5.0, fonts["tick_pt"] - (0.6 if len(sub) >= 2 else 1.5)),
+            size=max(4.6, fonts["tick_pt"] - (1.0 if len(sub) >= 2 else 1.7)),
             weight="bold",
             orientation="horizontal",
             adjust_rotation=True,
         )
 
-        lbl_size = max(4.9, fonts["tick_pt"] - (0.9 if len(df) <= 24 else 1.4))
+        lbl_size = max(4.5, fonts["tick_pt"] - (1.2 if len(df) <= 24 else 1.7))
         for xi, row in zip(xs, sub.itertuples()):
             _draw_radial_label(sector, float(xi), row.display, r=r_label, size=lbl_size, color=INK_PRIMARY)
 
@@ -254,8 +268,8 @@ def build_circular_multitrack_heatmap(
                 vmax=len(groups),
                 side="left",
                 tick_length=0.5,
-                label_size=max(4.4, fonts["tick_pt"] - 2.3),
-                label_margin=0.4,
+                label_size=max(4.1, fonts["tick_pt"] - 2.6),
+                label_margin=0.6,
                 line_kws={"color": INK_MUTED, "lw": 0.4},
                 text_kws={"color": INK_SECONDARY},
             )
@@ -287,30 +301,37 @@ def build_circular_multitrack_heatmap(
                 edgecolors=BG_WHITE, lw=0.3, zorder=3,
             )
         if s_idx == 0:
+            if q05 / nlq_axis_max >= 0.22:
+                scat_ticks = [0.0, q05, nlq_axis_max]
+                scat_labels = ["0", ".05", f"{int(nlq_axis_max)}"]
+            else:
+                scat_ticks = [0.0, nlq_axis_max]
+                scat_labels = ["0", f"{int(nlq_axis_max)}"]
             t_scat.yticks(
-                [0.0, q05, nlq_axis_max],
-                labels=["0", ".05", f"{int(nlq_axis_max)}"],
+                scat_ticks,
+                labels=scat_labels,
                 vmin=0, vmax=nlq_axis_max, side="left", tick_length=0.5,
-                label_size=max(4.4, fonts["tick_pt"] - 2.3), label_margin=0.4,
+                label_size=max(4.0, fonts["tick_pt"] - 2.7), label_margin=0.6,
                 line_kws={"color": INK_MUTED, "lw": 0.4}, text_kws={"color": INK_SECONDARY},
             )
 
-        # Inner radial bar track: effect size
-        t_eff = sector.add_track(r_eff)
-        t_eff.axis(fc=BG_WHITE, ec=RULE_HAIRLINE, lw=0.45)
-        t_eff.bar(
-            xs, sub["eff_abs"].to_numpy(dtype=float),
-            width=0.66, vmin=0, vmax=eff_axis_max,
-            fc=color, ec="none", alpha=0.88, zorder=3,
-        )
-        if s_idx == 0:
-            t_eff.yticks(
-                [0.0, eff_axis_max],
-                labels=["0", f"{eff_axis_max:.1f}"],
-                vmin=0, vmax=eff_axis_max, side="left", tick_length=0.5,
-                label_size=max(4.4, fonts["tick_pt"] - 2.3), label_margin=0.4,
-                line_kws={"color": INK_MUTED, "lw": 0.4}, text_kws={"color": INK_SECONDARY},
+        # Inner radial bar track: effect size (only when real effect column exists)
+        if has_eff and r_eff is not None:
+            t_eff = sector.add_track(r_eff)
+            t_eff.axis(fc=BG_WHITE, ec=RULE_HAIRLINE, lw=0.45)
+            t_eff.bar(
+                xs, sub["eff_abs"].to_numpy(dtype=float),
+                width=0.66, vmin=0, vmax=eff_axis_max,
+                fc=color, ec="none", alpha=0.88, zorder=3,
             )
+            if s_idx == 0:
+                t_eff.yticks(
+                    [0.0, eff_axis_max],
+                    labels=["0", f"{eff_axis_max:.1f}"],
+                    vmin=0, vmax=eff_axis_max, side="left", tick_length=0.5,
+                    label_size=max(4.0, fonts["tick_pt"] - 2.7), label_margin=0.6,
+                    line_kws={"color": INK_MUTED, "lw": 0.4}, text_kws={"color": INK_SECONDARY},
+                )
 
         # Optional compact redundancy ring
         if has_red and r_red is not None:
@@ -328,23 +349,35 @@ def build_circular_multitrack_heatmap(
                 cmap=mcolors.LinearSegmentedColormap.from_list("red_seq", ["#F1F5F9", COL_TURQUOISE]),
                 rect_kws={"ec": BG_WHITE, "lw": 0.25},
             )
+            if s_idx == 0:
+                t_red.yticks(
+                    [0.5],
+                    labels=["Red."],
+                    vmin=0.0, vmax=1.0, side="left", tick_length=0.0,
+                    label_size=max(3.9, fonts["tick_pt"] - 2.8), label_margin=0.6,
+                    line_kws={"color": "none", "lw": 0.0}, text_kws={"color": INK_SECONDARY},
+                )
 
-    w_in, h_in = journal_figsize(journal, aspect=1.18)
+    # Wider horizontal aspect ensures generous right-side room between labels and colorbar
+    w_in, h_in = journal_figsize(journal, aspect=0.95)
     fig = circos.plotfig(figsize=(w_in, h_in))
-    fig.subplots_adjust(top=0.80, bottom=0.14, left=0.01, right=0.79)
+    fig.subplots_adjust(top=0.75, bottom=0.14, left=0.02, right=0.80)
     ax = fig.axes[0]
-    ax.set_ylim(0, 134)
+    ax.set_ylim(0, 146)
 
-    # Colorbar for row-centered CLR heatmap (placed clear of right-side radial labels)
-    cax = fig.add_axes([0.925, 0.34, 0.018, 0.32])
+    # Colorbar placed well clear of rightmost radial labels
+    cax = fig.add_axes([0.925, 0.30, 0.017, 0.36])
     norm = mcolors.TwoSlopeNorm(vmin=-vlim, vcenter=0.0, vmax=vlim)
     sm = plt.cm.ScalarMappable(cmap=CMAP_DIVERGING, norm=norm)
     sm.set_array([])
     cb = fig.colorbar(sm, cax=cax)
-    cb.ax.tick_params(labelsize=max(5.5, fonts["tick_pt"] - 0.8), color=INK_MUTED, labelcolor=INK_SECONDARY)
+    cb_ticks = [-vlim, -vlim / 2.0, 0.0, vlim / 2.0, vlim]
+    cb.set_ticks(cb_ticks)
+    cb.set_ticklabels([f"{t:+.2f}" if abs(t) > 1e-6 else "0.00" for t in cb_ticks])
+    cb.ax.tick_params(labelsize=max(5.3, fonts["tick_pt"] - 1.0), color=INK_MUTED, labelcolor=INK_SECONDARY)
     cb.outline.set_edgecolor(RULE_HAIRLINE)
     cb.outline.set_linewidth(0.6)
-    cb.set_label("Centered CLR\n(p95 clip)", fontsize=max(5.8, fonts["tick_pt"] - 0.4), color=INK_PRIMARY)
+    cb.set_label("Centered CLR\n(p95 clip)", fontsize=max(5.7, fonts["tick_pt"] - 0.5), color=INK_PRIMARY)
 
     n_sig = int((df["q_value"].astype(float) < 0.05).sum())
     ns_txt = f" (n = {n_samples})" if n_samples is not None else ""
@@ -352,22 +385,29 @@ def build_circular_multitrack_heatmap(
         0, 0,
         f"Multi-track\nPGPT Profile\n{len(df)} traits{ns_txt}\n{n_sig}/{len(df)} q < 0.05",
         ha="center", va="center",
-        fontsize=max(5.8, fonts["base_pt"] - 1.0), color=INK_PRIMARY, linespacing=1.28, weight="medium",
+        fontsize=max(5.6, fonts["base_pt"] - 1.2), color=INK_PRIMARY, linespacing=1.28, weight="medium",
     )
 
-    eff_lbl = "epsilon²" if eff_col == "epsilon_sq" else "|Cliff's delta|" if eff_col == "cliffs_delta" else "effect"
+    eff_lbl = "epsilon²" if eff_col == "epsilon_sq" else "|Cliff's delta|" if eff_col == "cliffs_delta" else None
     if title is None:
-        title = f"Multi-track PGPT profile: abundance, significance, and {eff_lbl}"
+        if eff_lbl:
+            title = f"Multi-track PGPT profile: abundance, significance, and {eff_lbl}"
+        else:
+            title = "Multi-track PGPT profile: abundance and significance"
     ring_desc = ", ".join(f"G{i + 1}: {clean_habitat_label(g)}" for i, g in enumerate(groups))
     subtitle = f"Outer rings (row-centered mean CLR, ±{vlim:.2f}): {ring_desc}"
 
     fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.942, subtitle, fontsize=max(6.2, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
+    fig.text(0.03, 0.938, subtitle, fontsize=max(6.2, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
 
-    legend_handles = [
-        mpatches.Patch(facecolor=COL_SLATE, alpha=0.88, label=f"Inner bars: {eff_lbl} (0 to {eff_axis_max:.1f})"),
-        plt.Line2D([0], [0], color=COL_AMBER, lw=0.9, ls="--", label="q_FDR = 0.05 (-log10 = 1.30)"),
-    ]
+    legend_handles = []
+    if has_eff and eff_lbl:
+        legend_handles.append(
+            mpatches.Patch(facecolor=COL_SLATE, alpha=0.88, label=f"Inner bars: {eff_lbl} (0 to {eff_axis_max:.1f})")
+        )
+    legend_handles.append(
+        plt.Line2D([0], [0], color=COL_AMBER, lw=0.9, ls="--", label="q_FDR = 0.05 (-log10 = 1.30)")
+    )
     if has_boruta:
         legend_handles.append(
             plt.Line2D([0], [0], marker="D", linestyle="None", markersize=5.4,
@@ -386,19 +426,23 @@ def build_circular_multitrack_heatmap(
                        label="Middle dots: -log10(q_FDR)")
         )
     if has_red:
+        red_min = max(0.0, min((red_map.get(f, 0.0) for f in df["Feature"] if f in red_map), default=0.0))
         legend_handles.append(
-            mpatches.Patch(facecolor=COL_TURQUOISE, alpha=0.75, label="Innermost ring: effective families")
+            mpatches.Patch(
+                facecolor=COL_TURQUOISE, alpha=0.75,
+                label=f"Red. ring: eff. families ({red_min:.1f}–{red_max:.1f}; light=low, teal=high)",
+            )
         )
 
     fig.legend(
         handles=legend_handles,
         loc="lower center",
-        bbox_to_anchor=(0.46, 0.015),
+        bbox_to_anchor=(0.45, 0.015),
         ncol=min(3, len(legend_handles)),
         frameon=False,
-        fontsize=max(5.8, fonts["legend_pt"] - 0.4),
+        fontsize=max(5.6, fonts["legend_pt"] - 0.5),
         labelcolor=INK_SECONDARY,
-        columnspacing=1.2,
+        columnspacing=1.1,
     )
 
     written = save_figure(fig, out_dir, stem, formats=formats, dpi=dpi)
@@ -588,8 +632,8 @@ def build_circular_synergy_network(
     r_band = (86.5, 92.0)
     r_label = 94.5
     r_prev = (75.5, 84.5)
-    r_scat = (64.0, 73.5)
-    r_link = 62.5
+    r_scat = (62.5, 72.0)
+    r_link = 61.0
 
     pos_lookup: Dict[str, Tuple[str, float]] = {}
 
@@ -603,11 +647,11 @@ def build_circular_synergy_network(
         t_band = sector.add_track(r_band)
         t_band.axis(fc=color, ec=BG_WHITE, lw=0.8)
         t_band.text(
-            get_arc_label(lv2, len(sub)),
+            _safe_arc_label(lv2, len(sub)),
             x=sector.center,
             r=(r_band[0] + r_band[1]) / 2.0,
             color=BG_WHITE,
-            size=max(5.0, fonts["tick_pt"] - (0.6 if len(sub) >= 2 else 1.5)),
+            size=max(4.6, fonts["tick_pt"] - (1.0 if len(sub) >= 2 else 1.7)),
             weight="bold",
             orientation="horizontal",
             adjust_rotation=True,
@@ -630,7 +674,7 @@ def build_circular_synergy_network(
             t_prev.yticks(
                 [0.0, 100.0], labels=["0", "100%"],
                 vmin=0.0, vmax=100.0, side="left", tick_length=0.5,
-                label_size=max(4.4, fonts["tick_pt"] - 2.3), label_margin=0.4,
+                label_size=max(4.0, fonts["tick_pt"] - 2.7), label_margin=0.6,
                 line_kws={"color": INK_MUTED, "lw": 0.4}, text_kws={"color": INK_SECONDARY},
             )
 
@@ -647,11 +691,11 @@ def build_circular_synergy_network(
             t_scat.yticks(
                 [0.0, eff_axis_max], labels=["0", f"{eff_axis_max:.1f}"],
                 vmin=0.0, vmax=eff_axis_max, side="left", tick_length=0.5,
-                label_size=max(4.4, fonts["tick_pt"] - 2.3), label_margin=0.4,
+                label_size=max(4.0, fonts["tick_pt"] - 2.7), label_margin=0.6,
                 line_kws={"color": INK_MUTED, "lw": 0.4}, text_kws={"color": INK_SECONDARY},
             )
 
-    # Central cross-category synergy/trade-off ribbons
+    # Central cross-category co-abundance / compositional correlation ribbons
     n_pos = 0
     n_neg = 0
     for row in edges_df.itertuples():
@@ -698,18 +742,18 @@ def build_circular_synergy_network(
 
     ns_txt = f" (n = {n_samples})" if n_samples is not None else ""
     if title is None:
-        title = "Cross-category PGPT synergy and trade-off network"
+        title = "Cross-category PGPT co-abundance network"
     subtitle = (
-        f"Top {len(edges_df)} Spearman CLR links (|r| >= {r_thresh:.2f}, q_FDR < {q_thresh:.2f}){ns_txt}: "
+        f"Top {len(edges_df)} Spearman CLR links (compositional correlation; |r| >= {r_thresh:.2f}, q_FDR < {q_thresh:.2f}){ns_txt}: "
         f"{n_pos} positive, {n_neg} negative"
     )
     fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.942, subtitle, fontsize=max(6.4, fonts["base_pt"] - 0.5), color=INK_SECONDARY, ha="left", va="top")
+    fig.text(0.03, 0.942, subtitle, fontsize=max(6.2, fonts["base_pt"] - 0.6), color=INK_SECONDARY, ha="left", va="top")
 
     prev_src = "raw OTU" if (raw_otu_df is not None and not raw_otu_df.empty) else "CLR fallback"
     handles = [
-        mpatches.Patch(facecolor=COL_TURQUOISE, alpha=0.65, label="Positive synergy (r > 0)"),
-        mpatches.Patch(facecolor=COL_MAGENTA, alpha=0.65, label="Negative trade-off (r < 0)"),
+        mpatches.Patch(facecolor=COL_TURQUOISE, alpha=0.65, label="Positive co-abundance (r > 0)"),
+        mpatches.Patch(facecolor=COL_MAGENTA, alpha=0.65, label="Negative co-abundance (r < 0)"),
         mpatches.Patch(facecolor=COL_SLATE, alpha=0.80, label=f"Outer bars: prevalence % ({prev_src})"),
         plt.Line2D([0], [0], marker="o", linestyle="None", markersize=4.4,
                    markerfacecolor=INK_PRIMARY, markeredgecolor=BG_WHITE,

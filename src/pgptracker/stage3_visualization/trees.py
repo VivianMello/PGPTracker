@@ -265,6 +265,7 @@ def build_circular_taxonomic_tree_pgpt(
     # Determine dominant phylum per family and assign phylum colors
     fam_phylum = sub_ranks.groupby("Family")["Phylum"].agg(lambda s: s.value_counts().index[0]).to_dict()
     unique_phyla = sorted(set(fam_phylum.values()))
+    has_lineage = any(p not in ("Uncl_Phylum", "", "Unknown", "Unclassified") for p in unique_phyla)
     phylum_color = {
         ph: CATEGORICAL_PALETTE[i % len(CATEGORICAL_PALETTE)]
         for i, ph in enumerate(unique_phyla)
@@ -292,39 +293,43 @@ def build_circular_taxonomic_tree_pgpt(
     nsti_map = _load_nsti_by_family(stage1_dir)
     has_nsti = any(f in nsti_map for f in top_fams)
 
-    r_tree = (14.0, 52.0)
+    # Reserve generous radial gap between leaf labels and inner heatmap ring
+    r_tree = (12.0, 40.0) if has_lineage else (12.0, 32.0)
+    start_ang = 0
+    end_ang = 338  # Leave clean gap at top-left for Lv2 ring and prevalence labels
     circos, tv = Circos.initialize_from_tree(
         phylo_tree,
-        start=0,
-        end=350,
+        start=start_ang,
+        end=end_ang,
         r_lim=r_tree,
         outer=True,
         align_leaf_label=True,
         ignore_branch_length=True,
-        leaf_label_size=max(4.5, fonts["tick_pt"] - 1.6),
-        leaf_label_rmargin=1.5,
-        line_kws={"color": COL_SLATE, "lw": 0.9},
-        label_formatter=lambda s: leaf_to_display.get(s, s),
+        leaf_label_size=max(3.9, fonts["tick_pt"] - 2.1),
+        leaf_label_rmargin=1.2,
+        line_kws={"color": COL_SLATE, "lw": 0.85},
+        label_formatter=lambda s: (leaf_to_display.get(s, s)[:22]),
     )
 
-    # Color leaves and branches by Phylum
-    for ph in unique_phyla:
-        ph_leaves = [display_to_leaf[f] for f, p in fam_phylum.items() if p == ph and f in display_to_leaf]
-        if ph_leaves:
-            col = phylum_color[ph]
-            for leaf_name in ph_leaves:
-                tv.set_node_line_props(leaf_name, color=col, lw=1.25, apply_label_color=True)
+    # Color leaves and branches by Phylum when real lineage exists
+    if has_lineage:
+        for ph in unique_phyla:
+            ph_leaves = [display_to_leaf[f] for f, p in fam_phylum.items() if p == ph and f in display_to_leaf]
+            if ph_leaves:
+                col = phylum_color[ph]
+                for leaf_name in ph_leaves:
+                    tv.set_node_line_props(leaf_name, color=col, lw=1.25, apply_label_color=True)
 
     sector = circos.sectors[0]
     leaf_order = [leaf_to_display.get(lbl, lbl) for lbl in tv.leaf_labels]
 
     # Outer concentric heatmap rings: PLaBAse Lv2 repertoire (%)
     # Reserve vertical budget for the optional NSTI ring so all tracks stay <= 99.0.
-    r_hm_in = 74.0
+    r_hm_in = 70.0
     if has_nsti:
-        r_hm_out = r_hm_in + min(11.3, max(7.0, 1.5 * len(active_lv2)))
+        r_hm_out = r_hm_in + min(12.5, max(7.0, 1.65 * len(active_lv2)))
     else:
-        r_hm_out = r_hm_in + min(15.0, max(8.0, 1.9 * len(active_lv2)))
+        r_hm_out = r_hm_in + min(17.5, max(9.0, 2.2 * len(active_lv2)))
     hm_data = lv2_rel.reindex(index=leaf_order, columns=active_lv2, fill_value=0.0).to_numpy(dtype=float).T
     t_hm = sector.add_track((r_hm_in, r_hm_out))
     t_hm.axis(fc=BG_WHITE, ec=RULE_HAIRLINE, lw=0.4)
@@ -336,14 +341,36 @@ def build_circular_taxonomic_tree_pgpt(
         cmap=mcolors.LinearSegmentedColormap.from_list("repertoire", ["#F8FAFC", "#80CBC4", COL_TURQUOISE]),
         rect_kws={"ec": BG_WHITE, "lw": 0.25},
     )
+    if active_lv2:
+        ring_pos = np.linspace(0.5, len(active_lv2) - 0.5, len(active_lv2))[::-1]
+        ring_labels = [LV2_META.get(k, LV2_META["OTHER"])["arc_short"] for k in active_lv2]
+        t_hm.yticks(
+            ring_pos.tolist(),
+            labels=ring_labels,
+            vmin=0.0,
+            vmax=float(len(active_lv2)),
+            side="left",
+            tick_length=0.4,
+            label_size=max(3.6, fonts["tick_pt"] - 2.9),
+            label_margin=0.6,
+            line_kws={"color": INK_MUTED, "lw": 0.35},
+            text_kws={"color": INK_SECONDARY},
+        )
 
     # Outer prevalence (%) slim bar track
-    r_prev = (r_hm_out + 1.5, r_hm_out + 8.0)
+    r_prev = (r_hm_out + 1.8, r_hm_out + 8.5)
     t_prev = sector.add_track(r_prev)
     t_prev.axis(fc="#F8FAFC", ec=RULE_HAIRLINE, lw=0.4)
     xs = np.arange(len(leaf_order)) + 0.5
     prev_vals = np.array([float(fam_prev.get(f, 0.0)) for f in leaf_order], dtype=float)
     t_prev.bar(xs, prev_vals, width=0.62, vmin=0.0, vmax=100.0, fc=COL_SLATE, ec="none", alpha=0.82)
+    t_prev.yticks(
+        [0.0, 100.0],
+        labels=["0", "100%"],
+        vmin=0.0, vmax=100.0, side="left", tick_length=0.4,
+        label_size=max(3.6, fonts["tick_pt"] - 2.9), label_margin=0.6,
+        line_kws={"color": INK_MUTED, "lw": 0.35}, text_kws={"color": INK_SECONDARY},
+    )
 
     # Optional NSTI alert track
     if has_nsti:
@@ -362,7 +389,7 @@ def build_circular_taxonomic_tree_pgpt(
 
     w_in, h_in = journal_figsize(journal, aspect=1.18)
     fig = circos.plotfig(figsize=(w_in, h_in))
-    fig.subplots_adjust(top=0.81, bottom=0.15, left=0.03, right=0.88)
+    fig.subplots_adjust(top=0.81, bottom=0.15, left=0.03, right=0.86)
     fig.axes[0].set_ylim(0, 128)
 
     # Colorbar for functional repertoire heatmap
@@ -379,26 +406,47 @@ def build_circular_taxonomic_tree_pgpt(
 
     ns_txt = f" (n = {n_samples})" if n_samples is not None else ""
     if title is None:
-        title = f"Taxonomic tree and PLaBAse Lv2 repertoire (top {len(leaf_order)} families)"
-    subtitle = (
-        f"Phylum -> Class -> Order -> Family{ns_txt}; rings show Lv2 functional share (%) and prevalence (%)"
-        + ("; outermost ring: mean NSTI" if has_nsti else "")
-    )
+        if has_lineage:
+            title = f"Taxonomic tree and PLaBAse Lv2 repertoire (top {len(leaf_order)} families)"
+        else:
+            title = f"Family functional repertoire (top {len(leaf_order)} families)"
+    if has_lineage:
+        subtitle = (
+            f"Phylum -> Class -> Order -> Family{ns_txt}; rings show Lv2 functional share (%) and prevalence (%)"
+            + ("; outermost ring: mean NSTI" if has_nsti else "")
+        )
+    else:
+        subtitle = (
+            f"Alphabetical order; upstream tax_table lacks Phylum/Class/Order ranks{ns_txt}"
+            + ("; outermost ring: mean NSTI" if has_nsti else "")
+        )
     fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.942, subtitle, fontsize=max(6.1, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
+    fig.text(0.03, 0.942, subtitle, fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
 
-    ph_handles = [
-        mpatches.Patch(facecolor=phylum_color[ph], label=ph.replace("_", " "))
-        for ph in unique_phyla[:8]
-    ]
+    if has_lineage:
+        legend_handles = [
+            mpatches.Patch(facecolor=phylum_color[ph], label=ph.replace("_", " "))
+            for ph in unique_phyla[:7]
+        ]
+        legend_handles.append(
+            mpatches.Patch(facecolor=COL_SLATE, alpha=0.82, label="Outer bars: prevalence (0–100%)")
+        )
+        legend_title = "Branch colors (Phylum) & tracks"
+    else:
+        legend_handles = [
+            mpatches.Patch(facecolor=COL_SLATE, alpha=0.82, label="Outer gray bars: family prevalence (0–100% of samples)"),
+            mpatches.Patch(facecolor=COL_TURQUOISE, alpha=0.82, label="Heatmap rings: PLaBAse Lv2 share (%)"),
+        ]
+        legend_title = None
+
     fig.legend(
-        handles=ph_handles,
+        handles=legend_handles,
         loc="lower center",
         bbox_to_anchor=(0.46, 0.016),
-        ncol=min(4, max(2, len(ph_handles))),
+        ncol=min(4, max(2, len(legend_handles))),
         frameon=False,
         fontsize=max(5.4, fonts["legend_pt"] - 0.6),
-        title="Branch colors (Phylum)",
+        title=legend_title,
         title_fontsize=max(5.6, fonts["legend_pt"] - 0.4),
         labelcolor=INK_SECONDARY,
         columnspacing=1.1,
@@ -480,6 +528,17 @@ def _extract_shannon_map(alpha_df: Optional[pd.DataFrame]) -> Dict[str, float]:
     return dict(zip(alpha_df.index.astype(str), pd.to_numeric(alpha_df[shan_col], errors="coerce").fillna(0.0)))
 
 
+def _format_sample_label(raw: str, n_samples: int, max_len: int = 12) -> str:
+    """Truncate long sample IDs or hide them when n_samples > 40 to prevent bar overlap."""
+    if n_samples > 40:
+        return ""
+    s = str(raw).strip()
+    if len(s) <= max_len:
+        return s
+    # Keep concise trailing unique identifier (e.g., last 10 chars with leading ellipsis-free marker)
+    return s[-max_len:]
+
+
 def build_circular_sample_tree_aitchison(
     clr_df: pd.DataFrame,
     meta_df: pd.DataFrame,
@@ -541,20 +600,22 @@ def build_circular_sample_tree_aitchison(
     has_alpha = any(orig_by_sanitized.get(s, s) in shannon_map for s in orig_by_sanitized)
 
     n_samp = len(common_samples)
-    leaf_pt = 5.4 if n_samp <= 40 else (4.4 if n_samp <= 70 else 3.6)
+    hide_ids = n_samp > 40
+    leaf_pt = 5.4 if n_samp <= 40 else 3.6
+    r_tree_max = 60.0 if hide_ids else 48.0
 
     circos, tv = Circos.initialize_from_tree(
         phylo_tree,
         start=0,
-        end=352,
-        r_lim=(12.0, 50.0),
+        end=346,
+        r_lim=(12.0, r_tree_max),
         outer=True,
         align_leaf_label=True,
         ignore_branch_length=False,
         leaf_label_size=leaf_pt,
-        leaf_label_rmargin=1.5,
-        line_kws={"color": COL_SLATE, "lw": 0.8},
-        label_formatter=lambda s: orig_by_sanitized.get(s, s),
+        leaf_label_rmargin=1.2,
+        line_kws={"color": COL_SLATE, "lw": 0.85},
+        label_formatter=lambda s: _format_sample_label(orig_by_sanitized.get(s, s), n_samp),
     )
 
     for leaf_id in tv.leaf_labels:
@@ -562,11 +623,13 @@ def build_circular_sample_tree_aitchison(
         if orig_id in meta_df.index:
             grp = str(meta_df.loc[orig_id, group_col])
             if grp in g_styles:
-                tv.set_node_line_props(leaf_id, color=g_styles[grp]["color"], lw=1.15, apply_label_color=True)
+                tv.set_node_line_props(leaf_id, color=g_styles[grp]["color"], lw=1.2, apply_label_color=True)
 
+    shannon_range_note = ""
     if has_alpha:
         sector = circos.sectors[0]
-        t_alpha = sector.add_track((78.0, 89.5))
+        r_alpha = (65.0, 88.5) if hide_ids else (72.0, 89.5)
+        t_alpha = sector.add_track(r_alpha)
         t_alpha.axis(fc="#F8FAFC", ec=RULE_HAIRLINE, lw=0.4)
         xs = np.arange(len(tv.leaf_labels)) + 0.5
         vals = np.array(
@@ -580,12 +643,15 @@ def build_circular_sample_tree_aitchison(
             for lid in tv.leaf_labels
         ]
         vmax = max(1.0, float(math.ceil(np.nanmax(vals) * 2.0) / 2.0)) if vals.size else 4.0
+        vmin_obs = float(np.nanmin(vals)) if np.isfinite(vals).any() else 0.0
+        vmax_obs = float(np.nanmax(vals)) if np.isfinite(vals).any() else 0.0
+        shannon_range_note = f" (range {vmin_obs:.2f}–{vmax_obs:.2f})"
         for xi, v, c in zip(xs, vals, cols):
-            t_alpha.bar([float(xi)], [float(v)], width=0.68, vmin=0.0, vmax=vmax, fc=c, ec="none", alpha=0.82)
+            t_alpha.bar([float(xi)], [float(v)], width=0.68, vmin=0.0, vmax=vmax, fc=c, ec="none", alpha=0.84)
         t_alpha.yticks(
             [0.0, vmax], labels=["0", f"{vmax:.1f}"],
             vmin=0.0, vmax=vmax, side="left", tick_length=0.5,
-            label_size=max(4.4, fonts["tick_pt"] - 2.3), label_margin=0.4,
+            label_size=max(4.0, fonts["tick_pt"] - 2.5), label_margin=0.6,
             line_kws={"color": INK_MUTED, "lw": 0.4}, text_kws={"color": INK_SECONDARY},
         )
 
@@ -596,12 +662,13 @@ def build_circular_sample_tree_aitchison(
 
     if title is None:
         title = f"Aitchison sample clustering dendrogram ({method.title()} linkage)"
+    id_note = "; sample IDs omitted (n > 40)" if hide_ids else ""
     subtitle = (
-        f"Euclidean distance on CLR PGPT profiles (n = {n_samp} samples)"
-        + ("; outer bars show Shannon diversity" if has_alpha else "")
+        f"Euclidean distance on CLR PGPT profiles (n = {n_samp} samples){id_note}"
+        + (f"; outer bars show Shannon diversity{shannon_range_note}" if has_alpha else "")
     )
     fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.942, subtitle, fontsize=max(6.2, fonts["base_pt"] - 0.6), color=INK_SECONDARY, ha="left", va="top")
+    fig.text(0.03, 0.942, subtitle, fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
 
     handles = [
         mpatches.Patch(facecolor=g_styles[g]["color"], label=clean_habitat_label(g))

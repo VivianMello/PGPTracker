@@ -258,3 +258,31 @@ def clean_habitat_label(raw: str) -> str:
     if low in aliases:
         return aliases[low]
     return s.replace("_", " ").title() if s.islower() else s
+
+
+METADATA_VAR_DISPLAY: Dict[str, str] = {
+    "ph": "pH",
+    "temperature_deg_c": "Temperature (°C)",
+    "temp_c": "Temperature (°C)",
+    "elevation_m": "Elevation (m)",
+    "salinity_psu": "Salinity (PSU)",
+    "ammonium_umol_per_l": "Ammonium (µmol/L)",
+    "nitrate_umol_per_l": "Nitrate (µmol/L)",
+    "phosphate_umol_per_l": "Phosphate (µmol/L)",
+}
+
+
+def format_metadata_var(raw: str, n: Optional[int] = None) -> str:
+    """Format raw snake_case metadata variable names cleanly, optionally appending (n=X)."""
+    s = str(raw).strip()
+    key = s.lower()
+    if key in METADATA_VAR_DISPLAY:
+        label = METADATA_VAR_DISPLAY[key]
+    else:
+        label = s.replace("_", " ").strip()
+        if label.islower():
+            label = label.capitalize()
+    if n is not None:
+        return f"{label} (n={int(n)})"
+    return label
+

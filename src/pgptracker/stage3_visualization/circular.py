@@ -124,21 +124,27 @@ def build_circular_pgpt(
     eff_col = "epsilon_sq" if "epsilon_sq" in da_df.columns else (
         "cliffs_delta" if "cliffs_delta" in da_df.columns else None
     )
+    has_eff = eff_col is not None
     df = da_df.copy()
     df["Lv2"] = df["Feature"].map(lambda f: get_lv2_category(f, lv3_map))
     df["display"] = df["Feature"].map(format_pgpt_name)
     df["neglog10_q"] = -np.log10(np.clip(df["q_value"].astype(float), 1e-300, 1.0))
-    df["eff_abs"] = df[eff_col].astype(float).abs() if eff_col else df["neglog10_q"]
+    df["eff_abs"] = df[eff_col].astype(float).abs() if has_eff else np.nan
+    df["sort_key"] = df["eff_abs"].fillna(df["neglog10_q"])
 
     if top_n is not None and len(df) > top_n:
-        df = df.sort_values(["eff_abs", "neglog10_q"], ascending=[False, False]).head(top_n).copy()
+        df = df.sort_values(["sort_key", "neglog10_q"], ascending=[False, False]).head(top_n).copy()
 
     n_sig = int((df["q_value"].astype(float) < 0.05).sum())
-    eff_min, eff_max = float(df["eff_abs"].min()), float(df["eff_abs"].max())
     nlq_min, nlq_max = float(df["neglog10_q"].min()), float(df["neglog10_q"].max())
-    eff_axis_max = max(0.1, math.ceil(eff_max * 10.0) / 10.0) if eff_col == "epsilon_sq" else max(0.5, math.ceil(eff_max * 10.0) / 10.0)
-    if eff_col == "epsilon_sq" and eff_axis_max < 0.70 and eff_max <= 0.70:
-        eff_axis_max = 0.70
+    if has_eff:
+        eff_min, eff_max = float(df["eff_abs"].min()), float(df["eff_abs"].max())
+        eff_axis_max = max(0.1, math.ceil(eff_max * 10.0) / 10.0) if eff_col == "epsilon_sq" else max(0.5, math.ceil(eff_max * 10.0) / 10.0)
+        if eff_col == "epsilon_sq" and eff_axis_max < 0.70 and eff_max <= 0.70:
+            eff_axis_max = 0.70
+    else:
+        eff_min = eff_max = 0.0
+        eff_axis_max = 1.0
     nlq_axis_max = max(2.0, float(math.ceil(nlq_max)))
 
     ordered_lv2 = [k for k in LV2_META if k in set(df["Lv2"])]
@@ -167,7 +173,7 @@ def build_circular_pgpt(
         lv2 = sector.name
         lmeta = LV2_META.get(lv2, LV2_META["OTHER"])
         color = lmeta["color"]
-        sub = df[df["Lv2"] == lv2].sort_values("eff_abs", ascending=False).reset_index(drop=True)
+        sub = df[df["Lv2"] == lv2].sort_values("sort_key", ascending=False).reset_index(drop=True)
         xs = np.arange(len(sub)) + 0.5
 
         t_band = sector.add_track((r_band_in, r_band_out))
@@ -188,37 +194,38 @@ def build_circular_pgpt(
         for xi, row in zip(xs, sub.itertuples()):
             _draw_radial_label(sector, float(xi), row.display, r=r_label, size=lbl_size, color=INK_PRIMARY)
 
-        # Middle track: effect size bars
-        t_eff = sector.add_track(r_eff)
-        t_eff.axis(fc="#F8FAFC", ec=RULE_HAIRLINE, lw=0.5)
-        for frac in (0.33, 0.67):
-            gv = eff_axis_max * frac
-            t_eff.line([0, sector.size], [gv, gv], vmin=0, vmax=eff_axis_max, color=RULE_HAIRLINE, lw=0.45, zorder=1)
-        t_eff.bar(
-            xs,
-            sub["eff_abs"].to_numpy(),
-            width=0.62 if is_compact else 0.68,
-            vmin=0,
-            vmax=eff_axis_max,
-            fc=color,
-            ec="none",
-            alpha=0.88,
-            zorder=3,
-        )
-        if s_idx == 0:
-            mid = eff_axis_max / 2.0
-            t_eff.yticks(
-                [0.0, mid, eff_axis_max],
-                labels=["0", f"{mid:.2f}", f"{eff_axis_max:.1f}"],
+        # Middle track: effect size bars (only when real effect column exists; avoid duplicating -log10 q_FDR)
+        if has_eff:
+            t_eff = sector.add_track(r_eff)
+            t_eff.axis(fc="#F8FAFC", ec=RULE_HAIRLINE, lw=0.5)
+            for frac in (0.33, 0.67):
+                gv = eff_axis_max * frac
+                t_eff.line([0, sector.size], [gv, gv], vmin=0, vmax=eff_axis_max, color=RULE_HAIRLINE, lw=0.45, zorder=1)
+            t_eff.bar(
+                xs,
+                sub["eff_abs"].to_numpy(),
+                width=0.62 if is_compact else 0.68,
                 vmin=0,
                 vmax=eff_axis_max,
-                side="left",
-                tick_length=0.8,
-                label_size=max(5.0, fonts["tick_pt"] - 1.6),
-                label_margin=0.6,
-                line_kws={"color": INK_MUTED, "lw": 0.5},
-                text_kws={"color": INK_SECONDARY},
+                fc=color,
+                ec="none",
+                alpha=0.88,
+                zorder=3,
             )
+            if s_idx == 0:
+                mid = eff_axis_max / 2.0
+                t_eff.yticks(
+                    [0.0, mid, eff_axis_max],
+                    labels=["0", f"{mid:.2f}", f"{eff_axis_max:.1f}"],
+                    vmin=0,
+                    vmax=eff_axis_max,
+                    side="left",
+                    tick_length=0.8,
+                    label_size=max(5.0, fonts["tick_pt"] - 1.6),
+                    label_margin=0.6,
+                    line_kws={"color": INK_MUTED, "lw": 0.5},
+                    text_kws={"color": INK_SECONDARY},
+                )
 
         # Inner track: dominant habitat dot+shape OR -log10(q_FDR) lollipops
         if show_dominant_habitat and dom_map:
@@ -297,7 +304,7 @@ def build_circular_pgpt(
         ha="center", va="center", fontsize=fonts["base_pt"], color=INK_PRIMARY, linespacing=1.35, weight="medium",
     )
 
-    eff_lbl = "epsilon²" if eff_col == "epsilon_sq" else "|Cliff's delta|" if eff_col == "cliffs_delta" else "effect"
+    eff_lbl = "epsilon²" if eff_col == "epsilon_sq" else "|Cliff's delta|" if eff_col == "cliffs_delta" else None
     if title is None:
         title = (
             f"Top {len(df)} differentiated PGPTs and dominant groups"
@@ -306,7 +313,10 @@ def build_circular_pgpt(
             if top_n is not None
             else f"All {len(df)} PGPTs by PLaBAse Lv2 category"
         )
-    subtitle = f"Effect size ({eff_lbl}: {eff_min:.2f} to {eff_max:.2f}) and significance (-log10 q_FDR: {nlq_min:.2f} to {nlq_max:.2f})"
+    if has_eff and eff_lbl:
+        subtitle = f"Effect size ({eff_lbl}: {eff_min:.2f} to {eff_max:.2f}) and significance (-log10 q_FDR: {nlq_min:.2f} to {nlq_max:.2f})"
+    else:
+        subtitle = f"No effect-size column; showing significance only (-log10 q_FDR: {nlq_min:.2f} to {nlq_max:.2f})"
     if n_sig == 0:
         subtitle += " [0 passed FDR q < 0.05]"
 
@@ -327,10 +337,14 @@ def build_circular_pgpt(
             )
             for g in groups
         ]
-        bar_handles = [
-            mpatches.Patch(facecolor=COL_SLATE, edgecolor="none", alpha=0.88, label=f"Middle bars: {eff_lbl} (0 to {eff_axis_max:.1f})"),
-            plt.Line2D([0], [0], linestyle="None", marker="", label="Inner values: -log10(q_FDR)"),
-        ]
+        bar_handles = []
+        if has_eff and eff_lbl:
+            bar_handles.append(
+                mpatches.Patch(facecolor=COL_SLATE, edgecolor="none", alpha=0.88, label=f"Middle bars: {eff_lbl} (0 to {eff_axis_max:.1f})")
+            )
+        bar_handles.append(
+            plt.Line2D([0], [0], linestyle="None", marker="", label="Inner values: -log10(q_FDR)")
+        )
         fig.legend(
             handles=hab_handles, loc="lower center", bbox_to_anchor=(0.5, 0.048),
             ncol=min(5, max(2, len(hab_handles))), frameon=False, fontsize=fonts["legend_pt"],
@@ -339,12 +353,16 @@ def build_circular_pgpt(
         )
         fig.legend(
             handles=bar_handles, loc="lower center", bbox_to_anchor=(0.5, 0.012),
-            ncol=2, frameon=False, fontsize=fonts["legend_pt"] - 0.3,
+            ncol=max(1, len(bar_handles)), frameon=False, fontsize=fonts["legend_pt"] - 0.3,
             labelcolor=INK_SECONDARY, columnspacing=1.4,
         )
     else:
-        handles = [
-            mpatches.Patch(facecolor=COL_SLATE, edgecolor="none", alpha=0.88, label=f"Middle bars: {eff_lbl} (0 to {eff_axis_max:.1f}, sorted descending per sector)"),
+        handles = []
+        if has_eff and eff_lbl:
+            handles.append(
+                mpatches.Patch(facecolor=COL_SLATE, edgecolor="none", alpha=0.88, label=f"Middle bars: {eff_lbl} (0 to {eff_axis_max:.1f}, sorted descending per sector)")
+            )
+        handles += [
             plt.Line2D([0], [0], color="#64748B", lw=1.0, marker="o", markersize=4.8, markerfacecolor=INK_PRIMARY, markeredgecolor=BG_WHITE, label=f"Inner lollipops: -log10(q_FDR) ({nlq_min:.2f} to {nlq_max:.2f}; scale 0 to {int(nlq_axis_max)})"),
             plt.Line2D([0], [0], color=COL_AMBER, lw=0.95, ls="--", label="Significance threshold: q_FDR = 0.05 (-log10 = 1.30)"),
         ]

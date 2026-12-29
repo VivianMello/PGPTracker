@@ -550,3 +550,87 @@ def test_cli_plot_help_new_flags():
     ):
         assert flag in proc.stdout
 
+
+@_SKIP_VIZ
+def test_boruta_strict_confirmed_filter():
+    bdf = pd.DataFrame({
+        "Feature": ["A", "B", "C", "D"],
+        "Decision": ["Confirmed", "Tentative", "Rejected", "confirmed"],
+    })
+    got = circular_advanced._extract_boruta_confirmed(bdf)
+    assert got == {"A", "D"}
+
+
+def test_format_metadata_var_labels():
+    assert labels.format_metadata_var("nitrate_umol_per_l", n=4) == "Nitrate (µmol/L) (n=4)"
+    assert labels.format_metadata_var("ammonium_umol_per_l", n=4) == "Ammonium (µmol/L) (n=4)"
+    assert labels.format_metadata_var("phosphate_umol_per_l", n=4) == "Phosphate (µmol/L) (n=4)"
+    assert labels.format_metadata_var("temperature_deg_c", n=66) == "Temperature (°C) (n=66)"
+    assert labels.format_metadata_var("salinity_psu", n=14) == "Salinity (PSU) (n=14)"
+    assert labels.format_metadata_var("elevation_m", n=66) == "Elevation (m) (n=66)"
+    assert labels.format_metadata_var("ph", n=66) == "pH (n=66)"
+    assert labels.format_metadata_var("custom_metric") == "Custom metric"
+
+
+@_SKIP_VIZ
+def test_chart11_missing_lineage_honesty_note(tmp_path):
+    _, _, _, _, meta_df, _, _, _, _, strat_otu, strat_tax = _make_synthetic_stage2(tmp_path)
+    bare_tax = strat_tax.copy()
+    bare_tax["Taxon"] = [
+        "Burkholderiaceae",
+        "Comamonadaceae",
+        "Streptomycetaceae",
+        "Bacillaceae",
+        "Bacillaceae",
+        "Flavobacteriaceae",
+    ]
+    written = trees.build_circular_taxonomic_tree_pgpt(
+        strat_otu, bare_tax, tmp_path,
+        meta_df=meta_df, group_col="Group", stem="11_bare", formats=("svg",),
+    )
+    assert len(written) == 1 and written[0].exists()
+    svg_txt = written[0].read_text(encoding="utf-8")
+    assert "lacks Phylum/Class/Order" in svg_txt
+    assert "Uncl Phylum" not in svg_txt
+
+
+@_SKIP_VIZ
+def test_chart12_sample_id_truncation_and_hide():
+    assert trees._format_sample_label("VERY_LONG_EMP_SAMPLE_ID_123456", n_samples=12, max_len=12) == "LE_ID_123456"
+    assert trees._format_sample_label("VERY_LONG_EMP_SAMPLE_ID_123456", n_samples=66, max_len=12) == ""
+    assert trees._format_sample_label("S01", n_samples=12, max_len=12) == "S01"
+
+
+@_SKIP_VIZ
+def test_gradients_exclude_replicate_and_low_n():
+    rng = np.random.default_rng(7)
+    samps = [f"S{i}" for i in range(16)]
+    meta = pd.DataFrame({
+        "Replicate": list(range(1, 17)),
+        "pH": rng.uniform(5.0, 8.0, 16),
+        "Nitrate": [0.1, 0.2, 0.3, 0.4] + [np.nan] * 12,
+    }, index=samps)
+    detected = gradients.detect_numeric_metadata_cols(meta)
+    assert "pH" in detected
+    assert "Replicate" not in detected
+    assert "Nitrate" not in detected
+
+    scores = pd.DataFrame({"Sample": samps, "PC1": rng.normal(size=16), "PC2": rng.normal(size=16)})
+    envfit = gradients.compute_envfit_vectors(scores, meta, ["pH", "Nitrate"])
+    assert list(envfit["Variable"]) == ["pH"]
+
+
+@_SKIP_VIZ
+def test_circular_no_effect_size_no_duplication(tmp_path):
+    da = pd.DataFrame({
+        "Feature": ["NITROGEN_ACQUISITION", "PHOSPHATE_SOLUBILIZATION", "CE-SPORE_PRODUCTION"],
+        "p_value": [0.05, 0.12, 0.30],
+        "q_value": [0.24, 0.35, 0.60],
+    })
+    written = circular.build_circular_pgpt(
+        da, tmp_path, stem="circ_no_eff", top_n=16, show_dominant_habitat=False, formats=("svg",),
+    )
+    svg_txt = written[0].read_text(encoding="utf-8")
+    assert "No effect-size column" in svg_txt
+    assert "Middle bars" not in svg_txt
+

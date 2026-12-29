@@ -16,15 +16,24 @@ import re
 from typing import Dict, List, Optional, Sequence
 
 import matplotlib.colors as mcolors
+import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from adjustText import adjust_text
+from matplotlib.patches import ConnectionPatch
 from scipy.stats import f as f_dist
 from scipy.stats import spearmanr
 from statsmodels.stats.multitest import multipletests
 
-from pgptracker.stage3_visualization.labels import clean_habitat_label, format_pgpt_name
+from pgptracker.stage3_visualization.labels import (
+    LV2_META,
+    clean_habitat_label,
+    format_metadata_var,
+    format_pgpt_name,
+    get_lv2_category,
+    load_plabase_lv3_to_lv2,
+)
 from pgptracker.stage3_visualization.tokens import (
     BG_WHITE,
     CMAP_DIVERGING,
@@ -34,6 +43,8 @@ from pgptracker.stage3_visualization.tokens import (
     INK_PRIMARY,
     INK_SECONDARY,
     RULE_HAIRLINE,
+    ZOOM_EDGE,
+    ZOOM_FILL,
     assign_group_style,
     journal_figsize,
     preset_fonts,
@@ -42,18 +53,23 @@ from pgptracker.stage3_visualization.tokens import (
 
 logger = logging.getLogger(__name__)
 
-_ID_COL_RE = re.compile(r"(?:^|_)(?:sample|id|barcode|primer|seq|accession|sra|biosample|run)(?:$|_)", re.I)
+_ID_COL_RE = re.compile(
+    r"(?:^|_)(?:sample|id|barcode|primer|seq|accession|sra|biosample|run|"
+    r"replicate|rep|batch|plot|block|index|well|plate|lane)(?:$|_)",
+    re.I,
+)
 
 
 def detect_numeric_metadata_cols(
     meta_df: Optional[pd.DataFrame],
     numeric_cols: Optional[Sequence[str]] = None,
     *,
-    min_non_null: int = 3,
+    min_non_null: int = 10,
 ) -> List[str]:
     """
-    Auto-detect valid numeric metadata columns (excluding IDs, barcodes, and constants
-    with < 2 unique values or < min_non_null finite entries), or validate explicit numeric_cols.
+    Auto-detect valid numeric metadata columns (excluding IDs, technical replicates,
+    barcodes, constants with < 2 unique values, or < min_non_null finite entries),
+    or validate explicit numeric_cols.
     """
     if meta_df is None or meta_df.empty:
         return []
@@ -66,12 +82,14 @@ def detect_numeric_metadata_cols(
         if numeric_cols is None and _ID_COL_RE.search(str(col)):
             continue
         series = pd.to_numeric(meta_df[col], errors="coerce")
-        # Require at least half of non-null original values to be numeric when auto-detecting
+        # Require at least 80% of non-null original values to be numeric when auto-detecting
         orig_non_null = meta_df[col].notna().sum()
         num_non_null = int(np.isfinite(series.to_numpy(dtype=float)).sum())
         if numeric_cols is None and (orig_non_null == 0 or num_non_null / orig_non_null < 0.8):
             continue
-        if num_non_null < min_non_null:
+        min_req = min_non_null if numeric_cols is None else 3
+        if num_non_null < min_req:
+            logger.info("Skipping metadata column '%s' (n=%d < %d).", col, num_non_null, min_req)
             continue
         uniq = series.dropna().nunique()
         if uniq < 2:
@@ -134,11 +152,14 @@ def compute_envfit_vectors(
     meta_df: pd.DataFrame,
     numeric_cols: Sequence[str],
     pc_cols: tuple[str, str] = ("PC1", "PC2"),
+    *,
+    min_n: int = 10,
 ) -> pd.DataFrame:
     """
     Compute vegan envfit-style OLS projection of each numeric metadata variable onto
-    (PC1, PC2) after dropping NaN rows. Returns unit vector components (vec_x, vec_y),
-    R2, F-statistic, p_value, and BH-FDR q_value.
+    (PC1, PC2) after dropping NaN rows. Skips variables with fewer than min_n valid
+    observations (default 10) to avoid overfitting 2-predictor OLS (e.g. n=4 -> df_res=1).
+    Returns unit vector components (vec_x, vec_y), R2, F-statistic, p_value, and BH-FDR q_value.
     """
     cols = ["Variable", "n", "vec_x", "vec_y", "r_squared", "f_stat", "p_value", "q_value"]
     if pca_scores_df is None or pca_scores_df.empty or meta_df is None or not numeric_cols:
@@ -157,7 +178,7 @@ def compute_envfit_vectors(
     meta = meta_df.copy()
     meta.index = meta.index.astype(str)
     common = [s for s in df.index if s in meta.index]
-    if len(common) < 4:
+    if len(common) < max(4, min_n):
         return pd.DataFrame(columns=cols)
 
     coords_all = df.loc[common, list(pc_cols)].to_numpy(dtype=float)
@@ -169,7 +190,8 @@ def compute_envfit_vectors(
         y_all = pd.to_numeric(meta.loc[common, var], errors="coerce").to_numpy(dtype=float)
         mask = np.isfinite(y_all) & np.isfinite(coords_all).all(axis=1)
         n = int(mask.sum())
-        if n < 4:
+        if n < max(4, min_n):
+            logger.info("Skipping envfit OLS for '%s' (n=%d < %d).", var, n, max(4, min_n))
             continue
         X = coords_all[mask]
         y = y_all[mask]
@@ -275,6 +297,7 @@ def build_environmental_gradients(
             written += _plot_pca_envfit(
                 pca_scores_df, meta_df, group_col, envfit_df, out_dir,
                 pca_variance_df=pca_variance_df,
+                clr_df=clr_df,
                 stem=stem_biplot, fonts=fonts, journal=journal, formats=formats, dpi=dpi,
             )
 
@@ -295,6 +318,7 @@ def _plot_pca_envfit(
     out_dir: pathlib.Path,
     *,
     pca_variance_df: Optional[pd.DataFrame],
+    clr_df: Optional[pd.DataFrame] = None,
     stem: str,
     fonts: Dict[str, float],
     journal: str,
@@ -312,83 +336,210 @@ def _plot_pca_envfit(
     meta.index = meta.index.astype(str)
     common = [s for s in df.index if s in meta.index]
     coords = df.loc[common, ["PC1", "PC2"]]
-    grps = meta.loc[common, group_col].astype(str) if group_col in meta.columns else pd.Series(["All"] * len(common), index=common)
+    grps = (
+        meta.loc[common, group_col].astype(str)
+        if group_col in meta.columns
+        else pd.Series(["All"] * len(common), index=common)
+    )
 
+    # Canonical group order matches ordination.py (03) and trees.py (12)
     unique_groups = sorted(grps.dropna().unique().tolist())
+    emp_pref = [
+        "dry lake",
+        "agricultural soil",
+        "plant-associated habitat",
+        "biofilter",
+        "extreme high temperature habitat",
+    ]
+    if all(g in unique_groups for g in emp_pref):
+        unique_groups = emp_pref + [g for g in unique_groups if g not in emp_pref]
     g_styles = assign_group_style(unique_groups)
 
-    w_in, h_in = journal_figsize(journal, aspect=0.72)
-    fig, ax = plt.subplots(figsize=(w_in, h_in), facecolor=BG_WHITE)
-    ax.set_facecolor(BG_WHITE)
-    ax.axhline(0, color=RULE_HAIRLINE, lw=0.7, zorder=1)
-    ax.axvline(0, color=RULE_HAIRLINE, lw=0.7, zorder=1)
+    # Detect outlier compression along PC1 (same rule as ordination.py)
+    plot_df = coords.copy()
+    plot_df["_grp"] = grps
+    group_medians = plot_df.groupby("_grp")["PC1"].median()
+    core_span = max(1e-6, float(plot_df["PC1"].quantile(0.90) - plot_df["PC1"].quantile(0.10)))
+    full_span = max(1e-6, float(plot_df["PC1"].max() - plot_df["PC1"].min()))
+    outlier_groups = [
+        g for g in unique_groups
+        if abs(float(group_medians[g]) - float(plot_df["PC1"].median())) > 2.2 * core_span
+    ]
+    use_zoom = bool(outlier_groups) and (full_span > 2.5 * core_span)
+
+    # Extract % variance from pca_variance_df (or compute from clr_df for legacy Stage 2 runs)
+    pc1_pct = pc2_pct = None
+    if pca_variance_df is not None and not pca_variance_df.empty and len(pca_variance_df) >= 2:
+        var_col = (
+            "explained_variance_ratio"
+            if "explained_variance_ratio" in pca_variance_df.columns
+            else next((c for c in pca_variance_df.columns if "var" in c.lower() or "prop" in c.lower()), None)
+        )
+        if var_col is not None:
+            v1, v2 = float(pca_variance_df[var_col].iloc[0]), float(pca_variance_df[var_col].iloc[1])
+            scale = 100.0 if max(v1, v2) <= 1.0 else 1.0
+            pc1_pct, pc2_pct = v1 * scale, v2 * scale
+    elif clr_df is not None and not clr_df.empty:
+        try:
+            from sklearn.decomposition import PCA as _PCA
+
+            common_clr = [s for s in common if s in clr_df.columns]
+            if len(common_clr) >= 2 and clr_df.shape[0] >= 2:
+                _pca = _PCA(n_components=2, random_state=42).fit(clr_df[common_clr].T.to_numpy(dtype=float))
+                pc1_pct = float(_pca.explained_variance_ratio_[0]) * 100.0
+                pc2_pct = float(_pca.explained_variance_ratio_[1]) * 100.0
+        except Exception:
+            pass
+
+    w_in, h_in = journal_figsize(journal, aspect=0.62 if use_zoom else 0.72)
+    if use_zoom:
+        fig, (ax_a, ax_b) = plt.subplots(
+            1, 2, figsize=(w_in, h_in), facecolor=BG_WHITE,
+            gridspec_kw={"width_ratios": [1.0, 1.32], "wspace": 0.24},
+        )
+    else:
+        fig, ax_a = plt.subplots(figsize=(w_in, h_in), facecolor=BG_WHITE)
+        ax_b = ax_a
+
+    # Core zoom bounds
+    core_df = plot_df[~plot_df["_grp"].isin(outlier_groups)] if use_zoom else plot_df
+    c_xmin, c_xmax = float(core_df["PC1"].min()), float(core_df["PC1"].max())
+    c_ymin, c_ymax = float(core_df["PC2"].min()), float(core_df["PC2"].max())
+    pad_x = max(0.35, (c_xmax - c_xmin) * 0.22)
+    pad_y = max(0.25, (c_ymax - c_ymin) * 0.14)
+    zx0, zx1 = c_xmin - pad_x, c_xmax + pad_x
+    zy0, zy1 = c_ymin - pad_y, c_ymax + pad_y
+
+    if use_zoom:
+        ax_a.add_patch(
+            mpatches.Rectangle(
+                (zx0, zy0), zx1 - zx0, zy1 - zy0,
+                facecolor=ZOOM_FILL, edgecolor=ZOOM_EDGE, lw=0.75, ls="--", alpha=0.75, zorder=0,
+            )
+        )
 
     for grp in unique_groups:
         mask = grps == grp
         st = g_styles[grp]
-        ax.scatter(
+        n_g = int(mask.sum())
+        ax_a.scatter(
             coords.loc[mask, "PC1"], coords.loc[mask, "PC2"],
-            s=36, c=st["color"], marker=st["marker"],
-            edgecolors=BG_WHITE, lw=0.5, alpha=0.86,
-            label=clean_habitat_label(grp), zorder=3,
+            s=32, c=st["color"], marker=st["marker"],
+            edgecolors=BG_WHITE, lw=0.45, alpha=0.88,
+            label=f"{clean_habitat_label(grp)} (n={n_g})", zorder=3,
         )
+        if use_zoom and grp not in outlier_groups:
+            ax_b.scatter(
+                coords.loc[mask, "PC1"], coords.loc[mask, "PC2"],
+                s=36, c=st["color"], marker=st["marker"],
+                edgecolors=BG_WHITE, lw=0.45, alpha=0.88, zorder=3,
+            )
 
-    # Scale envfit arrows proportionally to sqrt(R2) relative to axis bounds so none clip off-screen
-    x_half = max(float(np.abs(coords["PC1"]).max()), 1.0)
-    y_half = max(float(np.abs(coords["PC2"]).max()), 1.0)
-    arrow_scale = 0.68 * min(x_half, y_half)
+    if use_zoom:
+        for grp in outlier_groups:
+            ot = plot_df[plot_df["_grp"] == grp]
+            note = f"{clean_habitat_label(grp)} (n={len(ot)})"
+            ax_a.text(
+                float(ot["PC1"].mean()), float(ot["PC2"].max()) + 0.35,
+                note, ha="center", va="bottom",
+                fontsize=max(5.5, fonts["label_pt"] - 0.8),
+                color=g_styles[grp]["color"], weight="medium",
+            )
+
+    # Project envfit vectors onto target panel (ax_b when zoomed)
+    target_ax = ax_b if use_zoom else ax_a
+    x_span = (zx1 - zx0) if use_zoom else max(float(coords["PC1"].max() - coords["PC1"].min()), 1.0)
+    y_span = (zy1 - zy0) if use_zoom else max(float(coords["PC2"].max() - coords["PC2"].min()), 1.0)
+    arrow_scale = 0.42 * min(x_span, y_span)
+
+    cx0 = (zx0 + zx1) / 2.0 if use_zoom else 0.0
+    cy0 = (zy0 + zy1) / 2.0 if use_zoom else 0.0
 
     texts = []
-    max_ax_x = x_half
-    max_ax_y = y_half
     for row in envfit_df.itertuples():
         length = math.sqrt(max(0.0, float(row.r_squared))) * arrow_scale
         dx, dy = float(row.vec_x) * length, float(row.vec_y) * length
-        max_ax_x = max(max_ax_x, abs(dx) * 1.15)
-        max_ax_y = max(max_ax_y, abs(dy) * 1.15)
         is_sig = float(row.q_value) < 0.05
         col = COL_AMBER if is_sig else COL_SLATE
-        ax.annotate(
+        target_ax.annotate(
             "",
-            xy=(dx, dy),
-            xytext=(0.0, 0.0),
+            xy=(cx0 + dx, cy0 + dy),
+            xytext=(cx0, cy0),
             arrowprops={
-                "arrowstyle": "-|>",
+                "arrowstyle": "-|>,head_length=0.38,head_width=0.20",
                 "color": col,
-                "lw": 1.4 if is_sig else 0.9,
+                "lw": 1.35 if is_sig else 0.85,
                 "alpha": 0.92 if is_sig else 0.65,
             },
             zorder=4,
         )
-        lbl = f"{row.Variable} (R²={row.r_squared:.2f}{'*' if is_sig else ''})"
+        disp = format_metadata_var(row.Variable, n=int(row.n))
+        lbl = f"{disp}\nR²={row.r_squared:.2f}{'*' if is_sig else ''}"
         texts.append(
-            ax.text(dx * 1.08, dy * 1.08, lbl, fontsize=max(5.6, fonts["tick_pt"] - 0.7),
-                    color=INK_PRIMARY if is_sig else INK_SECONDARY,
-                    weight="bold" if is_sig else "normal", zorder=5)
+            target_ax.text(
+                cx0 + dx * 1.12, cy0 + dy * 1.12, lbl,
+                fontsize=max(5.0, fonts["tick_pt"] - 1.2),
+                color=INK_PRIMARY if is_sig else INK_SECONDARY,
+                weight="bold" if is_sig else "normal",
+                bbox={"boxstyle": "round,pad=0.14", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
+                zorder=6,
+            )
         )
-    ax.set_xlim(min(float(coords["PC1"].min()), -max_ax_x * 0.25) - 0.08 * x_half, max(float(coords["PC1"].max()), max_ax_x) + 0.14 * x_half)
-    ax.set_ylim(min(float(coords["PC2"].min()), -max_ax_y) - 0.12 * y_half, max(float(coords["PC2"].max()), max_ax_y) + 0.12 * y_half)
+
+    all_axes = (ax_a, ax_b) if use_zoom else (ax_a,)
+    for ax in all_axes:
+        ax.set_facecolor(BG_WHITE)
+        ax.axhline(0, color=RULE_HAIRLINE, lw=0.65, ls=":", zorder=0)
+        ax.axvline(0, color=RULE_HAIRLINE, lw=0.65, ls=":", zorder=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color(INK_MUTED)
+        ax.spines["bottom"].set_color(INK_MUTED)
+        ax.tick_params(labelsize=fonts["tick_pt"], colors=INK_SECONDARY)
+
+    pc1_lbl = f"PC1 ({pc1_pct:.1f}% variance)" if pc1_pct is not None else "PC1"
+    pc2_lbl = f"PC2 ({pc2_pct:.1f}% variance)" if pc2_pct is not None else "PC2"
+
+    if use_zoom:
+        full_pad_x = max(0.6, full_span * 0.08)
+        ax_a.set_xlim(float(plot_df["PC1"].min()) - full_pad_x, max(zx1 + 0.35, float(plot_df["PC1"].max()) + 0.5))
+        ax_a.set_ylim(min(zy0 - 0.25, float(plot_df["PC2"].min()) - 0.35), max(zy1 + 0.35, float(plot_df["PC2"].max()) + 0.45))
+        ax_a.set_xlabel(pc1_lbl, fontsize=fonts["label_pt"], color=INK_PRIMARY)
+        ax_a.set_ylabel(pc2_lbl, fontsize=fonts["label_pt"], color=INK_PRIMARY)
+        ax_a.set_title(f"a   Full ordination space (n = {len(plot_df)})", loc="left",
+                       fontsize=fonts["label_pt"] + 0.4, weight="bold", color=INK_PRIMARY)
+
+        ax_b.set_xlim(zx0 - 0.18 * x_span, zx1 + 0.26 * x_span)
+        ax_b.set_ylim(zy0 - 0.14 * y_span, zy1 + 0.14 * y_span)
+        ax_b.set_xlabel(pc1_lbl, fontsize=fonts["label_pt"], color=INK_PRIMARY)
+        ax_b.set_ylabel("", fontsize=fonts["label_pt"], color=INK_PRIMARY)
+        ax_b.set_title(f"b   Core zoom + envfit vectors ({len(envfit_df)} variables)", loc="left",
+                       fontsize=fonts["label_pt"] + 0.4, weight="bold", color=INK_PRIMARY)
+        for y_box, y_axb in ((zy1, 1.0), (zy0, 0.0)):
+            fig.add_artist(
+                ConnectionPatch(
+                    xyA=(zx1, y_box), coordsA=ax_a.transData,
+                    xyB=(0.0, y_axb), coordsB=ax_b.transAxes,
+                    color="#94A3B8", lw=0.75, ls=":", clip_on=False, zorder=1,
+                )
+            )
+    else:
+        ax_a.set_xlim(float(coords["PC1"].min()) - 0.18 * x_span, float(coords["PC1"].max()) + 0.22 * x_span)
+        ax_a.set_ylim(float(coords["PC2"].min()) - 0.18 * y_span, float(coords["PC2"].max()) + 0.18 * y_span)
+        ax_a.set_xlabel(pc1_lbl, fontsize=fonts["label_pt"], color=INK_PRIMARY)
+        ax_a.set_ylabel(pc2_lbl, fontsize=fonts["label_pt"], color=INK_PRIMARY)
+
     if texts:
         try:
-            adjust_text(texts, ax=ax, expand=(1.15, 1.2))
+            adjust_text(
+                texts, ax=target_ax,
+                arrowprops={"arrowstyle": "-", "color": INK_MUTED, "lw": 0.45, "alpha": 0.75},
+                expand=(1.25, 1.35),
+                force_text=(0.5, 0.65),
+                force_points=(0.25, 0.35),
+            )
         except Exception:
             pass
-
-    pc1_pct = pc2_pct = None
-    if pca_variance_df is not None and not pca_variance_df.empty:
-        var_col = next((c for c in pca_variance_df.columns if "var" in c.lower() or "prop" in c.lower()), None)
-        if var_col and len(pca_variance_df) >= 2:
-            v1, v2 = float(pca_variance_df[var_col].iloc[0]), float(pca_variance_df[var_col].iloc[1])
-            scale = 100.0 if max(v1, v2) <= 1.0 else 1.0
-            pc1_pct, pc2_pct = v1 * scale, v2 * scale
-
-    ax.set_xlabel(f"PC1 ({pc1_pct:.1f}%)" if pc1_pct is not None else "PC1", fontsize=fonts["label_pt"], color=INK_PRIMARY)
-    ax.set_ylabel(f"PC2 ({pc2_pct:.1f}%)" if pc2_pct is not None else "PC2", fontsize=fonts["label_pt"], color=INK_PRIMARY)
-    ax.tick_params(labelsize=fonts["tick_pt"], colors=INK_SECONDARY)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.spines["left"].set_color(RULE_HAIRLINE)
-    ax.spines["bottom"].set_color(RULE_HAIRLINE)
 
     n_sig = int((envfit_df["q_value"] < 0.05).sum())
     fig.text(0.03, 0.98, "PCA ordination with environmental gradient vectors",
@@ -397,12 +548,15 @@ def _plot_pca_envfit(
              f"Arrow length proportional to sqrt(R²); orange arrows indicate q_FDR < 0.05 ({n_sig}/{len(envfit_df)} variables)",
              fontsize=max(6.2, fonts["base_pt"] - 0.6), color=INK_SECONDARY, ha="left", va="top")
 
-    ax.legend(
-        loc="upper center", bbox_to_anchor=(0.5, -0.15),
-        ncol=min(5, max(2, len(unique_groups))), frameon=False,
+    handles, labels_leg = ax_a.get_legend_handles_labels()
+    fig.legend(
+        handles, labels_leg,
+        loc="lower center", bbox_to_anchor=(0.5, 0.015),
+        ncol=min(5, max(2, len(handles))), frameon=False,
         fontsize=max(5.5, fonts["legend_pt"] - 0.5), labelcolor=INK_SECONDARY,
+        handletextpad=0.3, columnspacing=1.0,
     )
-    fig.subplots_adjust(top=0.84, bottom=0.22, left=0.10, right=0.96)
+    fig.subplots_adjust(top=0.82, bottom=0.20, left=0.09, right=0.97)
     written = save_figure(fig, out_dir, stem, formats=formats, dpi=dpi)
     plt.close(fig)
     return written
@@ -420,21 +574,33 @@ def _plot_gradient_heatmap(
     dpi: int,
 ) -> List[pathlib.Path]:
     # Select top PGPTs ranked by strongest |spearman_r| across variables
-    top_feats = (
+    top_max_r = (
         grad_df.assign(_abs_r=grad_df["spearman_r"].abs())
         .groupby("Feature")["_abs_r"]
         .max()
         .sort_values(ascending=False)
         .head(max_pgpts)
-        .index.tolist()
     )
+    lv3_map = load_plabase_lv3_to_lv2()
+    lv2_order = {k: i for i, k in enumerate(LV2_META.keys())}
+    feat_meta = pd.DataFrame({
+        "Feature": top_max_r.index,
+        "max_r": top_max_r.values,
+        "Lv2": [get_lv2_category(f, lv3_map) for f in top_max_r.index],
+    })
+    feat_meta["_ord"] = feat_meta["Lv2"].map(lambda k: lv2_order.get(k, len(lv2_order)))
+    feat_meta = feat_meta.sort_values(["_ord", "max_r"], ascending=[True, False]).reset_index(drop=True)
+    top_feats = feat_meta["Feature"].tolist()
+
     sub = grad_df[grad_df["Feature"].isin(top_feats)].copy()
     r_mat = sub.pivot_table(index="Feature", columns="Variable", values="spearman_r", aggfunc="first").reindex(top_feats)
     q_mat = sub.pivot_table(index="Feature", columns="Variable", values="q_value", aggfunc="first").reindex(top_feats)
+    var_n = sub.groupby("Variable")["n"].max().to_dict() if "n" in sub.columns else {}
 
     display_rows = [format_pgpt_name(f) for f in r_mat.index]
+    display_cols = [format_metadata_var(str(c), n=int(var_n[c]) if c in var_n else None) for c in r_mat.columns]
     n_rows, n_cols = r_mat.shape
-    aspect = min(1.05, max(0.48, 0.042 * n_rows + 0.24))
+    aspect = min(1.08, max(0.50, 0.044 * n_rows + 0.28))
     w_in, h_in = journal_figsize(journal, aspect=aspect)
     fig, ax = plt.subplots(figsize=(w_in, h_in), facecolor=BG_WHITE)
 
@@ -451,9 +617,15 @@ def _plot_gradient_heatmap(
                 ax.text(j, i, "*", ha="center", va="center", color=txt_col,
                         fontsize=max(7.0, fonts["base_pt"] + 0.8), weight="bold")
 
+    # Subtle horizontal dividers between PLaBAse Lv2 category blocks
+    lv2_seq = feat_meta["Lv2"].tolist()
+    for i in range(1, n_rows):
+        if lv2_seq[i] != lv2_seq[i - 1]:
+            ax.axhline(i - 0.5, color=INK_SECONDARY, lw=0.75, alpha=0.55, zorder=3)
+
     ax.set_xticks(np.arange(n_cols))
-    ax.set_xticklabels([str(c) for c in r_mat.columns], rotation=28, ha="right",
-                       fontsize=max(5.8, fonts["tick_pt"] - 0.3), color=INK_PRIMARY)
+    ax.set_xticklabels(display_cols, rotation=28, ha="right",
+                       fontsize=max(5.6, fonts["tick_pt"] - 0.4), color=INK_PRIMARY)
     ax.set_yticks(np.arange(n_rows))
     ax.set_yticklabels(display_rows, fontsize=max(5.5, fonts["tick_pt"] - 0.5), color=INK_PRIMARY)
 
@@ -472,10 +644,10 @@ def _plot_gradient_heatmap(
     fig.text(0.03, 0.98, "Environmental gradient correlations with PGPTs",
              fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
     fig.text(0.03, 0.925,
-             f"Top {n_rows} PGPTs vs {n_cols} numeric metadata variables (* denotes q_FDR < 0.05; {n_sig} significant pairs)",
-             fontsize=max(6.2, fonts["base_pt"] - 0.6), color=INK_SECONDARY, ha="left", va="top")
+             f"Top {n_rows} PGPTs (grouped by PLaBAse Lv2) vs {n_cols} numeric variables (* denotes q_FDR < 0.05; {n_sig} significant pairs)",
+             fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
 
-    fig.subplots_adjust(top=0.84, bottom=0.18, left=0.28, right=0.91)
+    fig.subplots_adjust(top=0.84, bottom=0.22, left=0.28, right=0.91)
     written = save_figure(fig, out_dir, stem, formats=formats, dpi=dpi)
     plt.close(fig)
     return written
