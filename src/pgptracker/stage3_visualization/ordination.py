@@ -87,6 +87,22 @@ def _ellipse_y_bounds(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
     return ym - y_half, ym + y_half
 
 
+def _align_sign(a: np.ndarray, b: np.ndarray) -> float:
+    """Return correlation sign (+1.0 or -1.0), defaulting to 1.0 for constant or non-finite inputs."""
+    a_arr = np.asarray(a, dtype=float)
+    b_arr = np.asarray(b, dtype=float)
+    mask = np.isfinite(a_arr) & np.isfinite(b_arr)
+    if mask.sum() < 2:
+        return 1.0
+    a_m, b_m = a_arr[mask], b_arr[mask]
+    if np.std(a_m) == 0.0 or np.std(b_m) == 0.0:
+        return 1.0
+    r = float(np.corrcoef(a_m, b_m)[0, 1])
+    if not np.isfinite(r) or r == 0.0:
+        return 1.0
+    return 1.0 if r > 0.0 else -1.0
+
+
 def resolve_pca_inputs(
     pca_scores_df: pd.DataFrame,
     *,
@@ -102,20 +118,28 @@ def resolve_pca_inputs(
         ldf = pca_loadings_df.copy()
         if "Feature" in ldf.columns:
             ldf = ldf.set_index("Feature")
+        if not {"PC1", "PC2"}.issubset(ldf.columns):
+            raise ValueError("pca_loadings_df must contain 'PC1' and 'PC2' columns.")
+        if "explained_variance_ratio" not in pca_variance_df.columns or len(pca_variance_df) < 2:
+            raise ValueError("pca_variance_df must contain 'explained_variance_ratio' with at least 2 rows.")
         var_vals = pca_variance_df["explained_variance_ratio"].astype(float).to_numpy()
         var_pct = (float(var_vals[0]) * 100.0, float(var_vals[1]) * 100.0)
         return ldf[["PC1", "PC2"]].copy(), var_pct, "stage2_tsv"
 
     if clr_df is None:
         raise ValueError("Legacy fallback requires clr_df when pca_loadings.tsv/pca_variance.tsv are absent.")
+    if not {"PC1", "PC2"}.issubset(pca_scores_df.columns):
+        raise ValueError("pca_scores_df must contain 'PC1' and 'PC2' columns.")
 
     common = [s for s in pca_scores_df.index if s in clr_df.columns]
+    if len(common) < 2 or clr_df.shape[0] < 2:
+        raise ValueError("Legacy PCA fallback requires at least 2 shared samples and 2 features.")
     X = clr_df[common].T
     pca = PCA(n_components=2, random_state=42).fit(X.values)
     scores = pca.transform(X.values)
     ref = pca_scores_df.loc[common]
-    s1 = np.sign(np.corrcoef(scores[:, 0], ref["PC1"].values)[0, 1]) or 1.0
-    s2 = np.sign(np.corrcoef(scores[:, 1], ref["PC2"].values)[0, 1]) or 1.0
+    s1 = _align_sign(scores[:, 0], ref["PC1"].values)
+    s2 = _align_sign(scores[:, 1], ref["PC2"].values)
     ldf = pd.DataFrame(pca.components_.T, index=X.columns, columns=["PC1", "PC2"])
     ldf["PC1"] *= s1
     ldf["PC2"] *= s2

@@ -240,6 +240,8 @@ def plot_ml_lollipop(
     dpi: int = 300,
 ) -> List[pathlib.Path]:
     """Horizontal lollipop chart for Random Forest / Lasso feature importances."""
+    if imp_df is None or imp_df.empty:
+        return []
     fonts = preset_fonts(journal)
     val_col = "Importance" if "Importance" in imp_df.columns else (
         "Coefficient" if "Coefficient" in imp_df.columns else imp_df.columns[-1]

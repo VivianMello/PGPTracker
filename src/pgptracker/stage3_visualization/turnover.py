@@ -49,8 +49,19 @@ def compute_turnover_tables(
     Compute per-habitat relative family shares and select top driving families
     by mean relative contribution across habitats (balanced across groups).
     """
-    tax_col = "Taxon" if "Taxon" in strat_tax_df.columns else strat_tax_df.columns[0]
-    pgpt_col = "PGPT" if "PGPT" in strat_tax_df.columns else strat_tax_df.columns[-1]
+    if strat_otu_df is None or strat_otu_df.empty or strat_tax_df is None or strat_tax_df.empty:
+        return [], [], [], {}, {}, {}
+    if meta_df is None or meta_df.empty or not group_col or group_col not in meta_df.columns:
+        return [], [], [], {}, {}, {}
+
+    common_idx = strat_otu_df.index.intersection(strat_tax_df.index)
+    if len(common_idx) == 0:
+        return [], [], [], {}, {}, {}
+    otu_aligned = strat_otu_df.loc[common_idx]
+    tax_aligned = strat_tax_df.loc[common_idx]
+
+    tax_col = "Taxon" if "Taxon" in tax_aligned.columns else tax_aligned.columns[0]
+    pgpt_col = "PGPT" if "PGPT" in tax_aligned.columns else tax_aligned.columns[-1]
 
     groups = sorted(meta_df[group_col].dropna().astype(str).unique().tolist())
     emp_pref = ["dry lake", "agricultural soil", "plant-associated habitat", "biofilter", "extreme high temperature habitat"]
@@ -61,19 +72,19 @@ def compute_turnover_tables(
     hab_means: Dict[str, pd.Series] = {}
     kept_groups: List[str] = []
     for grp in groups:
-        samps = meta_df.index[meta_df[group_col].astype(str) == grp].intersection(strat_otu_df.columns)
+        samps = meta_df.index[meta_df[group_col].astype(str) == grp].intersection(otu_aligned.columns)
         if len(samps) == 0:
             continue
         kept_groups.append(grp)
         hab_counts[grp] = len(samps)
-        hab_means[grp] = strat_otu_df[samps].mean(axis=1)
+        hab_means[grp] = otu_aligned[samps].mean(axis=1)
 
     if len(kept_groups) < 2:
         return [], [], kept_groups, hab_counts, {}, {}
 
-    hmat = pd.DataFrame(hab_means)
-    hmat["Family"] = strat_tax_df[tax_col].map(clean_family_name).values
-    hmat["PGPT"] = strat_tax_df[pgpt_col].values
+    hmat = pd.DataFrame(hab_means, index=common_idx)
+    hmat["Family"] = tax_aligned[tax_col].map(clean_family_name)
+    hmat["PGPT"] = tax_aligned[pgpt_col]
 
     all_rel: Dict[str, pd.DataFrame] = {}
     all_bc: Dict[str, float] = {}

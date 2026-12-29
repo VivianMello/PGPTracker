@@ -17,14 +17,18 @@ from pgptracker.cli import cli
 from pgptracker.stage3_visualization import (
     MISSING_VIZ_HINT,
     circular,
+    circular_advanced,
     cvd_qa,
+    gradients,
     heatmap,
     labels,
     ordination,
+    redundancy,
     report_html,
     runner,
     stats_plots,
     tokens,
+    trees,
     turnover,
 )
 
@@ -281,3 +285,234 @@ def test_make_figures_bugfixes(tmp_path):
     cv_nested = cv.get("metrics") if isinstance(cv.get("metrics"), dict) else {}
     assert cv_nested.get("balanced_accuracy") is not None
     assert float(cv_nested["balanced_accuracy"]) == 0.0
+
+
+def _make_synthetic_stage2(tmp_path: pathlib.Path, *, include_numeric: bool = True):
+    rng = np.random.default_rng(11)
+    samps = [f"S{i}" for i in range(12)]
+    feats = [
+        "NITROGEN_ACQUISITION",
+        "PHOSPHATE_SOLUBILIZATION",
+        "FLUORIDE_DETOXIFICATION",
+        "CE-SPORE_PRODUCTION",
+        "ROOT_COLONIZATION",
+        "PHYTOHORMONE-ETHYLENE_DEGRADATION",
+    ]
+    t = np.linspace(-2.0, 2.0, len(samps))
+    clr_arr = np.vstack([
+        t + rng.normal(0, 0.1, len(samps)),
+        0.9 * t + rng.normal(0, 0.12, len(samps)),
+        -t + rng.normal(0, 0.1, len(samps)),
+        -0.85 * t + rng.normal(0, 0.12, len(samps)),
+        rng.normal(0, 0.5, len(samps)),
+        0.5 * t + rng.normal(0, 0.3, len(samps)),
+    ])
+    clr_df = pd.DataFrame(clr_arr, index=feats, columns=samps)
+    da_df = pd.DataFrame({
+        "Feature": feats,
+        "p_value": [1e-4, 2e-4, 3e-4, 1e-3, 0.25, 0.02],
+        "q_value": [3e-4, 4e-4, 5e-4, 2e-3, 0.25, 0.024],
+        "epsilon_sq": [0.72, 0.65, 0.60, 0.51, 0.08, 0.32],
+    })
+    meta_dict = {"Group": ["A"] * 6 + ["B"] * 6}
+    if include_numeric:
+        ph = t + rng.normal(0, 0.1, len(samps))
+        ph[2] = np.nan
+        temp = -0.8 * t + rng.normal(0, 0.2, len(samps))
+        meta_dict["pH"] = ph
+        meta_dict["Temp_C"] = temp
+        meta_dict["ConstCol"] = [1.0] * len(samps)
+    meta_df = pd.DataFrame(meta_dict, index=samps)
+    pca_scores_df = pd.DataFrame({
+        "Sample": samps,
+        "PC1": t,
+        "PC2": rng.normal(0, 0.4, len(samps)),
+    })
+    pca_var_df = pd.DataFrame({"PC": ["PC1", "PC2"], "explained_variance_ratio": [0.62, 0.18]})
+    alpha_df = pd.DataFrame({
+        "Sample": samps * 2,
+        "Metric": ["shannon"] * len(samps) + ["observed"] * len(samps),
+        "Value": list(rng.uniform(2.0, 4.5, len(samps))) + list(rng.integers(10, 40, len(samps))),
+    })
+    boruta_df = pd.DataFrame({
+        "Feature": feats,
+        "Decision": ["Confirmed", "Confirmed", "Rejected", "Confirmed", "Rejected", "Tentative"],
+    })
+
+    # Stratified dataset (with explicit semicolon taxonomy)
+    tax_rows = [
+        ("d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Burkholderiales;f__Burkholderiaceae", "NITROGEN_ACQUISITION"),
+        ("d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Burkholderiales;f__Comamonadaceae", "NITROGEN_ACQUISITION"),
+        ("d__Bacteria;p__Actinomycetota;c__Actinomycetes;o__Streptomycetales;f__Streptomycetaceae", "FLUORIDE_DETOXIFICATION"),
+        ("d__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae", "CE-SPORE_PRODUCTION"),
+        ("d__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae", "ROOT_COLONIZATION"),
+        ("d__Bacteria;p__Bacteroidota;c__Bacteroidia;o__Flavobacteriales;f__Flavobacteriaceae", "PHOSPHATE_SOLUBILIZATION"),
+    ]
+    strat_tax = pd.DataFrame(tax_rows, columns=["Taxon", "PGPT"], index=[f"r{i}" for i in range(len(tax_rows))])
+    strat_otu = pd.DataFrame(rng.uniform(1.0, 50.0, size=(len(tax_rows), len(samps))), index=strat_tax.index, columns=samps)
+    strat_otu.loc["r2", :] = np.linspace(5.0, 20.0, len(samps))  # specialist fluoride
+
+    s2 = tmp_path / "stage2"
+    (s2 / "exports" / "r_phyloseq").mkdir(parents=True)
+    (s2 / "statistics").mkdir(parents=True)
+    (s2 / "diversity").mkdir(parents=True)
+    (s2 / "machine_learning").mkdir(parents=True)
+    clr_df.to_csv(s2 / "exports" / "r_phyloseq" / "clr_table.tsv", sep="\t")
+    meta_df.reset_index(names="Sample").to_csv(s2 / "exports" / "r_phyloseq" / "sample_data.tsv", sep="\t", index=False)
+    da_df.to_csv(s2 / "statistics" / "differential_abundance_results.tsv", sep="\t", index=False)
+    pca_scores_df.to_csv(s2 / "diversity" / "pca_scores.tsv", sep="\t", index=False)
+    pca_var_df.to_csv(s2 / "diversity" / "pca_variance.tsv", sep="\t", index=False)
+    alpha_df.to_csv(s2 / "diversity" / "alpha_diversity.tsv", sep="\t", index=False)
+    boruta_df.to_csv(s2 / "machine_learning" / "boruta_results.tsv", sep="\t", index=False)
+
+    st = tmp_path / "stratified"
+    (st / "exports" / "r_phyloseq").mkdir(parents=True)
+    strat_otu.to_csv(st / "exports" / "r_phyloseq" / "otu_table.tsv", sep="\t")
+    strat_tax.to_csv(st / "exports" / "r_phyloseq" / "tax_table.tsv", sep="\t")
+
+    return s2, st, clr_df, da_df, meta_df, pca_scores_df, pca_var_df, alpha_df, boruta_df, strat_otu, strat_tax
+
+
+def test_chart09_multitrack_heatmap(tmp_path):
+    _, _, clr_df, da_df, meta_df, _, _, _, boruta_df, strat_otu, strat_tax = _make_synthetic_stage2(tmp_path)
+    red_df = redundancy.compute_functional_redundancy(strat_otu, strat_tax)
+    written = circular_advanced.build_circular_multitrack_heatmap(
+        da_df, clr_df, meta_df, "Group", tmp_path,
+        boruta_df=boruta_df, redundancy_df=red_df, formats=("svg",),
+    )
+    assert len(written) == 1 and written[0].exists()
+    svg_txt = written[0].read_text(encoding="utf-8")
+    assert "Boruta" in svg_txt
+
+
+def test_chart10_synergy_network_and_zero_edges(tmp_path):
+    _, _, clr_df, da_df, _, _, _, _, _, _, _ = _make_synthetic_stage2(tmp_path)
+    written = circular_advanced.build_circular_synergy_network(
+        clr_df, tmp_path, da_df=da_df, r_thresh=0.7, q_thresh=0.05, formats=("svg",),
+    )
+    assert len(written) == 1 and written[0].exists()
+
+    # Zero-edge graceful degradation (constant rows -> 0 passing pairs)
+    const_clr = pd.DataFrame(
+        np.ones_like(clr_df.to_numpy(dtype=float)),
+        index=clr_df.index,
+        columns=clr_df.columns,
+    )
+    zero_written = circular_advanced.build_circular_synergy_network(
+        const_clr, tmp_path, stem="10_zero_edges", r_thresh=0.7, q_thresh=0.05, formats=("svg",),
+    )
+    assert len(zero_written) == 1 and zero_written[0].exists()
+    assert "0 cross-category pairs" in zero_written[0].read_text(encoding="utf-8")
+
+
+def test_chart11_taxonomic_tree_missing_nsti(tmp_path):
+    _, _, _, _, meta_df, _, _, _, _, strat_otu, strat_tax = _make_synthetic_stage2(tmp_path)
+    missing_s1 = tmp_path / "does_not_exist_stage1"
+    written = trees.build_circular_taxonomic_tree_pgpt(
+        strat_otu, strat_tax, tmp_path,
+        meta_df=meta_df, group_col="Group", stage1_dir=missing_s1, formats=("svg",),
+    )
+    assert len(written) == 1 and written[0].exists()
+    assert "mean NSTI" not in written[0].read_text(encoding="utf-8")
+
+
+def test_chart12_sample_tree_aitchison(tmp_path):
+    _, _, clr_df, _, meta_df, _, _, alpha_df, _, _, _ = _make_synthetic_stage2(tmp_path)
+    D, Z, nwk = trees.compute_aitchison_ward_newick(clr_df, method="ward")
+    assert np.allclose(D, D.T, atol=1e-12)
+    assert np.allclose(np.diag(D), 0.0, atol=1e-12)
+    assert Z.shape[0] == clr_df.shape[1] - 1
+    assert nwk.endswith(";")
+
+    written = trees.build_circular_sample_tree_aitchison(
+        clr_df, meta_df, "Group", tmp_path, alpha_df=alpha_df, formats=("svg",),
+    )
+    assert len(written) == 1 and written[0].exists()
+
+
+def test_chart13_redundancy_singleton_h_zero(tmp_path):
+    _, _, _, da_df, _, _, _, _, _, strat_otu, strat_tax = _make_synthetic_stage2(tmp_path)
+    red_df, written = redundancy.build_functional_redundancy(
+        strat_otu, strat_tax, tmp_path, da_df=da_df, formats=("svg",),
+    )
+    assert (tmp_path / "stage3_functional_redundancy.tsv").exists()
+    assert len(written) == 1 and written[0].exists()
+    indexed = red_df.set_index("PGPT")
+    assert indexed.loc["FLUORIDE_DETOXIFICATION", "Shannon_H"] == 0.0
+    assert indexed.loc["FLUORIDE_DETOXIFICATION", "Effective_Families"] == 1.0
+
+
+def test_chart14_gradients_nan_and_zero_numeric(tmp_path):
+    _, _, clr_df, _, meta_df, pca_scores_df, pca_var_df, _, _, _, _ = _make_synthetic_stage2(tmp_path, include_numeric=True)
+    detected = gradients.detect_numeric_metadata_cols(meta_df)
+    assert "pH" in detected and "Temp_C" in detected
+    assert "ConstCol" not in detected and "Group" not in detected
+
+    written = gradients.build_environmental_gradients(
+        clr_df, meta_df, "Group", tmp_path,
+        pca_scores_df=pca_scores_df, pca_variance_df=pca_var_df, formats=("svg",),
+    )
+    assert (tmp_path / "stage3_environmental_gradients.tsv").exists()
+    stems = {p.stem for p in written}
+    assert {"14a_pca_envfit_biplot", "14b_gradient_pgpt_heatmap"}.issubset(stems)
+
+    # Zero valid numeric columns -> clean skip
+    _, _, clr_no, _, meta_no, pca_no, _, _, _, _, _ = _make_synthetic_stage2(tmp_path / "no_num", include_numeric=False)
+    empty_written = gradients.build_environmental_gradients(
+        clr_no, meta_no, "Group", tmp_path / "no_num_out", pca_scores_df=pca_no, formats=("svg",),
+    )
+    assert empty_written == []
+
+
+def test_runner_all_flag_and_grouped_html(tmp_path):
+    s2, st, *_ = _make_synthetic_stage2(tmp_path, include_numeric=True)
+    out = tmp_path / "out_all"
+    res = runner.run_stage3_visualization(
+        s2, out,
+        group_col="Group",
+        stratified_dir=st,
+        formats=("png",),
+        dpi=100,
+        include_all=True,
+        write_html=True,
+    )
+    stems = {p.stem for p in res.written_files if p.suffix == ".png"}
+    expected_new = {
+        "09_circular_multitrack_heatmap",
+        "10_circular_synergy_network",
+        "11_circular_taxonomic_tree_pgpt",
+        "12_circular_sample_tree_aitchison",
+        "13_functional_redundancy",
+        "14a_pca_envfit_biplot",
+        "14b_gradient_pgpt_heatmap",
+    }
+    assert expected_new.issubset(stems), f"Missing charts: {expected_new - stems}"
+    assert res.html_report is not None and res.html_report.exists()
+    html_txt = res.html_report.read_text(encoding="utf-8")
+    assert "http://" not in html_txt and "https://" not in html_txt
+    assert "Core PGPT Profiles (01a-01d)" in html_txt
+    assert "Advanced Circular Networks &amp; Trees (09-12)" in html_txt
+    assert "Functional Redundancy &amp; Gradients (13-14)" in html_txt
+
+
+def test_cli_plot_help_new_flags():
+    proc = subprocess.run(
+        [sys.executable, "-m", "pgptracker.cli.cli", "plot", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    for flag in (
+        "--all",
+        "--stage1-dir",
+        "--numeric-cols",
+        "--include-multitrack",
+        "--include-synergy",
+        "--include-taxonomic-tree",
+        "--include-sample-tree",
+        "--include-redundancy",
+        "--include-gradients",
+    ):
+        assert flag in proc.stdout
+

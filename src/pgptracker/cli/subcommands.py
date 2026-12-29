@@ -866,11 +866,20 @@ def plot_command(args: argparse.Namespace) -> int:
             group_col=args.group_col,
             metadata_path=Path(args.metadata) if getattr(args, "metadata", None) else None,
             stratified_dir=Path(args.stratified_dir) if getattr(args, "stratified_dir", None) else None,
+            stage1_dir=Path(args.stage1_dir) if getattr(args, "stage1_dir", None) else None,
+            numeric_cols=getattr(args, "numeric_cols", None),
             journal=args.journal,
             formats=args.formats,
             check_cvd=bool(getattr(args, "check_cvd", False)),
+            include_all=bool(getattr(args, "all", False)),
             include_chord=bool(getattr(args, "include_chord", False)),
             include_all_circular=bool(getattr(args, "include_all_circular", False)),
+            include_multitrack=bool(getattr(args, "include_multitrack", False)),
+            include_synergy=bool(getattr(args, "include_synergy", False)),
+            include_taxonomic_tree=bool(getattr(args, "include_taxonomic_tree", False)),
+            include_sample_tree=bool(getattr(args, "include_sample_tree", False)),
+            include_redundancy=bool(getattr(args, "include_redundancy", False)),
+            include_gradients=bool(getattr(args, "include_gradients", False)),
         )
         print(f"Stage 3 visualization complete ({len(res.written_files)} file(s) -> {res.out_dir})")
         print(f"  Font: {res.font_family} ({res.font_path})")
@@ -894,9 +903,11 @@ def register_plot_command(subparsers):
         help="Generate Stage 3 publication figures from Stage 2 outputs (optional [viz] extra)",
     )
     p.add_argument("--stage2-dir", required=True, help="Stage 2 output directory containing TSV/TXT tables")
-    p.add_argument("--stratified-dir", default=None, help="Optional stratified Stage 2 output directory (for chord/turnover)")
+    p.add_argument("--stratified-dir", default=None, help="Optional stratified Stage 2 output directory (for chord/turnover/tree/redundancy)")
+    p.add_argument("--stage1-dir", default=None, help="Optional Stage 1 output directory (for NSTI reliability track on chart 11)")
     p.add_argument("-m", "--metadata", default=None, help="Optional sample metadata TSV (falls back to exports/r_phyloseq/sample_data.tsv)")
     p.add_argument("--group-col", required=True, help="Metadata grouping column name")
+    p.add_argument("--numeric-cols", nargs="+", default=None, help="Optional numeric metadata columns for environmental gradients (chart 14)")
     p.add_argument("-o", "--out-dir", default="results_stage3_plots", help="Output directory for Stage 3 figures")
     p.add_argument(
         "--journal",
@@ -912,6 +923,13 @@ def register_plot_command(subparsers):
         help="Output figure formats (default: pdf svg png)",
     )
     p.add_argument("--check-cvd", action="store_true", default=False, help="Generate 2x2 Machado CVD + Rec. 709 grayscale QA sheets")
+    p.add_argument("--all", action="store_true", default=False, help="Enable all optional and advanced Stage 3 charts (01c, 01d, 09-14b)")
     p.add_argument("--include-chord", action="store_true", default=False, help="Include Family -> PLaBAse Lv2 chord diagram (requires --stratified-dir)")
     p.add_argument("--include-all-circular", action="store_true", default=False, help="Include supplementary full all-PGPT circular plot")
+    p.add_argument("--include-multitrack", action="store_true", default=False, help="Include multi-track circular CLR heatmap (chart 09)")
+    p.add_argument("--include-synergy", action="store_true", default=False, help="Include circular cross-category synergy network (chart 10)")
+    p.add_argument("--include-taxonomic-tree", action="store_true", default=False, help="Include circular taxonomic tree + Lv2 repertoire (chart 11)")
+    p.add_argument("--include-sample-tree", action="store_true", default=False, help="Include Aitchison Ward sample dendrogram (chart 12)")
+    p.add_argument("--include-redundancy", action="store_true", default=False, help="Include functional redundancy quadrant plot and TSV (chart 13)")
+    p.add_argument("--include-gradients", action="store_true", default=False, help="Include environmental gradient envfit and heatmap (charts 14a/14b)")
     p.set_defaults(func=plot_command)

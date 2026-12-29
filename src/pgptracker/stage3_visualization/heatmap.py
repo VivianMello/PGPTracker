@@ -88,6 +88,9 @@ def build_heatmap_clr_centered(
         if len(sub) > 0:
             row_groups.append((lv2, sub))
 
+    if not row_groups:
+        return []
+
     all_features = [f for _, g in row_groups for f in g["Feature"].tolist()]
     clr_sub = clr_df.loc[all_features].copy()
     clr_centered = clr_sub.sub(clr_sub.mean(axis=1), axis=0)
@@ -111,12 +114,18 @@ def build_heatmap_clr_centered(
                 pass
         col_groups.append((grp, samps))
 
+    if not col_groups:
+        return []
+
     all_samples = [s for _, ss in col_groups for s in ss]
     mat_rc = clr_centered[all_samples].values
-    clip_p95 = float(np.percentile(np.abs(mat_rc), 95))
-    vlim = round(clip_p95, 2) if clip_p95 > 1e-6 else 1.0
+    abs_rc = np.abs(mat_rc)
+    clip_p95 = float(np.nanpercentile(abs_rc, 95)) if np.isfinite(abs_rc).any() else 1.0
+    vlim = round(clip_p95, 2) if (np.isfinite(clip_p95) and clip_p95 > 1e-6) else 1.0
 
     nlq_max = float(df["neglog10_q"].max())
+    if not np.isfinite(nlq_max) or nlq_max < 0.0:
+        nlq_max = 0.0
     bar_xmax = max(2.0, float(math.ceil(nlq_max)))
     q05 = -math.log10(0.05)
 

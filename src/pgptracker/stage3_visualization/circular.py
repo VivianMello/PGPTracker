@@ -371,20 +371,30 @@ def build_chord_family_pgpt(
     n_samples: Optional[int] = None,
 ) -> List[pathlib.Path]:
     """Build chord diagram linking top K families (neutral slate) to active PLaBAse Lv2 categories."""
+    if strat_otu_df is None or strat_otu_df.empty or strat_tax_df is None or strat_tax_df.empty:
+        return []
+    common_idx = strat_otu_df.index.intersection(strat_tax_df.index)
+    if len(common_idx) == 0:
+        return []
+    otu_aligned = strat_otu_df.loc[common_idx]
+    tax_aligned = strat_tax_df.loc[common_idx]
+
     lv3_map = load_plabase_lv3_to_lv2()
     fonts = preset_fonts(journal)
 
-    totals = strat_otu_df.sum(axis=1)
-    tax_col = "Taxon" if "Taxon" in strat_tax_df.columns else strat_tax_df.columns[0]
-    pgpt_col = "PGPT" if "PGPT" in strat_tax_df.columns else strat_tax_df.columns[-1]
+    totals = otu_aligned.sum(axis=1)
+    tax_col = "Taxon" if "Taxon" in tax_aligned.columns else tax_aligned.columns[0]
+    pgpt_col = "PGPT" if "PGPT" in tax_aligned.columns else tax_aligned.columns[-1]
 
     df = pd.DataFrame({
-        "Family": strat_tax_df[tax_col].map(clean_family_name).values,
-        "PGPT": strat_tax_df[pgpt_col].values,
-        "Abundance": totals.values,
-    })
+        "Family": tax_aligned[tax_col].map(clean_family_name),
+        "PGPT": tax_aligned[pgpt_col],
+        "Abundance": totals,
+    }, index=common_idx)
     df["Lv2"] = df["PGPT"].map(lambda p: get_lv2_category(p, lv3_map))
     df = df[df["Lv2"] != "OTHER"]
+    if df.empty:
+        return []
 
     top_fams = df.groupby("Family")["Abundance"].sum().sort_values(ascending=False).head(top_k_families).index.tolist()
     sub = df[df["Family"].isin(top_fams)]
