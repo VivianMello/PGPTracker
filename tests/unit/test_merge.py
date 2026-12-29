@@ -264,3 +264,28 @@ def test_merge_taxonomy_without_spaces_and_trailing_semicolon(tmp_path):
     r2 = merged.filter(pl.col("OTU/ASV_ID") == "ASV_2")
     assert r2["Order"].item() == "Burkholderiales"
     assert r2["Family"].item() is None
+
+
+def test_merge_taxonomy_preserves_hash_comment_handling_on_seqtab(tmp_path):
+    """Regression test for BUG-ST1-004: leading '#' comment rows before header are skipped safely."""
+    seqtab_norm_gz = tmp_path / "seqtab_comment.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy.tsv"
+    out_dir = tmp_path / "out_comment"
+
+    with gzip.open(seqtab_norm_gz, "wt", encoding="utf-8") as f:
+        f.write("# Constructed from biom file\n")
+        f.write("normalized\tS1\n")
+        f.write("ASV_1\t42.0\n")
+    taxonomy_tsv.write_text(
+        "Feature ID\tTaxon\tConfidence\n"
+        "ASV_1\td__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;g__Bacillus;s__\t0.99\n",
+        encoding="utf-8",
+    )
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, out_dir)
+    merged = pl.read_csv(result_path, separator="\t")
+    assert merged.height == 1
+    assert merged["OTU/ASV_ID"].item() == "ASV_1"
+    assert merged["S1"].item() == pytest.approx(42.0)
+    assert merged["Family"].item() == "Bacillaceae"
+

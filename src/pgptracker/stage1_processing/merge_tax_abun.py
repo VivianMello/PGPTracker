@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import List
 from pgptracker.utils.validator import (
     ASV_ID_CANDIDATES,
+    count_leading_comment_rows,
     find_asv_column,
     validate_output_file as _validate_output,
 )
@@ -140,10 +141,12 @@ def merge_taxonomy_to_table(
     final_processed_tsv = output_dir / "norm_wt_feature_table.tsv"
 
     # Step 1: Scan the normalized feature table (from PICRUSt2)
+    seqtab_skip_rows = count_leading_comment_rows(seqtab_norm_gz)
     df_norm = pl.scan_csv(
         seqtab_norm_gz,
         separator='\t',
-        comment_prefix="#"
+        skip_rows=seqtab_skip_rows,
+        comment_prefix=None,
     ).rename({"normalized": "OTU/ASV_ID"}) # Rename the ID column
     
     # Step 2: Scan the taxonomy table (from QIIME2)

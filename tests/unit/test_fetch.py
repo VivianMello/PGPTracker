@@ -30,7 +30,6 @@ from pgptracker.fetch.ena_client import (
     fetch_ena_runs,
     ftp_to_https,
     parse_ena_filereport_tsv,
-    parse_fastq_entries,
     validate_bioproject_accession,
 )
 from pgptracker.fetch.formatter import (
@@ -1009,5 +1008,25 @@ def test_formatter_manifests_use_unix_lf_line_endings(tmp_path):
         raw = Path(local_res[key]).read_bytes()
         assert b"\r\n" not in raw, f"CRLF detected in {local_res[key]}"
         assert b"\n" in raw
+
+
+def test_ncbi_region_hint_patterns_match_underscore_tokens():
+    """Regression test for BUG-GEN-008: underscore-delimited marker tokens match region hints."""
+    from pgptracker.fetch.ncbi_client import extract_region_hints
+
+    hints_16s = extract_region_hints("16S_rRNA_V4_soil_515F_806R")
+    assert "16S" in hints_16s
+    assert "V4" in hints_16s
+
+    hints_its = extract_region_hints("ITS1_amplicon_sample")
+    assert "ITS" in hints_its
+
+    hints_18s = extract_region_hints("18S_rRNA_eukaryote")
+    assert "18S" in hints_18s
+
+    hints_v3v4 = extract_region_hints("amplicon_V3_V4_341F_806R")
+    assert "V3-V4" in hints_v3v4
+    assert "V4" not in hints_v3v4
+
 
 

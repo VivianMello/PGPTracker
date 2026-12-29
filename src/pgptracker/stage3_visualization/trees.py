@@ -319,8 +319,12 @@ def build_circular_taxonomic_tree_pgpt(
     leaf_order = [leaf_to_display.get(lbl, lbl) for lbl in tv.leaf_labels]
 
     # Outer concentric heatmap rings: PLaBAse Lv2 repertoire (%)
+    # Reserve vertical budget for the optional NSTI ring so all tracks stay <= 99.0.
     r_hm_in = 74.0
-    r_hm_out = 74.0 + min(15.0, max(8.0, 1.9 * len(active_lv2)))
+    if has_nsti:
+        r_hm_out = r_hm_in + min(11.3, max(7.0, 1.5 * len(active_lv2)))
+    else:
+        r_hm_out = r_hm_in + min(15.0, max(8.0, 1.9 * len(active_lv2)))
     hm_data = lv2_rel.reindex(index=leaf_order, columns=active_lv2, fill_value=0.0).to_numpy(dtype=float).T
     t_hm = sector.add_track((r_hm_in, r_hm_out))
     t_hm.axis(fc=BG_WHITE, ec=RULE_HAIRLINE, lw=0.4)

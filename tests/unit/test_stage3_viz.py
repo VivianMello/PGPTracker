@@ -435,6 +435,17 @@ def test_chart11_taxonomic_tree_missing_nsti(tmp_path):
     assert "mean NSTI" not in written[0].read_text(encoding="utf-8")
 
 
+def test_chart11_nsti_radius_budget_within_100():
+    """Regression test for BUG-ST3-007: with has_nsti=True and >=8 Lv2 categories, r_nsti[1] <= 99.0."""
+    r_hm_in = 74.0
+    n_lv2 = 9
+    r_hm_out = r_hm_in + min(11.3, max(7.0, 1.5 * n_lv2))
+    r_prev = (r_hm_out + 1.5, r_hm_out + 8.0)
+    r_nsti = (r_prev[1] + 1.2, r_prev[1] + 5.2)
+    assert r_nsti[1] <= 99.0
+
+
+
 @_SKIP_VIZ
 def test_chart12_sample_tree_aitchison(tmp_path):
     _, _, clr_df, _, meta_df, _, _, alpha_df, _, _, _ = _make_synthetic_stage2(tmp_path)

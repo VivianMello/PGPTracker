@@ -24,16 +24,28 @@ NCBI_EUTILS_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
 # Patterns for region / marker / primer hints in BioProject, SRA, and BioSample text
 REGION_HINT_PATTERNS: Dict[str, re.Pattern[str]] = {
-    "16S": re.compile(r"\b16s(?:\s*r(?:rna|dna))?\b", re.IGNORECASE),
-    "ITS": re.compile(r"\b(?:its[12]?|internal\s+transcribed\s+spacer)\b", re.IGNORECASE),
-    "18S": re.compile(r"\b18s(?:\s*r(?:rna|dna))?\b", re.IGNORECASE),
-    "V3-V4": re.compile(r"\bv3[\s_\-–/]*v?4\b|\b341f\b|\b805r\b|\b785r\b", re.IGNORECASE),
-    "V4": re.compile(r"(?<!v3-)(?<!v3_)\bv4\b(?!-v5)|\b515f\b|\b806r\b", re.IGNORECASE),
-    "V1-V3": re.compile(r"\bv1[\s_\-–/]*v?3\b|\b27f\b|\b534r\b", re.IGNORECASE),
+    "16S": re.compile(r"(?<![A-Za-z0-9])16s(?:\s*r(?:rna|dna))?(?![A-Za-z0-9])", re.IGNORECASE),
+    "ITS": re.compile(r"(?<![A-Za-z0-9])(?:its[12]?|internal\s+transcribed\s+spacer)(?![A-Za-z0-9])", re.IGNORECASE),
+    "18S": re.compile(r"(?<![A-Za-z0-9])18s(?:\s*r(?:rna|dna))?(?![A-Za-z0-9])", re.IGNORECASE),
+    "V3-V4": re.compile(
+        r"(?<![A-Za-z0-9])(?:v3[\s_\-–/]*v?4|341f|805r|785r)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    "V4": re.compile(
+        r"(?<!v3-)(?<!v3_)(?<![A-Za-z0-9])v4(?![A-Za-z0-9])(?!-v5)|(?<![A-Za-z0-9])(?:515f|806r)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    "V1-V3": re.compile(
+        r"(?<![A-Za-z0-9])(?:v1[\s_\-–/]*v?3|27f|534r)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
 }
 
 # Used when V3-V4 is already detected so 806R in 341F/806R does not trigger a false V4 hint
-_V4_WITHOUT_806R_RE = re.compile(r"(?<!v3-)(?<!v3_)\bv4\b(?!-v5)|\b515f\b", re.IGNORECASE)
+_V4_WITHOUT_806R_RE = re.compile(
+    r"(?<!v3-)(?<!v3_)(?<![A-Za-z0-9])v4(?![A-Za-z0-9])(?!-v5)|(?<![A-Za-z0-9])515f(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 
 def extract_region_hints(text: str) -> List[str]:
