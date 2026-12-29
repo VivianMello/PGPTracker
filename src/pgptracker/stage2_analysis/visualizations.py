@@ -1096,7 +1096,7 @@ def plot_heatmap(
             figsize=(fig_w, fig_h),
             dendrogram_ratio=(0.11, col_dendro_ratio),
             colors_ratio=0.028,
-            cbar_pos=(0.02, cbar_y, 0.018, cbar_h),
+            cbar_pos=(0.01, cbar_y, 0.016, cbar_h),
             cbar_kws={
                 "label": f"Row Z-score (CLR, +/-{z_clip:g})",
                 "orientation": "vertical",

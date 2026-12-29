@@ -642,3 +642,11 @@ class TestCpuProfiling:
         du_j, ds_j = MemoryProfiler._compute_cpu_delta(before, jitter_after)
         assert du_j == 0.0
         assert ds_j == 0.0
+
+
+def test_format_duration_rounding_boundary():
+    """Duration rounding near a minute boundary carries over instead of emitting '2m 60.0s'."""
+    from pgptracker.utils.profiling_tools.profile_reporter import _format_duration
+
+    assert _format_duration(179.98) == "3m 0.0s"
+    assert _format_duration(3599.98) == "1h 0m 0.0s"

@@ -650,7 +650,7 @@ def build_plate1_scaling_runtime_rss(
         left = np.zeros(len(rows), dtype=float)
         for key, disp, color in step_spec:
             vals = np.array([r[key] for r in rows], dtype=float)
-            ax_a.barh(y_pos, vals, left=left, height=0.56, color=color, edgecolor="white", linewidth=0.5, label=disp)
+            ax_a.barh(y_pos, vals, left=left, color=color, edgecolor="white", linewidth=0.5, label=disp)
             left += vals
 
         max_x = max(float(np.max(left)), 1.0)

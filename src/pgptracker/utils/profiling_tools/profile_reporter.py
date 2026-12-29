@@ -33,11 +33,13 @@ def _format_duration(seconds: float) -> str:
     """Format seconds into a human-friendly duration string (e.g. '7m 19.8s')."""
     if seconds < 60.0:
         return f"{seconds:.2f}s"
-    minutes, rem = divmod(seconds, 60.0)
-    if minutes < 60:
-        return f"{int(minutes)}m {rem:04.1f}s"
-    hours, rem_min = divmod(minutes, 60.0)
-    return f"{int(hours)}h {int(rem_min)}m {rem:04.1f}s"
+    total_tenths = round(seconds * 10)
+    total_minutes, rem_tenths = divmod(total_tenths, 600)
+    rem = rem_tenths / 10.0
+    if total_minutes < 60:
+        return f"{total_minutes}m {rem:.1f}s"
+    hours, rem_min = divmod(total_minutes, 60)
+    return f"{hours}h {rem_min}m {rem:.1f}s"
 
 
 def _safe_int_attr(obj: Any, attr: str, default: int = 0) -> int:
