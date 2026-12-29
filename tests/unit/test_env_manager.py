@@ -17,7 +17,6 @@ from pgptracker.utils.env_manager import (
     check_environment_exists,
     validate_environment,
     run_command,
-    ENV_MAP
 )
 
 class TestSystemDetection:

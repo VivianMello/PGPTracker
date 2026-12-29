@@ -10,11 +10,12 @@ SHA-256 digest and byte size before any external binary is invoked.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+
+from pgptracker.utils.validator import compute_file_sha256  # noqa: F401 - re-export
 
 
 MANIFEST_FILENAME = "db_manifest.json"
@@ -122,18 +123,6 @@ class DatabaseVerificationReport:
     @property
     def ok(self) -> bool:
         return len(self.issues) == 0
-
-
-def compute_file_sha256(path: Path, chunk_bytes: int = 1024 * 1024) -> str:
-    """Compute lowercase hexadecimal SHA-256 digest of a file using streaming I/O."""
-    hasher = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(chunk_bytes)
-            if not chunk:
-                break
-            hasher.update(chunk)
-    return hasher.hexdigest().lower()
 
 
 def resolve_manifest_path(

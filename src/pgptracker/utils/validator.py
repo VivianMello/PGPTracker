@@ -240,6 +240,18 @@ def compute_file_md5(path: Path, chunk_size: int = 1024 * 1024) -> str:
     return hasher.hexdigest().lower()
 
 
+def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute lowercase hexadecimal SHA-256 digest of a file using streaming I/O."""
+    hasher = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
 def parse_md5_file(md5_path: Path) -> Dict[str, str]:
     """
     Parse a standard checksum file (``<md5>  <filename>`` per line) into

@@ -10,7 +10,6 @@ provenance.json (with any API key redacted), and sra_fallback_commands.sh.
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 import logging
 import re
@@ -25,7 +24,7 @@ import requests
 from tqdm import tqdm
 
 from pgptracker.fetch.auditor import ASSAY_16S, ASSAY_WGS
-from pgptracker.utils.validator import compute_file_md5
+from pgptracker.utils.validator import compute_file_md5, compute_file_sha256
 
 logger = logging.getLogger(__name__)
 _ENA_FTP_HOST = "ftp.sra.ebi.ac.uk"
@@ -38,18 +37,6 @@ _PAIRED_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(?P<sample>.+?)_(?P<read>[12])\.(?:fastq|fq)\.gz$", re.IGNORECASE), "ena"),
 ]
 _SINGLE_PATTERN = re.compile(r"^(?P<sample>.+?)\.(?:fastq|fq)\.gz$", re.IGNORECASE)
-
-
-def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    """Compute hexadecimal SHA-256 digest for a file."""
-    hasher = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(chunk_size)
-            if not chunk:
-                break
-            hasher.update(chunk)
-    return hasher.hexdigest().lower()
 
 
 def redact_secrets(obj: Any, secret_values: Sequence[str] = ()) -> Any:

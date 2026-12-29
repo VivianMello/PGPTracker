@@ -18,7 +18,6 @@ from pgptracker.inference.backend_phylo16s import (
     DomainCandidate,
     Phylo16SEpaNgPicBackend,
     merge_ko_predicted_tables,
-    merge_marker_nsti_tables,
     resolve_domain_mode,
     select_asv_domains,
 )

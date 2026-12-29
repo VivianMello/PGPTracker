@@ -19,7 +19,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from pgptracker.stage2_analysis.plot_funcs import (
     DEFAULT_PLOT_FORMATS,
     EXTENDED_CB_PALETTE,
-    OKABE_ITO_PALETTE,
     export_figure,
     journal_figsize,
     journal_rcparams,

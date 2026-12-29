@@ -27,7 +27,6 @@ import urllib.request
 from pgptracker.inference.manifest import (
     DatabaseVerificationReport,
     MANIFEST_FILENAME,
-    ManifestError,
     ManifestVerificationError,
     REQUIRED_DOMAIN_FILE_KEYS,
     VerifiedDatabase,
