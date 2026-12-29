@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import gzip
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict
 
 import numpy as np
 import polars as pl

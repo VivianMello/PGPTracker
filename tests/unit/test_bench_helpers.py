@@ -116,3 +116,42 @@ def test_validate_orthogonal_correlations_and_transforms(tmp_path: Path):
     assert qs[1] == pytest.approx(0.06)
     assert qs[2] == pytest.approx(0.2)
     assert qs[3] != qs[3]  # NaN preserved
+
+
+def test_code_audit_cleanup_detects_hazards_and_fixes_safe_imports(tmp_path: Path):
+    from scripts.bench.code_audit_cleanup import run_audit
+
+    pkg = tmp_path / "src" / "pgptracker" / "sample_mod"
+    pkg.mkdir(parents=True)
+    # __init__.py re-export must NEVER be modified by --fix-safe
+    init_py = pkg / "__init__.py"
+    init_py.write_text("from .worker import helper\n", encoding="utf-8")
+
+    worker_py = pkg / "worker.py"
+    worker_py.write_text(
+        "import os\n"
+        "import csv\n"
+        "import re\n"
+        "from typing import Dict, List\n\n"
+        "PAT = re.compile(r'\\b16s\\b', re.I)\n\n"
+        "def helper(fh, items: List[str]) -> int:\n"
+        "    w = csv.writer(fh)\n"
+        "    w.writerow(items)\n"
+        "    return len(items)\n",
+        encoding="utf-8",
+    )
+
+    findings, applied = run_audit(tmp_path, include_tests=False, fix_safe=True)
+    cats = {f.category for f in findings}
+    assert "unused_import" in cats
+    assert "hazard_crlf_csv" in cats
+    assert "hazard_word_boundary_regex" in cats
+    assert len(applied) == 2  # `import os` and `Dict` from `from typing import Dict, List`
+
+    updated = worker_py.read_text(encoding="utf-8")
+    assert "import os" not in updated
+    assert "from typing import List" in updated
+    assert "Dict" not in updated
+    # __init__.py untouched
+    assert init_py.read_text(encoding="utf-8") == "from .worker import helper\n"
+

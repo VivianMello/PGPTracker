@@ -10,7 +10,6 @@ import json
 import logging
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from pgptracker.cli.cli import create_parser
@@ -32,7 +31,6 @@ from pgptracker.inference.db_builder import (
 )
 from pgptracker.inference.epa_placement import PlacementOutput, PlacementRecord
 from pgptracker.inference.hmmalign_runner import AlignmentChunkResult
-from pgptracker.inference.hsp_native import NSTIResult
 from pgptracker.inference.manifest import (
     ManifestError,
     ManifestVerificationError,

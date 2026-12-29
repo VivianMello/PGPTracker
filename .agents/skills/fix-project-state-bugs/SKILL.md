@@ -37,10 +37,11 @@ Processes the 4 append-only `PROJECT_STATE_*.md` files (`PROJECT_STATE_BUGS_GENE
    - Fix all `CONFIRMED BUG` entries (starting with `BLOCKING` and `HIGH`), keeping each patch minimal and strictly scoped.
    - Add one focused regression test per fixed bug in the matching `tests/unit/test_*.py` file.
 
-4. **Run tests & independent mathematical oracle:**
+4. **Run static audit, tests & independent mathematical oracle:**
+   - Run `python3 scripts/bench/code_audit_cleanup.py --check` to ensure zero newly introduced unused imports, CRLF `csv.writer`, or comment-prefix regressions.
    - Run targeted pytest files first, then `python3 -m pytest tests/unit -v` (confirm `0 failed`).
    - If any fix touched `inference/`, `stage1_processing/`, or `stage2_analysis/`:
-     - Run `python3 scripts/bench/audit_oracle.py` if present.
+     - Run `python3 scripts/bench/audit_oracle.py --strict` if present.
      - If `scripts/bench/audit_oracle.py` does not exist yet, run a temporary standalone NumPy/SciPy/Pandas oracle in `~/tmp_work/logic_audit/` (importing zero calculation code from `src/pgptracker/`), print `max_abs_diff`, and delete `~/tmp_work/logic_audit/` afterwards.
 
 5. **Commit code, update ledgers, and mirror to Drive:**

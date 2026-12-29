@@ -8,7 +8,6 @@ run with: pytest tests/unit/test_profiler_report.py -v
 import pytest
 import contextlib
 from io import StringIO
-from pathlib import Path
 from unittest.mock import MagicMock
 
 # Import all functions to be tested

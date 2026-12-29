@@ -6,7 +6,7 @@ volcano plot with adjustText, ML importance horizontal lollipop, and optional bu
 from __future__ import annotations
 
 import pathlib
-from typing import Dict, List, Optional, Sequence
+from typing import List, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np

@@ -2,10 +2,8 @@
 
 import shutil
 import polars as pl
-import numpy as np
 from pathlib import Path
 import sys
-import os
 import argparse 
 from typing import cast
 

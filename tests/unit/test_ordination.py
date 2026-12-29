@@ -1,7 +1,6 @@
 import pytest
 import polars as pl
 import numpy as np
-import skbio
 from skbio.stats.ordination import OrdinationResults
 from sklearn.decomposition import PCA as SklearnPCA
 from pgptracker.stage2_analysis.ordination import (

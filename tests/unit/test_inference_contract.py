@@ -9,7 +9,6 @@ import gzip
 import json
 import logging
 import math
-import os
 from pathlib import Path
 import time
 

@@ -5,13 +5,11 @@ run with: pytest tests/unit/test_classifyv2.py -v
 """
 
 import pytest
-from pathlib import Path
 from subprocess import CalledProcessError
-from unittest.mock import patch, Mock, call
+from unittest.mock import patch, Mock
 
 # Importa o módulo (arquivo)
 from pgptracker.wrappers.qiime import classify 
-from pgptracker.utils.validator import ValidationError # Importar para os testes
 
 @pytest.fixture
 def mock_paths(tmp_path):

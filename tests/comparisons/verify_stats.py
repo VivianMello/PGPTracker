@@ -45,14 +45,11 @@ print(f"\n[Mann-Whitney U] Scipy Reference:")
 print(f"  P-value esperado:   {pval_mwu}")
 
 import numpy as np
-import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LassoCV
 import scipy.stats as ss
-from skbio.diversity import alpha_diversity
-from scipy.spatial.distance import pdist, squareform
 
 print("=== AUDITORIA MATEMÁTICA DOS TESTES ===\n")
 

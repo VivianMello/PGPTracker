@@ -15,7 +15,6 @@ Run with: pytest tests/unit/test_profiler.py -v
 """
 
 import contextlib
-import gc
 from io import StringIO
 import subprocess
 import sys
