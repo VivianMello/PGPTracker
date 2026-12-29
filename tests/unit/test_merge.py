@@ -234,3 +234,33 @@ def test_merge_taxonomy_creates_missing_output_dir(tmp_path):
     assert nested_out.is_dir()
     assert result_path == nested_out / "norm_wt_feature_table.tsv"
     assert result_path.is_file()
+
+
+def test_merge_taxonomy_without_spaces_and_trailing_semicolon(tmp_path):
+    """Regression test for BUG-ST1-002: split ';' without spaces and strip trailing ';' cleanly."""
+    seqtab_norm_gz = tmp_path / "seqtab_norm.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy.tsv"
+    out_dir = tmp_path / "out_nospace"
+
+    with gzip.open(seqtab_norm_gz, "wb") as f:
+        pl.DataFrame({"normalized": ["ASV_1", "ASV_2"], "S1": [10.0, 20.0]}).write_csv(f, separator="\t")
+    taxonomy_tsv.write_text(
+        "Feature ID\tTaxon\tConfidence\n"
+        "ASV_1\td__Bacteria;p__Firmicutes;c__Bacilli;o__Bacillales;f__Bacillaceae;g__Bacillus;s__;\t0.98\n"
+        "ASV_2\td__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Burkholderiales;f__;\t0.95\n",
+        encoding="utf-8",
+    )
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, out_dir)
+    merged = pl.read_csv(result_path, separator="\t")
+
+    r1 = merged.filter(pl.col("OTU/ASV_ID") == "ASV_1")
+    assert r1["Kingdom"].item() == "Bacteria"
+    assert r1["Phylum"].item() == "Firmicutes"
+    assert r1["Family"].item() == "Bacillaceae"
+    assert r1["Genus"].item() == "Bacillus"
+    assert r1["Species"].item() is None
+
+    r2 = merged.filter(pl.col("OTU/ASV_ID") == "ASV_2")
+    assert r2["Order"].item() == "Burkholderiales"
+    assert r2["Family"].item() is None

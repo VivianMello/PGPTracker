@@ -11,6 +11,7 @@ from pathlib import Path
 import time
 import importlib.resources
 from pgptracker.utils.profiling_tools.profiler import profile_memory
+from pgptracker.utils.validator import count_leading_comment_rows
 
 
 @profile_memory
@@ -113,12 +114,14 @@ def generate_unstratified_pgpt(
     output_dir.mkdir(parents=True, exist_ok=True)
     start_time = time.time()
 
-    # 1. Load KOs (KO x Sample)
+    # 1. Load KOs (KO x Sample) without swallowing '#OTU ID' headers
+    skip_rows = count_leading_comment_rows(unstrat_ko_path)
     df_ko = pl.read_csv(
         unstrat_ko_path,
         separator='\t',
         has_header=True,
-        comment_prefix='#'
+        skip_rows=skip_rows,
+        comment_prefix=None,
     )
     # Rename ID column (usually 'function' or '#OTU ID')
     df_ko = df_ko.rename({df_ko.columns[0]: 'KO'})

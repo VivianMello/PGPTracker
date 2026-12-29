@@ -259,3 +259,57 @@ class TestDiversity:
         assert r1["seed"] == 42
         assert r1["p_value"] == r2["p_value"]
         assert r1["test_statistic"] == r2["test_statistic"]
+
+    def test_beta_diversity_explicit_d_n_orientation(self):
+        """Regression test for BUG-ST2-001: explicit D_N orientation returns sample IDs, not feature IDs."""
+        df_dn = pl.DataFrame({
+            "Feature": ["F1", "F2", "F3"],
+            "S1": [0.5, -0.1, -0.4],
+            "S2": [-0.2, 0.3, -0.1],
+            "S3": [0.1, -0.3, 0.2],
+        })
+        dm = calculate_beta_diversity(df_dn, "Feature", "aitchison", orientation="D_N")
+        assert list(dm.ids) == ["S1", "S2", "S3"]
+        assert dm["S1", "S2"] == pytest.approx(np.sqrt(0.74))
+
+    def test_pielou_evenness_all_zero_sample_is_none(self):
+        """Regression test for BUG-ST2-002: pielou_e must return None for S=0 consistently with S=1."""
+        df_zero = pl.DataFrame({
+            "Sample": ["S_zero", "S_one", "S_two"],
+            "F1": [0, 10, 10],
+            "F2": [0, 0, 10],
+        })
+        res = calculate_alpha_diversity(df_zero, "Sample", ["pielou_e"])
+        val_map = dict(zip(res["Sample"].to_list(), res["Value"].to_list()))
+        assert val_map["S_zero"] is None
+        assert val_map["S_one"] is None
+        assert val_map["S_two"] == pytest.approx(1.0)
+
+    def test_permanova_exact_repeatability_under_ties(self):
+        """Regression test for BUG-ST2-004: deterministic single-threaded PERMANOVA has zero p-value jitter."""
+        from skbio.stats.distance import DistanceMatrix
+
+        dmat = np.array(
+            [
+                [0, 1, 2, 3, 4, 5],
+                [1, 0, 1, 2, 3, 4],
+                [2, 1, 0, 1, 2, 3],
+                [3, 2, 1, 0, 1, 2],
+                [4, 3, 2, 1, 0, 1],
+                [5, 4, 3, 2, 1, 0],
+            ],
+            dtype=np.float64,
+        )
+        ids = ["S1", "S2", "S3", "S4", "S5", "S6"]
+        dm = DistanceMatrix(dmat, ids=ids)
+        meta = pl.DataFrame({"Sample": ids, "Group": ["A", "A", "B", "B", "B", "A"]})
+
+        runs = [permanova_test(dm, meta, "Sample", "~Group", seed=42) for _ in range(5)]
+        stats = {r["test_statistic"] for r in runs}
+        pvals = {r["p_value"] for r in runs}
+        r2s = {r["r_squared"] for r in runs}
+        assert len(stats) == 1
+        assert len(pvals) == 1
+        assert len(r2s) == 1
+        assert next(iter(stats)) == pytest.approx(0.375, abs=1e-12)
+

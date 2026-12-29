@@ -14,7 +14,6 @@ import polars as pl
 from pathlib import Path
 import gzip
 from unittest.mock import patch, MagicMock
-import io
 
 from pgptracker.stage1_processing.unstrat_pgpt import (
     load_pathways_db,
@@ -365,3 +364,30 @@ def test_load_pathways_db_integration(mock_pathways_file):
         # Test different level
         result_lv1 = load_pathways_db(pgpt_level="Lv1")
         assert 'BIO-FERTILIZATION' in result_lv1['Lv1'].to_list()
+
+
+@patch('pgptracker.stage1_processing.unstrat_pgpt.load_pathways_db')
+def test_generate_unstratified_pgpt_preserves_hash_otu_id_header(mock_load_pathways, tmp_path):
+    """Regression test for BUG-ST1-003: '#OTU ID' header after leading '#' comment must not be dropped."""
+    input_path = tmp_path / "biom_style_ko.tsv"
+    input_path.write_text(
+        "# Constructed from biom file\n"
+        "#OTU ID\tS1\tS2\n"
+        "ko:K00001\t12.0\t4.0\n",
+        encoding="utf-8",
+    )
+    mock_load_pathways.return_value = pl.DataFrame({
+        "KO": ["ko:K00001"],
+        "Lv3": ["NITROGEN_FIXATION"],
+    })
+
+    result_path = generate_unstratified_pgpt(
+        unstrat_ko_path=input_path,
+        output_dir=tmp_path / "out_hash",
+        pgpt_level="Lv3",
+    )
+    df = pl.read_csv(result_path, separator="\t")
+    assert df.height == 1
+    assert df["Lv3"][0] == "NITROGEN_FIXATION"
+    assert df["S1"][0] == pytest.approx(12.0)
+    assert df["S2"][0] == pytest.approx(4.0)

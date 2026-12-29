@@ -424,3 +424,34 @@ def test_run_metagenome_pipeline_parses_literal_na_in_ko_predicted(tmp_path):
             max_nsti=1.7,
             strict_finite=True,
         )
+
+
+def test_run_metagenome_pipeline_parses_literal_na_in_marker_file(tmp_path):
+    """Regression test for BUG-ST1-001: literal 'NA' in marker_nsti_predicted.tsv.gz parses without crashing."""
+    table_path = tmp_path / "table.tsv"
+    marker_path = tmp_path / "marker.tsv.gz"
+    ko_path = tmp_path / "ko.tsv.gz"
+    out_dir = tmp_path / "out_marker_na"
+
+    table_path.write_text("ASV_ID\tS1\tS2\nASV1\t10\t20\nASV2\t5\t15\n", encoding="utf-8")
+    with gzip.open(marker_path, "wt", encoding="utf-8") as fh:
+        fh.write("sequence\tmetadata_NSTI\t16S_rRNA_Count\n")
+        fh.write("ASV1\t0.1\t2\n")
+        fh.write("ASV2\tNA\tNA\n")
+    with gzip.open(ko_path, "wt", encoding="utf-8") as fh:
+        fh.write("sequence\tko:K00001\n")
+        fh.write("ASV1\t3.0\n")
+        fh.write("ASV2\t4.0\n")
+
+    res = run_metagenome_pipeline(
+        table_path=table_path,
+        marker_path=marker_path,
+        ko_predicted_path=ko_path,
+        output_dir=out_dir,
+        max_nsti=1.7,
+    )
+    df_norm = pl.read_csv(res["seqtab_norm"], separator="\t")
+    # ASV2 has NSTI=NA and is filtered out; ASV1 succeeds cleanly (10/2 = 5.0)
+    assert df_norm["normalized"].to_list() == ["ASV1"]
+    assert df_norm["S1"].item() == pytest.approx(5.0)
+

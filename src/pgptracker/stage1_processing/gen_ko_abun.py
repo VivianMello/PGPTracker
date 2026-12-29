@@ -534,6 +534,7 @@ def run_metagenome_pipeline(
         separator="\t",
         skip_rows=table_skip_rows,
         comment_prefix=None,
+        null_values=["NA"],
         try_parse_dates=False,
     )
     marker_skip_rows = _count_leading_comment_rows(marker_path)
@@ -542,6 +543,7 @@ def run_metagenome_pipeline(
         separator="\t",
         skip_rows=marker_skip_rows,
         comment_prefix=None,
+        null_values=["NA"],
         try_parse_dates=False,
     )
     func_skip_rows = _count_leading_comment_rows(ko_predicted_path)

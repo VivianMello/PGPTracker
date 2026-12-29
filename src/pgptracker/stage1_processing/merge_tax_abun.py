@@ -32,19 +32,21 @@ def _process_taxonomy_polars(df_lazy: pl.LazyFrame) -> pl.LazyFrame:
     # Identify ASV column name early, before complex column manipulations
     asv_col = find_asv_column(df_lazy)
 
-    # 1. Split taxonomy string (e.g., 'k__Bacteria; p__Firmicutes;...')
+    # 1. Split taxonomy string (handles both '; ' and ';' and trailing semicolons)
     df_lazy = df_lazy.with_columns(
-        pl.col('taxonomy').str.split('; ').alias('tax_split'))
+        pl.col('taxonomy').str.strip_chars(" ;").str.split(';').alias('tax_split'))
     
     # Start with base column creation, cleaning prefixes
     temp_cols = []
     for i, level_name in enumerate(TAXONOMY_COLS):
-        # Extract and clean prefix
+        # Extract, trim whitespace, and clean prefix
         col_expr = (
             pl.col('tax_split')
             .list.slice(i, 1)
             .list.first()
+            .str.strip_chars()
             .str.replace(r"^[dkpcofgs]__", "") # Clean prefix (e.g., k__, p__)
+            .str.strip_chars()
             .alias(level_name)
         )
         temp_cols.append(col_expr)

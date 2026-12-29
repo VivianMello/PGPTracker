@@ -25,34 +25,28 @@ def _prepare_skbio_counts(
     return counts_matrix, sample_ids
 
 def _prepare_skbio_beta(
-    df_wide: pl.DataFrame, 
-    id_col: str
+    df_wide: pl.DataFrame,
+    id_col: str,
+    orientation: Literal['N_D', 'D_N'] = 'N_D',
 ) -> tuple[np.ndarray, List[str]]:
     """
     Converts N×D (samples x features) or D×N (features x samples) DataFrame
     to the (N, D) numpy array and sample IDs required by skbio.
-    
-    This function is now robust to either orientation, but N×D is preferred.
     """
     if id_col not in df_wide.columns:
         raise KeyError(f"ID column '{id_col}' not in DataFrame.")
+    if orientation not in ('N_D', 'D_N'):
+        raise ValueError(f"Invalid orientation '{orientation}'. Expected 'N_D' or 'D_N'.")
 
-    # Check if first non-ID column is numeric.
-    first_data_col = next(c for c in df_wide.columns if c != id_col)
-    
-    if df_wide[first_data_col].dtype.is_numeric():
-        # --- Input is N×D (samples × features) ---
-        # e.g., 'Sample' | 'Feat_A' | 'Feat_B'
+    if orientation == 'N_D':
         sample_ids = df_wide.get_column(id_col).to_list()
         matrix = df_wide.drop(id_col).to_numpy()
         return matrix, sample_ids
-    else:
-        # --- Input is D×N (features × samples) ---
-        # e.g., 'Feature' | 'S1' | 'S2'
-        # Transpose to N×D for skbio
-        sample_ids = df_wide.columns[1:]
-        matrix = df_wide.drop(id_col).to_numpy().T # Transpose
-        return matrix, list(sample_ids)
+
+    # Explicit D×N (features x samples): transpose to N×D
+    sample_ids = [c for c in df_wide.columns if c != id_col]
+    matrix = df_wide.select(sample_ids).to_numpy().T
+    return matrix, sample_ids
 
 @profile_memory
 def calculate_alpha_diversity(
@@ -101,7 +95,7 @@ def calculate_alpha_diversity(
                 H_max = np.log2(S)
                 return H / H_max
                 
-            values = [pielou(row) if np.sum(row) > 0 else 0.0 for row in counts_matrix]
+            values = [pielou(row) if np.sum(row) > 0 else None for row in counts_matrix]
         
         else:
             # Use skbio's built-in functions for 'observed_features' and 'simpson'
@@ -123,12 +117,13 @@ def calculate_alpha_diversity(
 def calculate_beta_diversity(
     df_wide: pl.DataFrame,
     id_col: str,
-    metric: Literal['braycurtis', 'jaccard', 'aitchison']
+    metric: Literal['braycurtis', 'jaccard', 'aitchison'],
+    orientation: Literal['N_D', 'D_N'] = 'N_D',
 ) -> DistanceMatrix:
     """
     Calculates beta diversity from a wide DataFrame.
     
-    Handles N×D (preferred) or D×N inputs.
+    Handles N×D (default) or explicit D×N inputs.
     - 'braycurtis', 'jaccard': Use N×D raw counts table.
     - 'aitchison': Use N×D CLR-transformed table.
 
@@ -136,11 +131,12 @@ def calculate_beta_diversity(
         df_wide: Polars DataFrame (N×D or D×N).
         id_col: Name of the ID column ('Sample' for N×D, 'Feature' for D×N).
         metric: Distance metric to use.
+        orientation: Matrix orientation ('N_D' for samples x features, 'D_N' for features x samples).
 
     Returns:
         A skbio DistanceMatrix object.
     """
-    matrix, sample_ids = _prepare_skbio_beta(df_wide, id_col)
+    matrix, sample_ids = _prepare_skbio_beta(df_wide, id_col, orientation=orientation)
     
     # --- BUG FIX START ---
     # `skbio.diversity.beta_diversity` CANNOT handle negative values (CLR data)
@@ -206,41 +202,70 @@ def permanova_test(
     )
 
     group_col = formula.replace("~", "").strip()
-    try:
-        results = skbio.stats.distance.permanova(
-            distance_matrix,
-            metadata_pd,
-            column=group_col,
-            permutations=999,
-            seed=seed,
-        )
-    except Exception as e:
-        # Catch errors from skbio (e.g., bad column name)
-        raise ValueError(f"Failed to run PERMANOVA: {e}")
+    if group_col not in metadata_pd.columns:
+        raise ValueError(f"Failed to run PERMANOVA: Column '{group_col}' not in DataFrame.")
 
-    # Compute exact PERMANOVA R^2 = SS_between / SS_total (Anderson, 2001)
+    group_series = metadata_pd[group_col]
+    if group_series.isna().any():
+        raise ValueError(f"Failed to run PERMANOVA: Column '{group_col}' contains missing values.")
+
+    # Compute exact deterministic Anderson (2001) PERMANOVA in single-threaded NumPy
+    # (avoids OpenMP prange floating-point reduction jitter in skbio 0.7.4 Cython engine).
     d_sq = np.square(np.asarray(distance_matrix.data, dtype=np.float64))
     n_samples = d_sq.shape[0]
+    unique_groups, codes = np.unique(group_series.to_numpy(), return_inverse=True)
+    n_groups = int(unique_groups.size)
+    if n_groups < 2 or n_groups == n_samples:
+        raise ValueError(
+            "Failed to run PERMANOVA: All values in the grouping vector are the same "
+            "or all values are unique."
+        )
+
     ss_total = float(np.sum(d_sq) / (2.0 * n_samples)) if n_samples > 0 else 0.0
-    group_labels = metadata_pd[group_col].to_numpy()
-    ss_within = 0.0
-    for grp in np.unique(group_labels):
-        idx = np.flatnonzero(group_labels == grp)
-        if idx.size > 0:
-            ss_within += float(np.sum(d_sq[np.ix_(idx, idx)]) / (2.0 * idx.size))
+    group_sizes = np.bincount(codes, minlength=n_groups).astype(np.float64)
+    inv_group_sizes = 1.0 / group_sizes
+    df_between = float(n_groups - 1)
+    df_within = float(n_samples - n_groups)
+
+    def _compute_ss_within(labels: np.ndarray) -> float:
+        ss_w = 0.0
+        for g_idx in range(n_groups):
+            idx = np.flatnonzero(labels == g_idx)
+            if idx.size > 0:
+                ss_w += float(np.sum(d_sq[np.ix_(idx, idx)]) * (0.5 * inv_group_sizes[g_idx]))
+        return ss_w
+
+    def _pseudo_f(ss_w: float) -> float:
+        ss_b = ss_total - ss_w
+        if ss_w <= 0.0:
+            return float("inf") if ss_b > 0.0 else 0.0
+        return float((ss_b / df_between) / (ss_w / df_within))
+
+    ss_within = _compute_ss_within(codes)
     ss_between = ss_total - ss_within
+    test_stat = _pseudo_f(ss_within)
     if ss_total > 0.0:
         r_squared = float(np.clip(ss_between / ss_total, 0.0, 1.0))
     else:
         r_squared = 0.0
 
+    permutations = 999
+    rng = np.random.default_rng(seed)
+    exceed_count = 0
+    for _ in range(permutations):
+        perm_codes = rng.permutation(codes)
+        perm_stat = _pseudo_f(_compute_ss_within(perm_codes))
+        if perm_stat >= test_stat:
+            exceed_count += 1
+    p_value = float((exceed_count + 1) / (permutations + 1))
+
     # Cast numpy scalars to native Python types for clean serialization
     return {
         'method': 'PERMANOVA',
         'formula': str(formula),
-        'p_value': float(results['p-value']),
-        'test_statistic': float(results['test statistic']),
+        'p_value': p_value,
+        'test_statistic': test_stat,
         'r_squared': r_squared,
-        'permutations': int(results['number of permutations']),
+        'permutations': permutations,
         'seed': int(seed) if seed is not None else None,
     }
