@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import pathlib
 import subprocess
 import sys
@@ -16,21 +17,33 @@ from PIL import Image
 from pgptracker.cli import cli
 from pgptracker.stage3_visualization import (
     MISSING_VIZ_HINT,
-    circular,
-    circular_advanced,
     cvd_qa,
-    gradients,
     heatmap,
     labels,
-    ordination,
-    redundancy,
     report_html,
-    runner,
-    stats_plots,
     tokens,
-    trees,
     turnover,
 )
+
+_HAS_VIZ_DEPS = all(
+    importlib.util.find_spec(mod) is not None
+    for mod in ("pycirclize", "adjustText", "Bio")
+)
+_SKIP_VIZ = pytest.mark.skipif(
+    not _HAS_VIZ_DEPS,
+    reason="Optional Stage 3 [viz] dependencies (pycirclize, adjustText, biopython) not installed",
+)
+
+if _HAS_VIZ_DEPS:
+    from pgptracker.stage3_visualization import (
+        circular,
+        circular_advanced,
+        gradients,
+        ordination,
+        redundancy,
+        runner,
+        trees,
+    )
 
 EMP_43_FEATURES = [
     "CARBON_DIOXID_FIXATION",
@@ -167,6 +180,7 @@ def test_cli_plot_help():
         assert flag in proc.stdout
 
 
+@_SKIP_VIZ
 def test_ellipse_guard_n_lt_4():
     fig, ax = plt.subplots()
     assert ordination._add_confidence_ellipse(ax, np.array([1.0, 2.0, 3.0]), np.array([1.0, 2.0, 1.5]), "#00897B") is False
@@ -219,6 +233,7 @@ def test_turnover_balanced_family_selection():
     assert bc["NITROGEN_ACQUISITION"] > 0.8
 
 
+@_SKIP_VIZ
 def test_pca_resolve_direct_and_legacy_fallback():
     rng = np.random.default_rng(7)
     samps = [f"S{i}" for i in range(8)]
@@ -256,6 +271,7 @@ def test_cvd_qa_and_offline_html(tmp_path):
     assert "data:image/png;base64," in content
 
 
+@_SKIP_VIZ
 def test_circular_fluoride_arc_label_is_biorem(tmp_path):
     da = pd.DataFrame({
         "Feature": ["FLUORIDE_DETOXIFICATION", "NITROGEN_ACQUISITION", "CE-SPORE_PRODUCTION"],
@@ -373,6 +389,7 @@ def _make_synthetic_stage2(tmp_path: pathlib.Path, *, include_numeric: bool = Tr
     return s2, st, clr_df, da_df, meta_df, pca_scores_df, pca_var_df, alpha_df, boruta_df, strat_otu, strat_tax
 
 
+@_SKIP_VIZ
 def test_chart09_multitrack_heatmap(tmp_path):
     _, _, clr_df, da_df, meta_df, _, _, _, boruta_df, strat_otu, strat_tax = _make_synthetic_stage2(tmp_path)
     red_df = redundancy.compute_functional_redundancy(strat_otu, strat_tax)
@@ -385,6 +402,7 @@ def test_chart09_multitrack_heatmap(tmp_path):
     assert "Boruta" in svg_txt
 
 
+@_SKIP_VIZ
 def test_chart10_synergy_network_and_zero_edges(tmp_path):
     _, _, clr_df, da_df, _, _, _, _, _, _, _ = _make_synthetic_stage2(tmp_path)
     written = circular_advanced.build_circular_synergy_network(
@@ -405,6 +423,7 @@ def test_chart10_synergy_network_and_zero_edges(tmp_path):
     assert "0 cross-category pairs" in zero_written[0].read_text(encoding="utf-8")
 
 
+@_SKIP_VIZ
 def test_chart11_taxonomic_tree_missing_nsti(tmp_path):
     _, _, _, _, meta_df, _, _, _, _, strat_otu, strat_tax = _make_synthetic_stage2(tmp_path)
     missing_s1 = tmp_path / "does_not_exist_stage1"
@@ -416,6 +435,7 @@ def test_chart11_taxonomic_tree_missing_nsti(tmp_path):
     assert "mean NSTI" not in written[0].read_text(encoding="utf-8")
 
 
+@_SKIP_VIZ
 def test_chart12_sample_tree_aitchison(tmp_path):
     _, _, clr_df, _, meta_df, _, _, alpha_df, _, _, _ = _make_synthetic_stage2(tmp_path)
     D, Z, nwk = trees.compute_aitchison_ward_newick(clr_df, method="ward")
@@ -430,6 +450,7 @@ def test_chart12_sample_tree_aitchison(tmp_path):
     assert len(written) == 1 and written[0].exists()
 
 
+@_SKIP_VIZ
 def test_chart13_redundancy_singleton_h_zero(tmp_path):
     _, _, _, da_df, _, _, _, _, _, strat_otu, strat_tax = _make_synthetic_stage2(tmp_path)
     red_df, written = redundancy.build_functional_redundancy(
@@ -442,6 +463,7 @@ def test_chart13_redundancy_singleton_h_zero(tmp_path):
     assert indexed.loc["FLUORIDE_DETOXIFICATION", "Effective_Families"] == 1.0
 
 
+@_SKIP_VIZ
 def test_chart14_gradients_nan_and_zero_numeric(tmp_path):
     _, _, clr_df, _, meta_df, pca_scores_df, pca_var_df, _, _, _, _ = _make_synthetic_stage2(tmp_path, include_numeric=True)
     detected = gradients.detect_numeric_metadata_cols(meta_df)
@@ -464,6 +486,7 @@ def test_chart14_gradients_nan_and_zero_numeric(tmp_path):
     assert empty_written == []
 
 
+@_SKIP_VIZ
 def test_runner_all_flag_and_grouped_html(tmp_path):
     s2, st, *_ = _make_synthetic_stage2(tmp_path, include_numeric=True)
     out = tmp_path / "out_all"
