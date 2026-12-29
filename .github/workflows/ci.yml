@@ -31,6 +31,12 @@ jobs:
           pip install pytest pytest-mock pytest-cov setuptools_scm
           pip install --no-build-isolation --no-deps -e .
 
+      - name: Run static code audit (strict)
+        run: python3 scripts/bench/code_audit_cleanup.py --check --strict
+
+      - name: Run mathematical oracle (strict)
+        run: python3 scripts/bench/audit_oracle.py --strict
+
       - name: Run unit test suite
         run: pytest tests/unit -v
 

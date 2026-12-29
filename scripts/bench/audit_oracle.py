@@ -886,11 +886,44 @@ def _run_synthetic_suite() -> Dict[str, Dict[str, Any]]:
             sum_by_pgpt.to_numpy(),
             or_unstrat.set_index("Lv3")[["S1", "S2"]].to_numpy(),
         )
+        # Also verify generate_unstratified_pgpt against oracle_unstrat
+        from unittest.mock import patch as _mock_patch
+        or_norm_idx = norm_df.set_index("ASV_ID")
+        or_ko_idx = ko_df.set_index("ASV_ID")
+        ko_unstrat_rows = []
+        for ko_col in [c for c in ko_df.columns if c.startswith("ko:")]:
+            row_u: Dict[str, Any] = {"function": ko_col}
+            for s in ["S1", "S2"]:
+                row_u[s] = float(
+                    np.sum(
+                        or_norm_idx[s].to_numpy(dtype=np.float64)
+                        * or_ko_idx.loc[or_norm_idx.index, ko_col].to_numpy(dtype=np.float64)
+                    )
+                )
+            ko_unstrat_rows.append(row_u)
+        ko_unstrat_p = tdp / "ko_unstrat_syn.tsv.gz"
+        pd.DataFrame(ko_unstrat_rows).to_csv(ko_unstrat_p, sep="\t", index=False, compression="gzip")
+        pw_unique = pw_pl.unique()
+        with _mock_patch(
+            "pgptracker.stage1_processing.unstrat_pgpt.load_pathways_db",
+            return_value=pw_unique,
+        ):
+            pg_unstrat_p = generate_unstratified_pgpt(ko_unstrat_p, tdp / "unstrat_syn", "Lv3")
+        pg_unstrat_df = pd.read_csv(pg_unstrat_p, sep="\t").set_index("Lv3").reindex(
+            index=or_unstrat["Lv3"], columns=["S1", "S2"], fill_value=0.0
+        )
+        diff_unstrat = _max_abs_diff_nan_aware(
+            pg_unstrat_df.to_numpy(),
+            or_unstrat.set_index("Lv3")[["S1", "S2"]].to_numpy(),
+        )
         has_unclass = "Unclassified_Family" in set(pg_strat["Family"])
         results["stage1_pgpt_conservation_many_to_many"] = {
-            "synthetic_diff": max(diff_strat, diff_cons) if has_unclass else float("inf"),
+            "synthetic_diff": max(diff_strat, diff_cons, diff_unstrat) if has_unclass else float("inf"),
             "tolerance": 1e-10,
-            "notes": f"unclassified_kept={has_unclass}, mass_cons_diff={diff_cons:.2e}",
+            "notes": (
+                f"unclassified_kept={has_unclass}, mass_cons_diff={diff_cons:.2e}, "
+                f"unstrat_diff={diff_unstrat:.2e}"
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -1006,23 +1039,38 @@ def _run_synthetic_suite() -> Dict[str, Dict[str, Any]]:
     dm_pg = calculate_beta_diversity(df_clr_pl, "Sample", "aitchison")
     aligned_groups = ["A", "A", "B", "B", "B", "A"]
     dmat_or, r2_or = oracle_aitchison_and_permanova_r2(clr_div, aligned_groups)
+    n_div = len(aligned_groups)
+    g_div = len(set(aligned_groups))
+    pseudo_f_or = (
+        (r2_or / (g_div - 1.0)) / ((1.0 - r2_or) / (n_div - g_div))
+        if (0.0 < r2_or < 1.0 and n_div > g_div and g_div > 1)
+        else 0.0
+    )
     beta_diff = _max_abs_diff_nan_aware(dm_pg.data, dmat_or)
 
     perm1 = permanova_test(dm_pg, meta_pl, "Sample", "~Group", seed=42)
     perm2 = permanova_test(dm_pg, meta_pl, "Sample", "~Group", seed=42)
     r2_diff = abs(perm1["r_squared"] - r2_or)
+    f_or_diff = abs(perm1["test_statistic"] - pseudo_f_or)
     f_det_diff = abs(perm1["test_statistic"] - perm2["test_statistic"])
     p_det_diff = abs(perm1["p_value"] - perm2["p_value"])
-    seed_det = (perm1["seed"] == 42 and perm2["seed"] == 42) and (f_det_diff <= 1e-12) and (
-        perm1["r_squared"] == perm2["r_squared"]
+    seed_det = (
+        (perm1["seed"] == 42 and perm2["seed"] == 42)
+        and (f_det_diff <= 1e-12)
+        and (p_det_diff == 0.0)
+        and (perm1["r_squared"] == perm2["r_squared"])
     )
     no_np_repr = "np.float64" not in repr(perm1) and "numpy" not in repr(perm1)
     results["stage2_diversity_shannon_aitchison_permanova"] = {
-        "synthetic_diff": max(sh_diff, beta_diff, r2_diff, f_det_diff) if (seed_det and no_np_repr) else float("inf"),
+        "synthetic_diff": (
+            max(sh_diff, beta_diff, r2_diff, f_or_diff, f_det_diff)
+            if (seed_det and no_np_repr)
+            else float("inf")
+        ),
         "tolerance": 1e-12,
         "notes": (
             f"seed_det={seed_det}, p_jitter={p_det_diff:.4f}, "
-            f"clean_repr={no_np_repr}, R2={perm1['r_squared']:.4f}"
+            f"f_or_diff={f_or_diff:.2e}, clean_repr={no_np_repr}, R2={perm1['r_squared']:.4f}"
         ),
     }
 
