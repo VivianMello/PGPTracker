@@ -11,7 +11,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import List
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -942,4 +942,72 @@ def test_download_warns_when_expected_md5_missing(tmp_path, caplog):
         )
     assert rec["md5_verified"] is False
     assert any("Missing expected_md5" in m for m in caplog.messages)
+
+
+def test_auditor_regex_matches_underscore_delimited_tokens():
+    """Regression test for BUG-GEN-001: underscore-adjacent tokens match 16S/ITS/other/Brazil."""
+    from pgptracker.fetch.auditor import (
+        ASSAY_16S,
+        ASSAY_ITS,
+        ASSAY_OTHER_AMPLICON,
+        _16S_RE,
+        _BRAZIL_RE,
+        _FUNGI_RE,
+        _OTHER_MARKER_RE,
+        classify_run,
+    )
+
+    assert _16S_RE.search("16S_rRNA_Ctrl_4") is not None
+    assert _FUNGI_RE.search("ITS1_amplicon_sample") is not None
+    assert _OTHER_MARKER_RE.search("18S_rRNA_eukaryote") is not None
+    assert _BRAZIL_RE.search("Brazil_SP_Brachiaria") is not None
+
+    assay_16s, _ = classify_run(
+        {"library_strategy": "AMPLICON", "scientific_name": "soil metagenome"},
+        biosample_meta={"sample_title": "16S_rRNA_Ctrl_4"},
+        project_hints=["ITS"],
+    )
+    assert assay_16s == ASSAY_16S
+
+    assay_its, _ = classify_run(
+        {"library_strategy": "AMPLICON", "scientific_name": "soil metagenome"},
+        biosample_meta={"sample_title": "ITS1_amplicon_Ctrl_1"},
+    )
+    assert assay_its == ASSAY_ITS
+
+    assay_18s, _ = classify_run(
+        {"library_strategy": "AMPLICON", "scientific_name": "soil metagenome"},
+        biosample_meta={"sample_title": "18S_rRNA_sample"},
+    )
+    assert assay_18s == ASSAY_OTHER_AMPLICON
+
+
+def test_formatter_manifests_use_unix_lf_line_endings(tmp_path):
+    """Regression test for BUG-GEN-006: manifests and samplesheets must use LF, never CRLF."""
+    from pgptracker.fetch.formatter import build_local_dir_manifest
+
+    runs = [
+        {
+            "run_accession": "SRR900001",
+            "experiment_accession": "SRX900001",
+            "library_layout": "PAIRED",
+            "fastq_ftp": "ftp.sra.ebi.ac.uk/vol1/fastq/SRR900001_1.fastq.gz;ftp.sra.ebi.ac.uk/vol1/fastq/SRR900001_2.fastq.gz",
+        }
+    ]
+    sheets = write_manifests_and_samplesheets(runs, tmp_path / "remote", tmp_path / "fastq")
+    for p in sheets.values():
+        raw = p.read_bytes()
+        assert b"\r\n" not in raw, f"CRLF detected in {p}"
+        assert b"\n" in raw
+
+    fq_dir = tmp_path / "local_fq"
+    fq_dir.mkdir()
+    (fq_dir / "S1_R1.fastq.gz").write_bytes(b"")
+    (fq_dir / "S1_R2.fastq.gz").write_bytes(b"")
+    local_res = build_local_dir_manifest(fq_dir, tmp_path / "local_out")
+    for key in ("manifest", "metadata_template"):
+        raw = Path(local_res[key]).read_bytes()
+        assert b"\r\n" not in raw, f"CRLF detected in {local_res[key]}"
+        assert b"\n" in raw
+
 

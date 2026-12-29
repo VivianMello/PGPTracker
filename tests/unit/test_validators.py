@@ -567,3 +567,19 @@ class TestValidateDatasetAndCLI:
         assert not any("partial sample retention" in w.lower() for w in rep.warnings)
         assert any("100.0% retention" in info for info in rep.info)
         assert any("unmatched metadata sample(s) ignored" in info for info in rep.info)
+
+    def test_validation_report_header_shows_ok_when_zero_warnings_and_errors(self):
+        """Regression test for BUG-GEN-007: zero errors/warnings must not show [WARNING (non-blocking)]."""
+        from pgptracker.utils.validator import ValidationReport
+
+        clean = ValidationReport(info=["All checks passed"], strict=False)
+        clean_summary = clean.format_summary()
+        assert "[OK (non-blocking)]" in clean_summary
+        assert "[WARNING (non-blocking)]" not in clean_summary
+
+        warned = ValidationReport(warnings=["Minor note"], strict=False)
+        assert "[WARNING (non-blocking)]" in warned.format_summary()
+
+        strict_rep = ValidationReport(strict=True)
+        assert "[STRICT]" in strict_rep.format_summary()
+

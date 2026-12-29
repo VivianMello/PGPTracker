@@ -383,16 +383,16 @@ def write_manifests_and_samplesheets(
          open(ampliseq_path, "w", encoding="utf-8", newline="") as fh_a, \
          open(mag_path, "w", encoding="utf-8", newline="") as fh_g:
 
-        m_writer = csv.writer(fh_m, delimiter="\t")
+        m_writer = csv.writer(fh_m, delimiter="\t", lineterminator="\n")
         if is_single_only:
             m_writer.writerow(["sample-id", "absolute-filepath"])
         else:
             m_writer.writerow(["sample-id", "forward-absolute-filepath", "reverse-absolute-filepath"])
 
-        a_writer = csv.writer(fh_a)
+        a_writer = csv.writer(fh_a, lineterminator="\n")
         a_writer.writerow(["sampleID", "forwardReads", "reverseReads", "run"])
 
-        g_writer = csv.writer(fh_g)
+        g_writer = csv.writer(fh_g, lineterminator="\n")
         g_writer.writerow(["sample", "group", "short_reads_1", "short_reads_2", "long_reads"])
 
         for run in runs:
@@ -523,7 +523,7 @@ def build_local_dir_manifest(
 
     sample_ids: List[str] = []
     with open(manifest_path, "w", encoding="utf-8", newline="") as fh_m:
-        writer = csv.writer(fh_m, delimiter="\t")
+        writer = csv.writer(fh_m, delimiter="\t", lineterminator="\n")
         if is_paired:
             writer.writerow(["sample-id", "forward-absolute-filepath", "reverse-absolute-filepath"])
             for sid in sorted(paired):
@@ -541,7 +541,7 @@ def build_local_dir_manifest(
                 sample_ids.append(sid)
 
     with open(template_path, "w", encoding="utf-8", newline="") as fh_t:
-        t_writer = csv.writer(fh_t, delimiter="\t")
+        t_writer = csv.writer(fh_t, delimiter="\t", lineterminator="\n")
         t_writer.writerow(["#SampleID", "Group", "Notes"])
         for sid in sample_ids:
             t_writer.writerow([sid, "TODO", ""])

@@ -29,10 +29,19 @@ ASSAY_UNKNOWN = "UNKNOWN"
 _TRANSCRIPTOME_STRATEGIES = {"RNA-SEQ", "EST", "FL-CDNA", "NCRNA-SEQ", "MIRNA-SEQ", "SSRNA-SEQ"}
 _TRANSCRIPTOME_SOURCES = {"TRANSCRIPTOMIC", "METATRANSCRIPTOMIC", "TRANSCRIPTOMIC SINGLE CELL"}
 _WGS_STRATEGIES = {"WGS", "WGA", "WXS", "WCS", "CLONE", "POOLCLONE", "FINISHING"}
-_BRAZIL_RE = re.compile(r"\bbra[sz]il\b", re.IGNORECASE)
-_FUNGI_RE = re.compile(r"\b(?:its[12]?|fungi|fungal|mycobiome|mycota|yeast|ascomycota|basidiomycota)\b", re.IGNORECASE)
-_16S_RE = re.compile(r"\b(?:16s|v1[\-_ ]?v?3|v3[\-_ ]?v?4|v4|v4[\-_ ]?v?5|515f|806r|341f|805r|27f)\b", re.IGNORECASE)
-_OTHER_MARKER_RE = re.compile(r"\b(?:18s|coi|cox1|rbcl|matk|28s|trnl|nifh|amoa|gyrb)\b", re.IGNORECASE)
+_BRAZIL_RE = re.compile(r"(?<![A-Za-z0-9])bra[sz]il(?![A-Za-z0-9])", re.IGNORECASE)
+_FUNGI_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:its[12]?|fungi|fungal|mycobiome|mycota|yeast|ascomycota|basidiomycota)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_16S_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:16s|v1[\-_ ]?v?3|v3[\-_ ]?v?4|v4|v4[\-_ ]?v?5|515f|806r|341f|805r|27f)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_OTHER_MARKER_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:18s|coi|cox1|rbcl|matk|28s|trnl|nifh|amoa|gyrb)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 
 def classify_run(

@@ -284,7 +284,12 @@ class ValidationReport:
 
     def format_summary(self) -> str:
         lines: List[str] = []
-        mode_label = "STRICT" if self.strict else "WARNING (non-blocking)"
+        if self.strict:
+            mode_label = "STRICT"
+        elif self.errors or self.warnings:
+            mode_label = "WARNING (non-blocking)"
+        else:
+            mode_label = "OK (non-blocking)"
         lines.append(f"PGPTracker Validation Report [{mode_label}]")
         lines.append("=" * 60)
 
