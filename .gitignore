@@ -244,3 +244,7 @@ validation_updated/
 # Local drafts (never commit; public repository)
 docs_drafts/
 docs_draft/
+validation_v15/
+validation_v16/
+audit_datasets/
+GEMINI.md
