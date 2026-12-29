@@ -56,6 +56,15 @@ setup(
     python_requires=">=3.10",
     install_requires=requirements,
     extras_require={
+        "viz": [
+            "matplotlib>=3.9,<3.12",
+            "ultraplot[circos]",
+            "adjustText>=1.4.0",
+            "pyfonts",
+            "drawarrow",
+            "bumplot",
+            "pillow>=10.0",
+        ],
         "dev": [
             "pytest>=8.0",
             "pytest-cov>=4.0",

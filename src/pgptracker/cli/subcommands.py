@@ -10,24 +10,14 @@ from pathlib import Path
 # Local imports
 from pgptracker.utils.validator import validate_output_file as _validate_output
 from pgptracker.utils.env_manager import get_output_dir, get_threads
-# Wrappers
-from pgptracker.wrappers.qiime.export_module import export_qza_files
-from pgptracker.wrappers.qiime.denoise import denoise_reads
-from pgptracker.wrappers.picrust.place_seqs import build_phylogenetic_tree
-from pgptracker.wrappers.picrust.hsp_prediction import predict_gene_content
-from pgptracker.wrappers.qiime.classify import classify_taxonomy
-# Stage 1 Processing
-from pgptracker.stage1_processing.gen_ko_abun import run_metagenome_pipeline
-from pgptracker.stage1_processing.merge_tax_abun import merge_taxonomy_to_table
-from pgptracker.stage1_processing.unstrat_pgpt import generate_unstratified_pgpt
-from pgptracker.stage1_processing.strat_pgpt import generate_stratified_analysis
-# Stage 2 Analysis
-from pgptracker.stage2_analysis.clr_normalize import apply_clr
-from pgptracker.stage2_analysis import pipeline_st2
+
+# Optional patch target kept at None so lazy imports stay lean in [viz] envs.
+generate_stratified_analysis = None
 
 # --- Handlers ---
 
 def export_command(args: argparse.Namespace) -> int:
+    from pgptracker.wrappers.qiime.export_module import export_qza_files
     try:
         output_dir = get_output_dir(args.output)
         if not args.rep_seqs or not args.feature_table:
@@ -50,6 +40,7 @@ def export_command(args: argparse.Namespace) -> int:
 
 def denoise_command(args: argparse.Namespace) -> int:
     """Import FASTQs and denoise with QIIME 2 (DADA2 or Deblur, optional Cutadapt)."""
+    from pgptracker.wrappers.qiime.denoise import denoise_reads
     try:
         output_dir = get_output_dir(getattr(args, "output", None))
         threads = get_threads(getattr(args, "threads", None))
@@ -194,6 +185,7 @@ def infer_command(args: argparse.Namespace) -> int:
 
 
 def place_seqs_command(args: argparse.Namespace) -> int:
+    from pgptracker.wrappers.picrust.place_seqs import build_phylogenetic_tree
     try:
         output_dir = get_output_dir(args.output)
         threads = get_threads(args.threads)
@@ -211,6 +203,7 @@ def place_seqs_command(args: argparse.Namespace) -> int:
         return 1
 
 def hsp_command(args: argparse.Namespace) -> int:
+    from pgptracker.wrappers.picrust.hsp_prediction import predict_gene_content
     try:
         output_dir = get_output_dir(args.output)
         tree_path = Path(args.tree)
@@ -229,6 +222,7 @@ def hsp_command(args: argparse.Namespace) -> int:
         return 1
 
 def metagenome_command(args: argparse.Namespace) -> int:
+    from pgptracker.stage1_processing.gen_ko_abun import run_metagenome_pipeline
     try:
         output_dir = get_output_dir(args.output)
         paths = {
@@ -255,6 +249,7 @@ def metagenome_command(args: argparse.Namespace) -> int:
         return 1
 
 def classify_command(args: argparse.Namespace) -> int:
+    from pgptracker.wrappers.qiime.classify import classify_taxonomy
     try:
         output_dir = get_output_dir(args.output)
         threads = get_threads(args.threads)
@@ -276,6 +271,7 @@ def classify_command(args: argparse.Namespace) -> int:
         return 1
 
 def merge_command(args: argparse.Namespace) -> int:
+    from pgptracker.stage1_processing.merge_tax_abun import merge_taxonomy_to_table
     try:
         merge_taxonomy_to_table(
             seqtab_norm_gz=Path(args.seqtab_norm_gz),
@@ -288,6 +284,7 @@ def merge_command(args: argparse.Namespace) -> int:
         return 1
 
 def unstratify_pgpt_command(args: argparse.Namespace) -> int:
+    from pgptracker.stage1_processing.unstrat_pgpt import generate_unstratified_pgpt
     try:
         generate_unstratified_pgpt(
             unstrat_ko_path=Path(args.ko_predictions),
@@ -300,8 +297,11 @@ def unstratify_pgpt_command(args: argparse.Namespace) -> int:
         return 1
 
 def stratify_pgpt_command(args: argparse.Namespace) -> int:
+    fn = generate_stratified_analysis
+    if fn is None:
+        from pgptracker.stage1_processing.strat_pgpt import generate_stratified_analysis as fn
     try:
-        generate_stratified_analysis(
+        fn(
             merged_table_path=Path(args.merged_table),
             ko_predicted_path=Path(args.ko_predictions),
             output_dir=get_output_dir(args.output),
@@ -328,6 +328,7 @@ def _positive_int(value: str) -> int:
 # --- Stage 2 Handlers ---
 
 def clr_command(args: argparse.Namespace) -> int:
+    from pgptracker.stage2_analysis.clr_normalize import apply_clr
     try:
         input_path = Path(args.input)
         output_dir = get_output_dir(args.output)
@@ -350,6 +351,7 @@ def clr_command(args: argparse.Namespace) -> int:
         return 1
 
 def analysis_command(args: argparse.Namespace) -> int:
+    from pgptracker.stage2_analysis import pipeline_st2
     try:
         if args.run_ml and not args.target_col:
             args.target_col = args.group_col
@@ -778,6 +780,8 @@ def register_analysis_command(subparsers):
     p.add_argument("--tsne-perplexity", type=float, default=30.0)
     p.add_argument("--no-report", dest="generate_report", action="store_false", default=True,
                    help="Disable offline HTML report generation at the end of Stage 2")
+    p.add_argument("--no-plots", dest="run_plots", action="store_false", default=True,
+                   help="Skip legacy Stage 2 plot rendering (tables/stats/ML still saved)")
     p.add_argument("--export-mqc", action="store_true", default=False,
                    help="Export MultiQC custom-content tables (*_mqc.tsv)")
     p.add_argument("--export-r", action="store_true", default=False,
@@ -841,3 +845,73 @@ def register_fetch_command(subparsers):
     p.add_argument("--skip-md5", action="store_true", default=False, help="Skip MD5 verification during download")
     p.add_argument("--no-cache", action="store_true", default=False, help="Bypass local JSON cache under <output>/.fetch_cache/")
     p.set_defaults(func=fetch_command)
+
+
+def plot_command(args: argparse.Namespace) -> int:
+    """Render Stage 3 publication figures from Stage 2 TSV/TXT outputs."""
+    from pgptracker.stage3_visualization import MISSING_VIZ_HINT, check_viz_dependencies
+
+    missing = check_viz_dependencies()
+    if missing:
+        print(f"[ERROR] Missing visualization package(s): {', '.join(missing)}", file=sys.stderr)
+        print(MISSING_VIZ_HINT, file=sys.stderr)
+        return 1
+
+    try:
+        from pgptracker.stage3_visualization.runner import run_stage3_visualization
+
+        res = run_stage3_visualization(
+            stage2_dir=Path(args.stage2_dir),
+            out_dir=Path(args.out_dir),
+            group_col=args.group_col,
+            metadata_path=Path(args.metadata) if getattr(args, "metadata", None) else None,
+            stratified_dir=Path(args.stratified_dir) if getattr(args, "stratified_dir", None) else None,
+            journal=args.journal,
+            formats=args.formats,
+            check_cvd=bool(getattr(args, "check_cvd", False)),
+            include_chord=bool(getattr(args, "include_chord", False)),
+            include_all_circular=bool(getattr(args, "include_all_circular", False)),
+        )
+        print(f"Stage 3 visualization complete ({len(res.written_files)} file(s) -> {res.out_dir})")
+        print(f"  Font: {res.font_family} ({res.font_path})")
+        if res.cvd_qa_files:
+            print(f"  CVD QA sheets: {len(res.cvd_qa_files)}")
+        if res.html_report:
+            print(f"  HTML report: {res.html_report}")
+        return 0
+    except ImportError as exc:
+        print(f"[ERROR] {MISSING_VIZ_HINT}\n{exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"[ERROR] Stage 3 plotting failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def register_plot_command(subparsers):
+    p = subparsers.add_parser(
+        "plot",
+        parents=[parent_parser],
+        help="Generate Stage 3 publication figures from Stage 2 outputs (optional [viz] extra)",
+    )
+    p.add_argument("--stage2-dir", required=True, help="Stage 2 output directory containing TSV/TXT tables")
+    p.add_argument("--stratified-dir", default=None, help="Optional stratified Stage 2 output directory (for chord/turnover)")
+    p.add_argument("-m", "--metadata", default=None, help="Optional sample metadata TSV (falls back to exports/r_phyloseq/sample_data.tsv)")
+    p.add_argument("--group-col", required=True, help="Metadata grouping column name")
+    p.add_argument("-o", "--out-dir", default="results_stage3_plots", help="Output directory for Stage 3 figures")
+    p.add_argument(
+        "--journal",
+        default="elsevier_double",
+        choices=["elsevier_double", "nature_double", "nature_single"],
+        help="Journal column-width preset (default: elsevier_double)",
+    )
+    p.add_argument(
+        "--formats",
+        nargs="+",
+        default=["pdf", "svg", "png"],
+        choices=["pdf", "svg", "png"],
+        help="Output figure formats (default: pdf svg png)",
+    )
+    p.add_argument("--check-cvd", action="store_true", default=False, help="Generate 2x2 Machado CVD + Rec. 709 grayscale QA sheets")
+    p.add_argument("--include-chord", action="store_true", default=False, help="Include Family -> PLaBAse Lv2 chord diagram (requires --stratified-dir)")
+    p.add_argument("--include-all-circular", action="store_true", default=False, help="Include supplementary full all-PGPT circular plot")
+    p.set_defaults(func=plot_command)

@@ -54,6 +54,7 @@ def run_stage2_pipeline(args: argparse.Namespace):
         if hasattr(args, 'plot_formats') and args.plot_formats
         else ['pdf', 'svg', 'png']
     )
+    run_plots = bool(getattr(args, "run_plots", True))
 
     if not input_table.exists() or not input_metadata.exists():
         logger.error(f"Input files not found: {input_table} or {input_metadata}")
@@ -157,11 +158,11 @@ def run_stage2_pipeline(args: argparse.Namespace):
             df_raw, 'Sample', metrics=['observed_features', 'shannon', 'pielou_e', 'simpson']
         )
         alpha_res.write_csv(div_dir / "alpha_diversity.tsv", separator="\t")
-        
-        plot_alpha_diversity(
-            alpha_res, df_meta, 'Sample', args.group_col, output_dir=div_dir,
-            formats=plot_formats
-        )
+        if run_plots:
+            plot_alpha_diversity(
+                alpha_res, df_meta, 'Sample', args.group_col, output_dir=div_dir,
+                formats=plot_formats
+            )
 
     # 2b. Beta Diversity
     logger.info("  -> Calculating Beta Diversity (Aitchison)...")
@@ -178,6 +179,13 @@ def run_stage2_pipeline(args: argparse.Namespace):
     )
     
     scores_pca.write_csv(div_dir / "pca_scores.tsv", separator="\t")
+    if loadings_pca is not None:
+        loadings_pca.write_csv(div_dir / "pca_loadings.tsv", separator="\t")
+    if pca_var_explained is not None:
+        pl.DataFrame({
+            "PC": [f"PC{i + 1}" for i in range(len(pca_var_explained))],
+            "explained_variance_ratio": [float(v) for v in pca_var_explained],
+        }).write_csv(div_dir / "pca_variance.tsv", separator="\t")
     scores_tsne.write_csv(div_dir / "tsne_scores.tsv", separator="\t")
     
     if args.group_col in df_meta.columns:
@@ -189,30 +197,32 @@ def run_stage2_pipeline(args: argparse.Namespace):
         with open(div_dir / "permanova_results.txt", "w") as f:
             f.write(str(perm_res))
 
-        plot_ordination(
-            scores_pca, df_meta, 'Sample', args.group_col, 
-            df_loadings=loadings_pca,
-            title="PCA Biplot (Aitchison)", output_dir=div_dir, base_name="pca_biplot",
-            formats=plot_formats,
-            variance_explained=pca_var_explained,
-            permanova_res=perm_res,
-        )
-        plot_ordination(
-            scores_tsne, df_meta, 'Sample', args.group_col, 
-            x_col="tSNE1", y_col="tSNE2",
-            title="t-SNE Ordination", output_dir=div_dir, base_name="tsne_plot",
-            formats=plot_formats,
-            permanova_res=perm_res,
-        )
+        if run_plots:
+            plot_ordination(
+                scores_pca, df_meta, 'Sample', args.group_col, 
+                df_loadings=loadings_pca,
+                title="PCA Biplot (Aitchison)", output_dir=div_dir, base_name="pca_biplot",
+                formats=plot_formats,
+                variance_explained=pca_var_explained,
+                permanova_res=perm_res,
+            )
+            plot_ordination(
+                scores_tsne, df_meta, 'Sample', args.group_col, 
+                x_col="tSNE1", y_col="tSNE2",
+                title="t-SNE Ordination", output_dir=div_dir, base_name="tsne_plot",
+                formats=plot_formats,
+                permanova_res=perm_res,
+            )
 
     # 2d. Taxonomic contribution stacked barplot (only written for stratified Taxon|PGPT tables)
-    plot_taxonomic_contribution(
-        df_raw,
-        sample_col="Sample",
-        output_dir=div_dir,
-        base_name="taxonomic_contribution",
-        formats=plot_formats,
-    )
+    if run_plots:
+        plot_taxonomic_contribution(
+            df_raw,
+            sample_col="Sample",
+            output_dir=div_dir,
+            base_name="taxonomic_contribution",
+            formats=plot_formats,
+        )
 
     gc.collect()
 
@@ -244,8 +254,8 @@ def run_stage2_pipeline(args: argparse.Namespace):
                 fdr_correction(stats_res['p_value']).alias("q_value")
             )
             stats_res.write_csv(stats_dir / "differential_abundance_results.tsv", separator="\t")
-            
-            plot_volcano(stats_res, p_val_col="q_value", output_dir=stats_dir, formats=plot_formats)
+            if run_plots:
+                plot_volcano(stats_res, p_val_col="q_value", output_dir=stats_dir, formats=plot_formats)
             
             # Provide a larger candidate pool so visualizations.py can apply the
             # diversity filter, while labeling plots accurately when 0 pass FDR.
@@ -273,7 +283,7 @@ def run_stage2_pipeline(args: argparse.Namespace):
 
             top_feats = candidates["Feature"].to_list()
 
-            if top_feats:
+            if run_plots and top_feats:
                 plot_heatmap(
                     df_clr, df_meta, 'Sample', args.group_col, 
                     feature_list=top_feats, 
@@ -402,12 +412,13 @@ def run_stage2_pipeline(args: argparse.Namespace):
 
             rf_res.write_csv(ml_dir / "random_forest_importance.tsv", separator="\t")
 
-            plot_feature_importance(rf_res, output_dir=ml_dir, base_name="rf_importance", formats=plot_formats)
+            if run_plots:
+                plot_feature_importance(rf_res, output_dir=ml_dir, base_name="rf_importance", formats=plot_formats)
 
             # Send full importance list for diversity filtering.
             top_ml_feats = rf_res["Feature"].to_list()
 
-            if top_ml_feats and args.group_col in df_meta.columns:
+            if run_plots and top_ml_feats and args.group_col in df_meta.columns:
                 plot_heatmap(
                     df_clr, df_meta, 'Sample', args.group_col,
                     feature_list=top_ml_feats, 
@@ -441,10 +452,10 @@ def run_stage2_pipeline(args: argparse.Namespace):
                     df_ml_lasso, df_meta, 'Sample', args.target_col, n_jobs=n_jobs
                 )
                 lasso_res.write_csv(ml_dir / "lasso_coefficients.tsv", separator="\t")
-                if not lasso_res.is_empty():
+                if run_plots and not lasso_res.is_empty():
                     plot_feature_importance(lasso_res, title="Lasso Coefficients", 
                                             output_dir=ml_dir, base_name="lasso_importance", formats=plot_formats)
-                else:
+                elif lasso_res.is_empty():
                     logger.warning("LassoCV returned 0 non-zero coefficients; skipping lasso_importance plot.")
 
             boruta_input_count = None
@@ -464,13 +475,14 @@ def run_stage2_pipeline(args: argparse.Namespace):
                     n_jobs=n_jobs,
                 )
                 boruta_res.write_csv(ml_dir / "boruta_selection.tsv", separator="\t")
-                plot_boruta_selection(
-                    boruta_res,
-                    rf_df=rf_res,
-                    output_dir=ml_dir,
-                    base_name="boruta_importance",
-                    formats=plot_formats,
-                )
+                if run_plots:
+                    plot_boruta_selection(
+                        boruta_res,
+                        rf_df=rf_res,
+                        output_dir=ml_dir,
+                        base_name="boruta_importance",
+                        formats=plot_formats,
+                    )
 
             ml_run_metadata = {
                 "clr_method": clr_method,

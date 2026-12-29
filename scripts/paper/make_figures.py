@@ -334,16 +334,17 @@ def _load_json(path: Optional[Path]) -> Optional[Dict[str, Any]]:
 
 def _parse_permanova_txt(path: Optional[Path]) -> Optional[Dict[str, float]]:
     """Parse PERMANOVA F, R^2, and p-value from Stage 2 permanova_results.txt."""
+    try:
+        from pgptracker.stage3_visualization.tokens import parse_permanova_txt as _s3_parse
+        return _s3_parse(path)
+    except ImportError:
+        pass
     if path is None or not path.exists():
         return None
     text = path.read_text(encoding="utf-8", errors="replace")
     out: Dict[str, float] = {}
-    patterns = {
-        "r_squared": r"r_squared['\"]?\s*[:=]\s*([0-9.eE+-]+)",
-        "test_statistic": r"test_statistic['\"]?\s*[:=]\s*([0-9.eE+-]+)",
-        "p_value": r"p_value['\"]?\s*[:=]\s*([0-9.eE+-]+)",
-    }
-    for key, pat in patterns.items():
+    for key in ("r_squared", "test_statistic", "p_value"):
+        pat = rf"{key}['\"]?\s*[:=]\s*(?:np\.(?:float|int)\d*\(\s*)?([0-9.eE+-]+)"
         m = re.search(pat, text)
         if m:
             try:
@@ -525,7 +526,13 @@ def generate_cvd_qa_sheet(png_path: Path, out_dir: Path) -> Path:
             rgb = np.asarray(resized)
 
     modes = ("Grayscale", "Deuteranopia", "Protanopia", "Tritanopia")
-    engine = "realcolor" if realcolor is not None else "NumPy LMS"
+    engine = "NumPy linear-RGB Machado 2009"
+
+    try:
+        from pgptracker.stage3_visualization.cvd_qa import generate_cvd_qa_sheet as _s3_qa
+        return _s3_qa(png_path, out_dir)
+    except ImportError:
+        pass
 
     with publication_style("elsevier_double"):
         fig, axes = plt.subplots(2, 2, figsize=journal_figsize("elsevier_double", aspect=0.72), layout="constrained")
@@ -1127,12 +1134,15 @@ def build_plate3_cross_dataset_synthesis(
             r2_vals.append(float(perm["r_squared"]) if "r_squared" in perm else np.nan)
             eff_vals.append(mean_effects.get(name, np.nan))
             cv = rec.get("cv_metrics") or {}
-            cv_score = (
-                cv.get("balanced_accuracy")
-                or cv.get("macro_f1")
-                or cv.get("r2")
-                or cv.get("oof_balanced_accuracy")
-            )
+            cv_nested = cv.get("metrics") if isinstance(cv.get("metrics"), dict) else {}
+            cv_score = None
+            for key in ("balanced_accuracy", "macro_f1", "f1_macro", "r2", "oof_balanced_accuracy"):
+                if key in cv_nested and cv_nested[key] is not None:
+                    cv_score = cv_nested[key]
+                    break
+                if key in cv and cv[key] is not None:
+                    cv_score = cv[key]
+                    break
             cv_vals.append(float(cv_score) if cv_score is not None else np.nan)
 
         series = [
@@ -1233,7 +1243,10 @@ def build_plate4_ranking_validation(
                     df = per_ds[ds_name].filter(pl.col("Feature").is_in(shared_feats))
                     eff_col = "epsilon_sq" if "epsilon_sq" in df.columns else ("cliffs_delta" if "cliffs_delta" in df.columns else None)
                     if eff_col:
-                        df_s = df.sort(["q_value", eff_col], descending=[False, True])
+                        df_s = (
+                            df.with_columns(pl.col(eff_col).cast(pl.Float64, strict=False).abs().alias("_abs_eff"))
+                            .sort(["q_value", "_abs_eff"], descending=[False, True])
+                        )
                     else:
                         df_s = df.sort("q_value", descending=False)
                     order_map = {str(f): i + 1 for i, f in enumerate(df_s["Feature"].to_list())}

@@ -11,9 +11,7 @@ import importlib.resources
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from pgptracker.stage1_processing import pipeline_st1
 from pgptracker.cli import subcommands
-from pgptracker.cli.interactive import run_interactive_mode
 from pgptracker.utils.profiling_tools.profiler import MemoryProfiler
 from pgptracker.cli.subcommands import parent_parser
 from pgptracker.utils.profiling_tools.profile_config import use_preset, get_config
@@ -119,6 +117,7 @@ def create_parser() -> argparse.ArgumentParser:
     subcommands.register_analysis_command(subparsers)
     subcommands.register_validate_command(subparsers)
     subcommands.register_fetch_command(subparsers)
+    subcommands.register_plot_command(subparsers)
 
     return parser
 
@@ -229,10 +228,12 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
 
 def process_command(args: argparse.Namespace) -> int:
     if args.interactive:
+        from pgptracker.cli.interactive import run_interactive_mode
         return run_interactive_mode()
     if not args.rep_seqs or not args.feature_table:
         print("ERROR: --rep-seqs and --feature-table required.", file=sys.stderr)
         return 1
+    from pgptracker.stage1_processing import pipeline_st1
     return pipeline_st1.run_pipeline(args)
 
 def main() -> int:
@@ -242,6 +243,7 @@ def main() -> int:
         parser.print_help(sys.stderr)
         return 1
     if len(sys.argv) == 2 and sys.argv[1] == '-i':
+        from pgptracker.cli.interactive import run_interactive_mode
         return run_interactive_mode()
     
     args = parser.parse_args()
