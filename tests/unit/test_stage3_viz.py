@@ -42,6 +42,7 @@ if _HAS_VIZ_DEPS:
         ordination,
         redundancy,
         runner,
+        stats_plots,
         trees,
     )
 
