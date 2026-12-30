@@ -69,13 +69,13 @@ def ftp_to_https(ftp_path: str) -> str:
 
 def _infer_fastq_role(filename: str, idx: int, total: int, layout: str) -> str:
     """Infer whether a FASTQ file is R1, R2, single, or unpaired/extra."""
+    if layout == "SINGLE" and total == 1:
+        return "single"
     lower = filename.lower()
     if re.search(r"(_1|_r1|_r1_001)\.(fastq|fq)(\.gz)?$", lower):
         return "R1"
     if re.search(r"(_2|_r2|_r2_001)\.(fastq|fq)(\.gz)?$", lower):
         return "R2"
-    if layout == "SINGLE" and total == 1:
-        return "single"
     if layout == "PAIRED" and total == 2:
         return "R1" if idx == 0 else "R2"
     return "unpaired"

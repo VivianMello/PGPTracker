@@ -74,11 +74,13 @@ def _select_best_row(
         raise ValueError("Placement entry contains an empty 'p' list.")
 
     best_row = placements_rows[0]
-    best_lik = float(best_row[lik_col])
+    raw_best_lik = float(best_row[lik_col])
+    best_lik = raw_best_lik if np.isfinite(raw_best_lik) else -np.inf
     best_edge = int(best_row[edge_col])
 
     for row in placements_rows[1:]:
-        lik = float(row[lik_col])
+        raw_lik = float(row[lik_col])
+        lik = raw_lik if np.isfinite(raw_lik) else -np.inf
         edge = int(row[edge_col])
         if lik > best_lik or (lik == best_lik and edge > best_edge):
             best_row = row

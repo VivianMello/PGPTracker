@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+import gzip
 import json
 import os
 from pathlib import Path
@@ -244,6 +245,7 @@ class _TaxonNode:
     name: str
     offset_index: int
     children: Dict[str, "_TaxonNode"] = field(default_factory=dict, repr=False)
+    self_count: int = field(default=0, init=False, repr=False)
     _num_leaves: Optional[int] = field(default=None, init=False, repr=False)
 
     @classmethod
@@ -259,15 +261,15 @@ class _TaxonNode:
                     child = cls(rank, class_idx)
                     node.children[rank] = child
                 node = child
+            node.self_count += 1
         return root
 
     @property
     def num_leaf_nodes(self) -> int:
         if self._num_leaves is None:
-            if not self.children:
-                self._num_leaves = 1
-            else:
-                self._num_leaves = sum(c.num_leaf_nodes for c in self.children.values())
+            self._num_leaves = self.self_count + sum(
+                c.num_leaf_nodes for c in self.children.values()
+            )
         return self._num_leaves
 
     @property
@@ -709,10 +711,11 @@ def convert_qza_classifier_to_native(
 
 
 def _iter_fasta(fasta_path: Path) -> Iterator[Tuple[str, str]]:
-    """Stream ``(seq_id, sequence)`` pairs from a FASTA file (supports multiline records)."""
+    """Stream ``(seq_id, sequence)`` pairs from a FASTA file (supports multiline and .gz)."""
     seq_id: Optional[str] = None
     chunks: List[str] = []
-    with open(fasta_path, "r", encoding="utf-8") as fh:
+    opener = gzip.open if fasta_path.suffix.lower() == ".gz" else open
+    with opener(fasta_path, "rt", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.strip()
             if not line:
@@ -916,7 +919,8 @@ class NativeNBClassifier:
         self,
         seqs: Sequence[str],
         confidence: Union[float, str],
-    ) -> List[Tuple[str, float]]:
+        return_max_prob: bool = False,
+    ) -> List[Tuple[Any, ...]]:
         X_b = self.vectorizer.transform(seqs)
         if self.compute_dtype == np.float32:
             X_b = X_b.astype(np.float32, copy=False)
@@ -930,7 +934,7 @@ class NativeNBClassifier:
 
         # First-index argmax tie breaking matches numpy/sklearn.
         y_idx = J.argmax(axis=1)
-        if confidence == "disable":
+        if confidence == "disable" and not return_max_prob:
             return [(self.classes[int(idx)], -1.0) for idx in y_idx]
 
         # In-place numerically stable log-sum-exp softmax.
@@ -939,17 +943,25 @@ class NativeNBClassifier:
         np.exp(J, out=J)
         J /= J.sum(axis=1, keepdims=True)
 
-        out: List[Tuple[str, float]] = []
+        if confidence == "disable":
+            return [
+                (self.classes[int(idx)], -1.0, float(J[i, int(idx)]))
+                for i, idx in enumerate(y_idx)
+            ]
+
+        out: List[Tuple[Any, ...]] = []
         for i, idx in enumerate(y_idx):
-            out.append(
-                _apply_confidence_to_row(
-                    self.classes[int(idx)],
-                    J[i],
-                    self.tree,
-                    confidence=confidence,
-                    separator=self.separator,
-                )
+            taxon, conf = _apply_confidence_to_row(
+                self.classes[int(idx)],
+                J[i],
+                self.tree,
+                confidence=confidence,
+                separator=self.separator,
             )
+            if return_max_prob:
+                out.append((taxon, conf, float(J[i, int(idx)])))
+            else:
+                out.append((taxon, conf))
         return out
 
     def _predict_batch_dense(
@@ -957,7 +969,8 @@ class NativeNBClassifier:
         seqs: Sequence[str],
         confidence: Union[float, str],
         class_block_size: int = DEFAULT_CLASS_CHUNK_SIZE,
-    ) -> List[Tuple[str, float]]:
+        return_max_prob: bool = False,
+    ) -> List[Tuple[Any, ...]]:
         X_b = self.vectorizer.transform(seqs)
         if self.compute_dtype == np.float32:
             X_b = X_b.astype(np.float32, copy=False)
@@ -990,11 +1003,17 @@ class NativeNBClassifier:
             row_max = new_max
             _madvise_dontneed(w_slice)
 
+        log_norm = row_max + np.log(row_sum_exp)
         if confidence == "disable":
+            if return_max_prob:
+                max_probs = np.exp(best_val - log_norm)
+                return [
+                    (self.classes[int(idx)], -1.0, float(max_probs[i]))
+                    for i, idx in enumerate(best_idx)
+                ]
             return [(self.classes[int(idx)], -1.0) for idx in best_idx]
 
         # Pass 2: accumulate exact prefix-range probability sums per read.
-        log_norm = row_max + np.log(row_sum_exp)
         rank_bounds: List[List[Tuple[str, int, int]]] = []
         for idx in best_idx:
             taxon = self.classes[int(idx)]
@@ -1026,7 +1045,8 @@ class NativeNBClassifier:
             _madvise_dontneed(w_slice)
 
         threshold = float(confidence)
-        out: List[Tuple[str, float]] = []
+        max_probs = np.exp(best_val - log_norm) if return_max_prob else None
+        out: List[Tuple[Any, ...]] = []
         for i, bounds in enumerate(rank_bounds):
             accepted_cum = 0.0
             cum = 0.0
@@ -1038,9 +1058,13 @@ class NativeNBClassifier:
                 accepted_cum = cum
                 kept.append(rank)
             if not kept:
-                out.append(("Unassigned", float(1.0 - cum)))
+                res_t, res_c = "Unassigned", float(1.0 - cum)
             else:
-                out.append((self.separator.join(kept), float(accepted_cum)))
+                res_t, res_c = self.separator.join(kept), float(accepted_cum)
+            if max_probs is not None:
+                out.append((res_t, res_c, float(max_probs[i])))
+            else:
+                out.append((res_t, res_c))
         return out
 
     def predict_sequences(
@@ -1049,7 +1073,8 @@ class NativeNBClassifier:
         *,
         confidence: Union[float, str] = DEFAULT_CONFIDENCE,
         batch_size: Optional[int] = None,
-    ) -> List[Tuple[str, float]]:
+        return_max_prob: bool = False,
+    ) -> List[Tuple[Any, ...]]:
         """Predict ``(taxon, confidence)`` for a list of DNA sequence strings."""
         if not seqs:
             return []
@@ -1058,13 +1083,17 @@ class NativeNBClassifier:
             if not (0.0 <= conf_f <= 1.0):
                 raise ValueError(f"confidence must be in [0, 1] or 'disable', got {confidence!r}")
         eff_batch = batch_size or _compute_batch_size(self.manifest.n_classes, self.compute_dtype)
-        results: List[Tuple[str, float]] = []
+        results: List[Tuple[Any, ...]] = []
         for i in range(0, len(seqs), eff_batch):
             chunk = seqs[i : i + eff_batch]
             if self.storage_mode == "sparse_delta_csr":
-                results.extend(self._predict_batch_sparse(chunk, confidence))
+                results.extend(
+                    self._predict_batch_sparse(chunk, confidence, return_max_prob=return_max_prob)
+                )
             else:
-                results.extend(self._predict_batch_dense(chunk, confidence))
+                results.extend(
+                    self._predict_batch_dense(chunk, confidence, return_max_prob=return_max_prob)
+                )
         return results
 
     def classify_records(
@@ -1095,12 +1124,27 @@ class NativeNBClassifier:
             return [(sid, t, c) for sid, (t, c) in zip(seq_ids, preds)]
 
         if read_orientation == "both":
-            fwd_preds = self.predict_sequences(seqs, confidence=confidence, batch_size=batch_size)
+            fwd_preds = self.predict_sequences(
+                seqs, confidence=confidence, batch_size=batch_size, return_max_prob=True
+            )
             rc_seqs = [reverse_complement_dna(s) for s in seqs]
-            rc_preds = self.predict_sequences(rc_seqs, confidence=confidence, batch_size=batch_size)
+            rc_preds = self.predict_sequences(
+                rc_seqs, confidence=confidence, batch_size=batch_size, return_max_prob=True
+            )
             out: List[Tuple[str, str, float]] = []
-            for sid, (ft, fc), (rt, rc) in zip(seq_ids, fwd_preds, rc_preds):
-                if fc >= rc:
+            for sid, (ft, fc, f_prob), (rt, rc, r_prob) in zip(seq_ids, fwd_preds, rc_preds):
+                if confidence == "disable":
+                    choose_fwd = f_prob >= r_prob
+                else:
+                    f_assigned = ft != "Unassigned"
+                    r_assigned = rt != "Unassigned"
+                    if f_assigned != r_assigned:
+                        choose_fwd = f_assigned
+                    elif f_assigned:
+                        choose_fwd = (fc > rc) or (fc == rc and f_prob >= r_prob)
+                    else:
+                        choose_fwd = f_prob >= r_prob
+                if choose_fwd:
                     out.append((sid, ft, fc))
                 else:
                     out.append((sid, rt, rc))

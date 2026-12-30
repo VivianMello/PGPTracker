@@ -172,21 +172,19 @@ def _resolve_preset_classifier(preset: str = "v4") -> Path:
 
     part_path = classifier_path.with_name(f".{classifier_path.name}.{os.getpid()}.part")
     try:
-        with requests.get(url, stream=True) as r:
+        with requests.get(url, stream=True, timeout=(30, 120)) as r:
             r.raise_for_status()
             total_size = int(r.headers.get('content-length', 0))
 
-            progress_bar = tqdm(
+            with tqdm(
                 total=total_size,
                 unit='iB',
                 unit_scale=True,
-                desc=f"Downloading Greengenes2 ({preset_key})")
-
-            with open(part_path, 'wb') as f:
+                desc=f"Downloading Greengenes2 ({preset_key})",
+            ) as progress_bar, open(part_path, 'wb') as f:
                 for chunk in r.iter_content(chunk_size=8192):
                     progress_bar.update(len(chunk))
                     f.write(chunk)
-            progress_bar.close()
 
         # Basic integrity check (capture size before unlinking)
         actual_size = part_path.stat().st_size

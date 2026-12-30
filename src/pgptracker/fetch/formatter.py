@@ -69,6 +69,12 @@ def filter_runs(
     exclude_regex: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Filter audited runs by assay, layout, include/exclude regex, and max_samples."""
+    if max_samples is not None:
+        if max_samples < 0:
+            raise ValueError(f"max_samples must be non-negative, got {max_samples}")
+        if max_samples == 0:
+            return []
+
     inc_re = re.compile(include_regex, re.IGNORECASE) if include_regex else None
     exc_re = re.compile(exclude_regex, re.IGNORECASE) if exclude_regex else None
 
@@ -558,6 +564,13 @@ def build_local_dir_manifest(
                 writer.writerow([sid, str(r1) if r1 else "", str(r2) if r2 else ""])
                 sample_ids.append(sid)
             for sid in sorted(singles):
+                if sid in paired:
+                    logger.warning(
+                        "Skipping extra unpaired FASTQ '%s' for paired sample '%s' in local manifest.",
+                        singles[sid],
+                        sid,
+                    )
+                    continue
                 writer.writerow([sid, str(singles[sid]), ""])
                 sample_ids.append(sid)
         else:

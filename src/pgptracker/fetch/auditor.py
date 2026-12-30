@@ -158,8 +158,9 @@ def _detect_brazil_origin(
     biosamples: Dict[str, Dict[str, Any]],
     bioproject_info: Dict[str, Any],
     sra_runs: Dict[str, Dict[str, Any]],
+    ena_runs: Sequence[Dict[str, Any]] = (),
 ) -> bool:
-    """Return True if any BioSample, BioProject, or SRA field indicates Brazil/Brasil."""
+    """Return True if any BioSample, BioProject, SRA, or ENA field indicates Brazil/Brasil."""
     texts: List[str] = [
         str(bioproject_info.get("title") or ""),
         str(bioproject_info.get("description") or ""),
@@ -173,7 +174,23 @@ def _detect_brazil_origin(
         texts.append(str(sra.get("study_title") or ""))
         texts.append(str(sra.get("study_abstract") or ""))
         texts.append(str(sra.get("sample_title") or ""))
+    for run in ena_runs:
+        for key in ("study_title", "experiment_title", "sample_title", "sample_alias", "scientific_name"):
+            val = run.get(key)
+            if val:
+                texts.append(str(val))
     return any(_BRAZIL_RE.search(t) for t in texts if t)
+
+
+_RESERVED_META_COLS = frozenset({
+    "run_accession",
+    "sample_accession",
+    "experiment_accession",
+    "assay_class",
+    "library_layout",
+    "scientific_name",
+    "#SampleID",
+})
 
 
 def _write_tsv(path: Path, fieldnames: Sequence[str], rows: Sequence[Dict[str, Any]]) -> None:
@@ -283,9 +300,12 @@ def audit_bioproject(
         for k, v in bs_meta.items():
             if k.startswith("_"):
                 continue
-            meta_row[k] = v
-            if k not in raw_attr_keys:
-                raw_attr_keys.append(k)
+            out_k = f"biosample_{k}" if k in _RESERVED_META_COLS else k
+            if out_k in meta_row and k in _RESERVED_META_COLS:
+                out_k = f"biosample_attr_{k}"
+            meta_row[out_k] = v
+            if out_k not in raw_attr_keys:
+                raw_attr_keys.append(out_k)
         raw_meta_rows.append(meta_row)
 
     # Flags
@@ -296,7 +316,9 @@ def audit_bioproject(
     has_layout_mismatch = (has_paired and has_single) or bool(anomalous_paired_runs)
     needs_sra_tools_fallback = len(sra_fallback_runs) > 0
     estimated_gb = round(total_bytes / (1024 ** 3), 4)
-    sisgen_review_required = _detect_brazil_origin(biosamples, bioproject_info, sra_runs)
+    sisgen_review_required = _detect_brazil_origin(
+        biosamples, bioproject_info, sra_runs, ena_runs=ena_runs
+    )
 
     # Metadata completeness & constancy checks
     missing_metadata_cols: List[str] = []
@@ -406,7 +428,7 @@ def audit_bioproject(
     clean_fields = ["#SampleID", "sample_accession", "assay_class", "library_layout"] + clean_attr_cols
     clean_rows = []
     for row in raw_meta_rows:
-        clean_row = {"#SampleID": row["run_accession"], **row}
+        clean_row = {**row, "#SampleID": row["run_accession"]}
         clean_rows.append(clean_row)
     _write_tsv(output_dir / "metadata_clean.tsv", clean_fields, clean_rows)
 

@@ -902,7 +902,7 @@ def register_fetch_command(subparsers):
     p.add_argument("--download", action="store_true", default=False, help="Download FASTQ files over HTTPS with MD5 verification")
     p.add_argument("--assay", default="all", choices=["16S", "WGS", "all"], help="Filter runs by detected assay class (default: all)")
     p.add_argument("--layout", default="all", choices=["PAIRED", "SINGLE", "all"], help="Filter runs by library layout (default: all)")
-    p.add_argument("--max-samples", type=int, default=None, help="Maximum number of filtered runs to include")
+    p.add_argument("--max-samples", type=_positive_int, default=None, help="Maximum number of filtered runs to include")
     p.add_argument("--include-regex", default=None, help="Regex to include matching runs (accession/name/metadata)")
     p.add_argument("--exclude-regex", default=None, help="Regex to exclude matching runs")
     p.add_argument("--api-key", default=None, help="Optional NCBI API key (or set NCBI_API_KEY env var; never logged)")
