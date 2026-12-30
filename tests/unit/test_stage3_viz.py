@@ -303,6 +303,54 @@ def test_make_figures_bugfixes(tmp_path):
     assert cv_nested.get("balanced_accuracy") is not None
     assert float(cv_nested["balanced_accuracy"]) == 0.0
 
+    # provenance.json schema sections (inputs + runtime_telemetry)
+    prov = {
+        "inputs": {"n_input_asvs": 500, "n_bacteria_assigned": 480, "n_archaea_assigned": 12, "n_nsti_excluded": 8},
+        "runtime_telemetry": {"wall_seconds_total": 42.5, "peak_rss_mb": 2048.0, "wall_seconds_by_step": {"epa_ng": 30.0}},
+    }
+    inp, tel, tim = make_figures._extract_bench_sections(prov)
+    assert inp["n_input_asvs"] == 500 and inp["n_archaea_assigned"] == 12
+    assert tel["peak_rss_mb"] == 2048.0 and tel["wall_seconds_by_step"]["epa_ng"] == 30.0
+    assert tim == {}
+
+    # Plate 3 & 4 tolerate "NA" strings in differential_abundance_results.tsv and mixed epsilon_sq / cliffs_delta
+    if _HAS_VIZ_DEPS:
+        import polars as pl
+        recs = []
+        for idx, (name, eff_col, eff_vals, q_vals) in enumerate([
+            ("DS1", "epsilon_sq", ["0.4", "0.2", "NA"], ["0.01", "0.04", "NA"]),
+            ("DS2", "cliffs_delta", ["-0.7", "0.3", "0.1"], ["0.005", "NA", "0.5"]),
+        ]):
+            dt = tmp_path / f"{name}_da.tsv"
+            lines = [f"Feature\t{eff_col}\tq_value"] + [
+                f"{feat}\t{ev}\t{qv}" for feat, ev, qv in zip(["F1", "F2", "F3"], eff_vals, q_vals)
+            ]
+            dt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            pt = tmp_path / f"{name}_place.tsv"
+            pl.DataFrame({
+                "sequence": ["s1", "s2"],
+                "domain": ["bacteria", "archaea"],
+                "bac_nsti": [0.2, None],
+                "arc_nsti": [None, 0.5],
+            }).write_csv(pt, separator="\t")
+            recs.append({
+                "dataset_id": name,
+                "label": name,
+                "bench": prov,
+                "placement_tsv": pt,
+                "diff_tsv": dt,
+                "permanova": {"r_squared": 0.25 + 0.1 * idx},
+                "cv_metrics": {"metrics": {"balanced_accuracy": 0.0 if idx == 0 else 0.7}},
+                "orthogonal_tsv": None,
+                "conservation": {"max_abs_error": 0.0 if idx == 0 else 1e-8, "tolerance": 1e-6, "unclassified_pct": 1.0},
+            })
+        out_mf = tmp_path / "mf_out"
+        p3 = make_figures.build_plate3_cross_dataset_synthesis(recs, out_mf, ("png",), 100)
+        p4 = make_figures.build_plate4_ranking_validation(recs, out_mf, ("png",), 100)
+        p5 = make_figures.build_plate5_nsti_dual_domain(recs, out_mf, ("png",), 100)
+        assert p3 and p4 and p5
+        assert (out_mf / "fig5_dual_domain_nsti.png").exists()
+
 
 def _make_synthetic_stage2(tmp_path: pathlib.Path, *, include_numeric: bool = True):
     rng = np.random.default_rng(11)
@@ -608,12 +656,16 @@ def test_gradients_exclude_replicate_and_low_n():
     samps = [f"S{i}" for i in range(16)]
     meta = pd.DataFrame({
         "Replicate": list(range(1, 17)),
+        "base_count": list(range(10000, 10016)),
+        "read_count": list(range(500, 516)),
         "pH": rng.uniform(5.0, 8.0, 16),
         "Nitrate": [0.1, 0.2, 0.3, 0.4] + [np.nan] * 12,
     }, index=samps)
     detected = gradients.detect_numeric_metadata_cols(meta)
     assert "pH" in detected
     assert "Replicate" not in detected
+    assert "base_count" not in detected
+    assert "read_count" not in detected
     assert "Nitrate" not in detected
 
     scores = pd.DataFrame({"Sample": samps, "PC1": rng.normal(size=16), "PC2": rng.normal(size=16)})

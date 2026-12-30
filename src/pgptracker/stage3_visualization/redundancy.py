@@ -214,10 +214,22 @@ def build_functional_redundancy(
             zorder=3,
         )
 
-    # Reserve headroom before label repulsion so top-right labels clear quadrant text.
+    # Reserve margins on all sides so quadrant labels clear scatter points and adjust_text.
     xlim = ax.get_xlim()
     ylim = ax.get_ylim()
-    ax.set_ylim(ylim[0], ylim[1] + 0.16 * (ylim[1] - ylim[0]))
+    x_span = max(1e-6, xlim[1] - xlim[0])
+    y_min_data = float(plot_df[y_col].min())
+    y_max_data = float(plot_df[y_col].max())
+    y_data_span = max(1e-6, y_max_data - y_min_data)
+    ax.set_xlim(xlim[0] - 0.05 * x_span, xlim[1] + 0.06 * x_span)
+    y_lo = min(ylim[0], y_min_data - 0.24 * y_data_span)
+    y_hi = max(ylim[1], y_max_data + 0.28 * y_data_span)
+    ax.set_ylim(y_lo, y_hi)
+    y_ticks = [t for t in ax.get_yticks() if t >= 0.0 and y_lo <= t <= y_hi]
+    if y_ticks:
+        ax.set_yticks(y_ticks)
+    ax.set_ylim(y_lo, y_hi)
+    xlim = ax.get_xlim()
     ylim = ax.get_ylim()
 
     # Draw quadrant annotations BEFORE adjust_text so trait labels avoid colliding with them.
@@ -235,24 +247,27 @@ def build_functional_redundancy(
     quad_texts = [
         ax.text(
             xlim[0] + 0.02 * (xlim[1] - xlim[0]),
-            ylim[1] - 0.03 * (ylim[1] - ylim[0]),
+            ylim[1] - 0.02 * (ylim[1] - ylim[0]),
             q_tl,
             fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="left", weight="medium",
-            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
+            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.90},
+            zorder=6,
         ),
         ax.text(
             xlim[1] - 0.02 * (xlim[1] - xlim[0]),
-            ylim[1] - 0.03 * (ylim[1] - ylim[0]),
+            ylim[1] - 0.02 * (ylim[1] - ylim[0]),
             q_tr,
             fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="right", weight="medium",
-            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
+            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.90},
+            zorder=6,
         ),
         ax.text(
             xlim[1] - 0.02 * (xlim[1] - xlim[0]),
-            ylim[0] + 0.04 * (ylim[1] - ylim[0]),
+            ylim[0] + 0.02 * (ylim[1] - ylim[0]),
             q_br,
             fontsize=q_fs, color=COL_AMBER, va="bottom", ha="right", weight="medium",
-            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
+            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.90},
+            zorder=6,
         ),
     ]
 
@@ -272,7 +287,7 @@ def build_functional_redundancy(
                 row.Display_Name,
                 fontsize=max(5.4, fonts["tick_pt"] - 1.0),
                 color=INK_PRIMARY,
-                bbox={"boxstyle": "round,pad=0.10", "fc": BG_WHITE, "ec": "none", "alpha": 0.82},
+                bbox={"boxstyle": "round,pad=0.10", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
                 zorder=5,
             )
         )
@@ -287,12 +302,25 @@ def build_functional_redundancy(
                 arrowprops={"arrowstyle": "-", "color": INK_MUTED, "lw": 0.45, "alpha": 0.75},
                 expand=(1.35, 1.50),
                 force_text=(0.75, 0.95),
-                force_static=(0.55, 0.80),
+                force_static=(1.10, 1.50),
                 ensure_inside_axes=True,
                 iter_lim=250,
             )
         except Exception:
             pass
+        # Deterministic post-pass: nudge any trait label still touching a corner quadrant box toward center
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        q_bboxes = [(idx_q, qt.get_window_extent(renderer=renderer).expanded(1.04, 1.15)) for idx_q, qt in enumerate(quad_texts)]
+        inv = ax.transData.inverted()
+        for t in texts:
+            tb = t.get_window_extent(renderer=renderer)
+            for idx_q, qb in q_bboxes:
+                if tb.overlaps(qb):
+                    target_y_px = (qb.y0 - tb.height - 6.0) if idx_q in (0, 1) else (qb.y1 + 6.0)
+                    _, new_y = inv.transform((tb.x0, target_y_px))
+                    t.set_position((t.get_position()[0], float(new_y)))
+                    tb = t.get_window_extent(renderer=renderer)
 
     ax.set_xlabel(x_label, fontsize=fonts["label_pt"], color=INK_PRIMARY)
     ax.set_ylabel("Effective contributing families ($2^H$)", fontsize=fonts["label_pt"], color=INK_PRIMARY)

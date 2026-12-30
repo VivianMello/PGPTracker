@@ -35,7 +35,6 @@ Manifest TSV columns:
 from __future__ import annotations
 
 import argparse
-import itertools
 import json
 import re
 import sys
@@ -198,6 +197,52 @@ def _infer_plabase_category(pgpt_key: str) -> str:
         if token in upper:
             return category
     return "Other PGPT"
+
+
+_S3_LV3_MAP_CACHE: Optional[Dict[str, str]] = None
+_S3_LV2_LABELS: Optional[Dict[str, str]] = None
+
+
+def _resolve_plabase_category(pgpt_key: str) -> str:
+    """Resolve PLaBAse Lv2 category via Stage 3 labels module when available, else prefix rules."""
+    global _S3_LV3_MAP_CACHE, _S3_LV2_LABELS
+    if _S3_LV3_MAP_CACHE is None:
+        try:
+            from pgptracker.stage3_visualization.labels import (
+                LV2_META,
+                get_lv2_category,
+                load_plabase_lv3_to_lv2,
+            )
+
+            _S3_LV3_MAP_CACHE = load_plabase_lv3_to_lv2()
+            _S3_LV2_LABELS = {k: str(v["label"]) for k, v in LV2_META.items()}
+            cat = get_lv2_category(str(pgpt_key), _S3_LV3_MAP_CACHE)
+            return _S3_LV2_LABELS.get(cat, _infer_plabase_category(pgpt_key))
+        except Exception:
+            _S3_LV3_MAP_CACHE = {}
+            _S3_LV2_LABELS = {}
+    if _S3_LV3_MAP_CACHE and _S3_LV2_LABELS:
+        try:
+            from pgptracker.stage3_visualization.labels import get_lv2_category
+
+            cat = get_lv2_category(str(pgpt_key), _S3_LV3_MAP_CACHE)
+            return _S3_LV2_LABELS.get(cat, _infer_plabase_category(pgpt_key))
+        except Exception:
+            pass
+    return _infer_plabase_category(pgpt_key)
+
+
+def _extract_bench_sections(bench: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """Return (inputs_dict, telemetry_dict, timings_dict) across provenance.json, bench_summary, and stage1_summary."""
+    root = bench if isinstance(bench, dict) else {}
+    metrics = root.get("metrics") if isinstance(root.get("metrics"), dict) else {}
+    funnel = root.get("asv_funnel") if isinstance(root.get("asv_funnel"), dict) else {}
+    inputs = root.get("inputs") if isinstance(root.get("inputs"), dict) else {}
+    telemetry = root.get("runtime_telemetry") if isinstance(root.get("runtime_telemetry"), dict) else {}
+    merged_inputs = {**root, **metrics, **funnel, **inputs}
+    merged_telemetry = {**root, **metrics, **telemetry}
+    timings = root.get("timings_seconds") if isinstance(root.get("timings_seconds"), dict) else {}
+    return merged_inputs, merged_telemetry, timings
 
 
 def _resolve_typography_overrides() -> Dict[str, Any]:
@@ -385,7 +430,7 @@ def load_dataset_records(manifest_path: Path) -> List[Dict[str, Any]]:
 
         bench_json = _resolve_optional_path(row.get("bench_summary_json"), base_dir)
         if bench_json is None and stage1_dir is not None:
-            for cand in ("bench_summary.json", "stage1_summary.json"):
+            for cand in ("bench_summary.json", "stage1_summary.json", "provenance.json"):
                 if (stage1_dir / cand).exists():
                     bench_json = stage1_dir / cand
                     break
@@ -568,13 +613,12 @@ def build_plate1_scaling_runtime_rss(
     rows = []
     for rec in records:
         bench = rec.get("bench") or {}
-        metrics = bench.get("metrics") if isinstance(bench.get("metrics"), dict) else bench
-        step_times = metrics.get("wall_seconds_by_step") or {}
-        timings = bench.get("timings_seconds") or {}
+        inputs_sec, telemetry_sec, timings = _extract_bench_sections(bench)
+        step_times = telemetry_sec.get("wall_seconds_by_step") or {}
 
-        n_asvs = metrics.get("n_input_asvs") or bench.get("n_input_asvs")
-        peak_rss_mb = bench.get("peak_rss_mb") or metrics.get("peak_rss_mb")
-        total_wall = bench.get("wall_seconds_total") or metrics.get("wall_seconds_total")
+        n_asvs = inputs_sec.get("n_input_asvs")
+        peak_rss_mb = telemetry_sec.get("peak_rss_mb")
+        total_wall = telemetry_sec.get("wall_seconds_total")
         if peak_rss_mb is None and total_wall is None:
             continue
 
@@ -588,19 +632,27 @@ def build_plate1_scaling_runtime_rss(
                 "stratify_keep_unclassified",
             )
         )
+        hmm_s = float(step_times.get("hmmalign", 0.0) or 0.0)
+        epa_s = float(step_times.get("epa_ng", 0.0) or 0.0)
+        gappa_nsti_s = float(step_times.get("gappa", 0.0) or 0.0) + float(step_times.get("nsti", 0.0) or 0.0)
+        hsp_s = float(step_times.get("hsp_pic", 0.0) or 0.0)
+        inf_total_s = 0.0
+        if (hmm_s + epa_s + gappa_nsti_s + hsp_s) == 0.0:
+            inf_total_s = float(timings.get("inference_backend", 0.0) or 0.0)
         rows.append({
             "label": rec["label"],
             "n_asvs": int(n_asvs) if n_asvs is not None else 0,
             "peak_rss_gib": float(peak_rss_mb) / 1024.0 if peak_rss_mb is not None else np.nan,
             "total_wall": float(total_wall) if total_wall is not None else np.nan,
-            "hmmalign": float(step_times.get("hmmalign", 0.0) or 0.0),
-            "epa_ng": float(step_times.get("epa_ng", 0.0) or 0.0),
-            "gappa_nsti": float(step_times.get("gappa", 0.0) or 0.0) + float(step_times.get("nsti", 0.0) or 0.0),
-            "hsp_pic": float(step_times.get("hsp_pic", 0.0) or 0.0),
+            "hmmalign": hmm_s,
+            "epa_ng": epa_s,
+            "gappa_nsti": gappa_nsti_s,
+            "hsp_pic": hsp_s,
+            "inference_total": inf_total_s,
             "downstream": downstream_s,
             "before_rss_gib": (
-                float(bench["before_rss_mb"]) / 1024.0
-                if bench.get("before_rss_mb") is not None
+                float(telemetry_sec["before_rss_mb"]) / 1024.0
+                if telemetry_sec.get("before_rss_mb") is not None
                 else np.nan
             ),
         })
@@ -615,32 +667,15 @@ def build_plate1_scaling_runtime_rss(
     abc_fmt = "a" if JOURNAL_PRESETS[journal]["panel_case"] == "lower" else "A"
 
     with publication_style(journal, overrides=overrides):
-        used_ultraplot = False
-        if uplt is not None:
-            try:
-                fig, axs = uplt.subplots(
-                    ncols=2,
-                    refwidth=w_in * 0.44,
-                    refaspect=1.15,
-                    share=False,
-                    abc=abc_fmt,
-                    abcloc="ul",
-                )
-                ax_a, ax_b = axs[0], axs[1]
-                used_ultraplot = True
-            except Exception:
-                used_ultraplot = False
-
-        if not used_ultraplot:
-            fig, (ax_a, ax_b) = plt.subplots(
-                1,
-                2,
-                figsize=(w_in, max(h_in, 0.45 * len(rows) + 2.4)),
-                gridspec_kw={"width_ratios": [1.2, 1.0]},
-                layout="constrained",
-            )
-            _add_panel_tag(ax_a, 0, journal)
-            _add_panel_tag(ax_b, 1, journal)
+        fig, (ax_a, ax_b) = plt.subplots(
+            1,
+            2,
+            figsize=(w_in, max(h_in, 0.45 * len(rows) + 2.4)),
+            gridspec_kw={"width_ratios": [1.2, 1.0]},
+            layout="constrained",
+        )
+        _add_panel_tag(ax_a, 0, journal)
+        _add_panel_tag(ax_b, 1, journal)
 
         # Panel a/A: Stacked horizontal wall-time breakdown
         _style_panel(ax_a, grid_axis="x")
@@ -653,6 +688,8 @@ def build_plate1_scaling_runtime_rss(
             ("hsp_pic", "HSP (PIC)", palette[2]),
             ("downstream", "Metagenome + PLaBAse", palette[1]),
         ]
+        if any(r["inference_total"] > 0.0 for r in rows):
+            step_spec.insert(4, ("inference_total", "Inference (total)", "#64748B"))
 
         left = np.zeros(len(rows), dtype=float)
         for key, disp, color in step_spec:
@@ -713,6 +750,207 @@ def build_plate1_scaling_runtime_rss(
 # ---------------------------------------------------------------------------
 # Plate 2: Taxon-Function Stratification (Marsilea / pyCirclize + fallback)
 # ---------------------------------------------------------------------------
+def _collect_nsti_domain_data(
+    records: List[Dict[str, Any]],
+    palette: List[str],
+) -> Tuple[List[Dict[str, Any]], List[Tuple[str, np.ndarray, str]]]:
+    """Collect dual-domain Archaea assignment counts and per-domain NSTI distributions."""
+    domain_rows: List[Dict[str, Any]] = []
+    nsti_groups: List[Tuple[str, np.ndarray, str]] = []
+    for rec in records:
+        inputs_sec, _, _ = _extract_bench_sections(rec.get("bench"))
+        n_bac = inputs_sec.get("n_bacteria_assigned")
+        n_arc = inputs_sec.get("n_archaea_assigned")
+        n_exc = inputs_sec.get("n_nsti_excluded", 0)
+        has_json_dom = (n_bac is not None or n_arc is not None)
+        if has_json_dom:
+            domain_rows.append({
+                "label": rec["label"],
+                "n_bac": int(n_bac or 0),
+                "n_arc": int(n_arc or 0),
+                "n_nsti_exc": int(n_exc or 0),
+            })
+
+        ptsv = rec.get("placement_tsv")
+        if ptsv is not None and ptsv.exists():
+            try:
+                df_p = pl.read_csv(ptsv, separator="\t", null_values=["NA", "nan", "NaN", "null", ""])
+                if {"domain", "bac_nsti", "arc_nsti"}.issubset(df_p.columns):
+                    bac_vals = (
+                        df_p.filter(pl.col("domain") == "bacteria")
+                        .get_column("bac_nsti")
+                        .cast(pl.Float64, strict=False)
+                        .drop_nulls()
+                        .to_numpy()
+                    )
+                    bac_vals = bac_vals[np.isfinite(bac_vals)]
+                    arc_vals = (
+                        df_p.filter(pl.col("domain") == "archaea")
+                        .get_column("arc_nsti")
+                        .cast(pl.Float64, strict=False)
+                        .drop_nulls()
+                        .to_numpy()
+                    )
+                    arc_vals = arc_vals[np.isfinite(arc_vals)]
+                    if bac_vals.size > 0:
+                        nsti_groups.append((f"{rec['label']}\nBacteria", bac_vals, palette[0]))
+                    if arc_vals.size > 0:
+                        nsti_groups.append((f"{rec['label']}\nArchaea", arc_vals, palette[2]))
+                    if not has_json_dom and (bac_vals.size > 0 or arc_vals.size > 0):
+                        exc_from_tsv = int(np.sum(bac_vals > 1.7)) + int(np.sum(arc_vals > 1.7))
+                        domain_rows.append({
+                            "label": rec["label"],
+                            "n_bac": int(bac_vals.size),
+                            "n_arc": int(arc_vals.size),
+                            "n_nsti_exc": exc_from_tsv,
+                        })
+            except Exception:
+                pass
+    return domain_rows, nsti_groups
+
+
+def _render_nsti_dual_domain_figure(
+    domain_rows: List[Dict[str, Any]],
+    nsti_groups: List[Tuple[str, np.ndarray, str]],
+    base_name: str,
+    out_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    journal: str,
+    palette: List[str],
+    overrides: Dict[str, Any],
+) -> List[Path]:
+    # Group NSTI arrays by dataset label for clean paired horizontal boxplots
+    by_ds: Dict[str, Dict[str, np.ndarray]] = {}
+    for raw_lbl, vals, _ in nsti_groups:
+        if "\n" in raw_lbl:
+            ds_lbl, dom = raw_lbl.rsplit("\n", 1)
+        else:
+            ds_lbl, dom = raw_lbl, "All"
+        by_ds.setdefault(ds_lbl, {})[dom] = vals
+    ds_order = list(by_ds.keys())
+
+    # Align Panel A and Panel B on the exact same dataset order
+    row_by_lbl = {r["label"]: r for r in domain_rows}
+    if ds_order:
+        plot_order = ds_order
+    else:
+        plot_order = [r["label"] for r in domain_rows]
+
+    w_in, h_in = journal_figsize(journal, aspect=0.52)
+    h_fig = max(h_in, 0.44 * max(len(plot_order), 2) + 1.6)
+    with publication_style(journal, overrides=overrides):
+        fig, (ax_a, ax_b) = plt.subplots(
+            1, 2, figsize=(w_in, h_fig), gridspec_kw={"width_ratios": [1.0, 1.25]}, layout="constrained"
+        )
+        _style_panel(ax_a, grid_axis="x")
+        _add_panel_tag(ax_a, 0, journal)
+        annot_pt = max(5.2, float(plt.rcParams.get("font.size", 7.5)) - 1.0)
+
+        if domain_rows:
+            y_a = np.arange(len(plot_order), dtype=float)
+            h_bar = 0.34
+            arc_counts = [row_by_lbl[lbl]["n_arc"] if lbl in row_by_lbl else 0 for lbl in plot_order]
+            exc_counts = [row_by_lbl[lbl]["n_nsti_exc"] if lbl in row_by_lbl else 0 for lbl in plot_order]
+            b1 = ax_a.barh(y_a - h_bar / 2, arc_counts, height=h_bar, color=palette[2], edgecolor="white", label="Archaea Assigned")
+            b2 = ax_a.barh(y_a + h_bar / 2, exc_counts, height=h_bar, color=palette[5], edgecolor="white", label="NSTI > 1.7 Excluded")
+            max_w = max(max(arc_counts + exc_counts, default=1), 1)
+            for bar, lbl in zip(b1, plot_order):
+                if lbl not in row_by_lbl:
+                    continue
+                row = row_by_lbl[lbl]
+                w_val = bar.get_width()
+                pct = 100.0 * row["n_arc"] / max(1, row["n_bac"] + row["n_arc"])
+                ax_a.text(w_val + max_w * 0.02, bar.get_y() + bar.get_height() / 2, f"{int(w_val)} ({pct:.1f}%)", va="center", ha="left", fontsize=annot_pt, color=_INK_DARK)
+            for bar, lbl in zip(b2, plot_order):
+                if lbl not in row_by_lbl:
+                    continue
+                w_val = bar.get_width()
+                ax_a.text(w_val + max_w * 0.02, bar.get_y() + bar.get_height() / 2, f"{int(w_val)}", va="center", ha="left", fontsize=annot_pt, color=_INK_MUTED)
+            ax_a.set_yticks(y_a)
+            ax_a.set_yticklabels(plot_order, fontsize=max(5.0, annot_pt - 0.3))
+            ax_a.invert_yaxis()
+            ax_a.set_xlim(0, max_w * 1.38)
+            ax_a.set_xlabel("ASV Count")
+            ax_a.set_title("Dual-Domain Archaea Rescue", loc="left")
+            ax_a.legend(loc="upper center", bbox_to_anchor=(0.45, -0.14), ncol=2, frameon=False, fontsize=max(5.0, annot_pt - 0.4))
+        else:
+            ax_a.text(0.5, 0.5, "No domain summary metrics", ha="center", va="center", color=_INK_MUTED)
+
+        _style_panel(ax_b, grid_axis="x")
+        _add_panel_tag(ax_b, 1, journal)
+        if ds_order:
+            y_base = np.arange(len(plot_order), dtype=float)
+            for dom, offset, color in (("Bacteria", -0.18, palette[0]), ("Archaea", 0.18, palette[2])):
+                dom_pos = []
+                dom_arrs = []
+                for idx_d, ds_lbl in enumerate(plot_order):
+                    if ds_lbl in by_ds and dom in by_ds[ds_lbl]:
+                        dom_pos.append(y_base[idx_d] + offset)
+                        dom_arrs.append(by_ds[ds_lbl][dom])
+                if not dom_arrs:
+                    continue
+                bp_kwargs: Dict[str, Any] = {
+                    "positions": dom_pos,
+                    "widths": 0.30,
+                    "patch_artist": True,
+                    "showfliers": False,
+                    "medianprops": {"color": _INK_DARK, "linewidth": 1.1},
+                    "whiskerprops": {"color": _INK_MUTED, "linewidth": 0.8},
+                    "capprops": {"color": _INK_MUTED, "linewidth": 0.8},
+                }
+                if _USE_BOXPLOT_ORIENTATION:
+                    bp_kwargs["orientation"] = "horizontal"
+                else:
+                    bp_kwargs["vert"] = False
+                bp = ax_b.boxplot(dom_arrs, **bp_kwargs)
+                for patch in bp["boxes"]:
+                    patch.set_facecolor(color)
+                    patch.set_alpha(0.45)
+                    patch.set_edgecolor(color)
+                    patch.set_linewidth(0.9)
+            ax_b.axvline(1.7, color="#D55E00", linestyle="--", linewidth=1.0, label="NSTI Cutoff (1.7)")
+            legend_handles = [
+                Patch(facecolor=palette[0], edgecolor=palette[0], alpha=0.45, label="Bacteria"),
+                Patch(facecolor=palette[2], edgecolor=palette[2], alpha=0.45, label="Archaea"),
+                plt.Line2D([0], [0], color="#D55E00", ls="--", lw=1.0, label="Cutoff (1.7)"),
+            ]
+            y_labels = []
+            for ds_lbl in plot_order:
+                nb = by_ds.get(ds_lbl, {}).get("Bacteria", np.array([])).size
+                na = by_ds.get(ds_lbl, {}).get("Archaea", np.array([])).size
+                y_labels.append(f"B={nb}, A={na}")
+            ax_b.set_yticks(y_base)
+            ax_b.set_yticklabels(y_labels, fontsize=max(5.0, annot_pt - 0.5))
+            ax_b.invert_yaxis()
+            ax_b.set_xlabel("Nearest Sequenced Taxon Index (NSTI)")
+            ax_b.set_title("NSTI Distribution by Domain", loc="left")
+            ax_b.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3, frameon=False, fontsize=max(5.0, annot_pt - 0.4))
+        else:
+            ax_b.text(0.5, 0.5, "No placement_summary.tsv available", ha="center", va="center", color=_INK_MUTED)
+
+        return export_figure(fig, base_name, out_dir, formats=formats, dpi=dpi)
+
+
+def build_plate5_nsti_dual_domain(
+    records: List[Dict[str, Any]],
+    out_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    journal: str = "elsevier_double",
+) -> List[Path]:
+    """Standalone Plate 5: Dual-domain Archaea rescue and NSTI distributions across datasets."""
+    palette = _get_plate_palette(10)
+    overrides = _resolve_typography_overrides()
+    domain_rows, nsti_groups = _collect_nsti_domain_data(records, palette)
+    if not domain_rows and not nsti_groups:
+        print("  [make_figures] Skipping Plate 5 (no domain placement or NSTI data found).")
+        return []
+    return _render_nsti_dual_domain_figure(
+        domain_rows, nsti_groups, "fig5_dual_domain_nsti", out_dir, formats, dpi, journal, palette, overrides
+    )
+
+
 def build_plate2_taxon_function_stratification(
     records: List[Dict[str, Any]],
     out_dir: Path,
@@ -727,7 +965,6 @@ def build_plate2_taxon_function_stratification(
     When only unstratified Stage 1/2 outputs are present, renders dual-domain
     Archaea rescue and NSTI stratification panels so minimal manifests succeed.
     """
-    # Check if any dataset provides stratified CLR or raw tables
     strat_rec = next(
         (r for r in records if r.get("stratified_clr_tsv") is not None or r.get("stratified_raw_tsv") is not None),
         None,
@@ -738,121 +975,22 @@ def build_plate2_taxon_function_stratification(
     if strat_rec is not None:
         return _render_plate2_stratified(strat_rec, out_dir, formats, dpi, journal, palette, overrides)
 
-    # Fallback mode for unstratified manifests: Dual-domain Archaea + NSTI stratification
-    domain_rows = []
-    nsti_groups: List[Tuple[str, np.ndarray, str]] = []
-    for rec in records:
-        bench = rec.get("bench") or {}
-        metrics = bench.get("metrics") if isinstance(bench.get("metrics"), dict) else bench
-        n_bac = metrics.get("n_bacteria_assigned")
-        n_arc = metrics.get("n_archaea_assigned")
-        n_exc = metrics.get("n_nsti_excluded", 0)
-        if n_bac is not None or n_arc is not None:
-            domain_rows.append({
-                "label": rec["label"],
-                "n_bac": int(n_bac or 0),
-                "n_arc": int(n_arc or 0),
-                "n_nsti_exc": int(n_exc or 0),
-            })
-
-        ptsv = rec.get("placement_tsv")
-        if ptsv is not None and ptsv.exists():
-            try:
-                df_p = pl.read_csv(ptsv, separator="\t", null_values=["NA", "nan", ""])
-                if {"domain", "bac_nsti", "arc_nsti"}.issubset(df_p.columns):
-                    bac_vals = (
-                        df_p.filter(pl.col("domain") == "bacteria")
-                        .get_column("bac_nsti")
-                        .cast(pl.Float64, strict=False)
-                        .drop_nulls()
-                        .to_numpy()
-                    )
-                    arc_vals = (
-                        df_p.filter(pl.col("domain") == "archaea")
-                        .get_column("arc_nsti")
-                        .cast(pl.Float64, strict=False)
-                        .drop_nulls()
-                        .to_numpy()
-                    )
-                    if bac_vals.size > 0:
-                        nsti_groups.append((f"{rec['label']}\nBacteria", bac_vals, palette[0]))
-                    if arc_vals.size > 0:
-                        nsti_groups.append((f"{rec['label']}\nArchaea", arc_vals, palette[2]))
-            except Exception:
-                pass
-
+    domain_rows, nsti_groups = _collect_nsti_domain_data(records, palette)
     if not domain_rows and not nsti_groups:
         print("  [make_figures] Skipping Plate 2 (no stratified PGPT or domain placement data found).")
         return []
 
-    w_in, h_in = journal_figsize(journal, aspect=0.52)
-    with publication_style(journal, overrides=overrides):
-        fig, (ax_a, ax_b) = plt.subplots(
-            1, 2, figsize=(w_in, h_in), gridspec_kw={"width_ratios": [1.0, 1.2]}, layout="constrained"
-        )
-        _style_panel(ax_a, grid_axis="y")
-        _add_panel_tag(ax_a, 0, journal)
-        annot_pt = max(5.5, float(plt.rcParams.get("font.size", 7.5)) - 0.8)
-
-        if domain_rows:
-            x = np.arange(len(domain_rows), dtype=float)
-            width = 0.34
-            arc_counts = [r["n_arc"] for r in domain_rows]
-            exc_counts = [r["n_nsti_exc"] for r in domain_rows]
-            b1 = ax_a.bar(x - width / 2, arc_counts, width=width, color=palette[2], edgecolor="white", label="Archaea Assigned")
-            b2 = ax_a.bar(x + width / 2, exc_counts, width=width, color=palette[5], edgecolor="white", label="NSTI > 1.7 Excluded")
-            max_h = max(max(arc_counts + exc_counts, default=1), 1)
-            for bar, row in zip(b1, domain_rows):
-                h = bar.get_height()
-                pct = 100.0 * row["n_arc"] / max(1, row["n_bac"] + row["n_arc"])
-                ax_a.text(bar.get_x() + bar.get_width() / 2, h + max_h * 0.02, f"{int(h)}\n({pct:.1f}%)", ha="center", va="bottom", fontsize=annot_pt)
-            for bar in b2:
-                h = bar.get_height()
-                ax_a.text(bar.get_x() + bar.get_width() / 2, h + max_h * 0.02, f"{int(h)}", ha="center", va="bottom", fontsize=annot_pt, color=_INK_MUTED)
-            ax_a.set_xticks(x)
-            ax_a.set_xticklabels([r["label"] for r in domain_rows], rotation=12, ha="right")
-            ax_a.set_ylim(0, max_h * 1.28)
-            ax_a.set_ylabel("ASV Count")
-            ax_a.set_title("Dual-Domain Archaea Rescue", loc="left")
-            ax_a.legend(loc="upper right", frameon=False)
-        else:
-            ax_a.text(0.5, 0.5, "No domain summary metrics", ha="center", va="center", color=_INK_MUTED)
-
-        _style_panel(ax_b, grid_axis="y")
-        _add_panel_tag(ax_b, 1, journal)
-        if nsti_groups:
-            positions = np.arange(1, len(nsti_groups) + 1, dtype=float)
-            arrays = [g[1] for g in nsti_groups]
-            bp_kwargs: Dict[str, Any] = {
-                "positions": positions,
-                "widths": 0.48,
-                "patch_artist": True,
-                "showfliers": False,
-                "medianprops": {"color": _INK_DARK, "linewidth": 1.3},
-                "whiskerprops": {"color": _INK_MUTED, "linewidth": 0.9},
-                "capprops": {"color": _INK_MUTED, "linewidth": 0.9},
-            }
-            if _USE_BOXPLOT_ORIENTATION:
-                bp_kwargs["orientation"] = "vertical"
-            else:
-                bp_kwargs["vert"] = True
-
-            bp = ax_b.boxplot(arrays, **bp_kwargs)
-            for patch, (_, _, color) in zip(bp["boxes"], nsti_groups):
-                patch.set_facecolor(color)
-                patch.set_alpha(0.36)
-                patch.set_edgecolor(color)
-                patch.set_linewidth(1.0)
-            ax_b.axhline(1.7, color="#D55E00", linestyle="--", linewidth=1.0, label="NSTI Cutoff (1.7)")
-            ax_b.set_xticks(positions)
-            ax_b.set_xticklabels([f"{g[0]}\n(n={g[1].size})" for g in nsti_groups], fontsize=annot_pt)
-            ax_b.set_ylabel("Nearest Sequenced Taxon Index (NSTI)")
-            ax_b.set_title("NSTI Distribution by Domain", loc="left")
-            ax_b.legend(loc="upper right", frameon=False)
-        else:
-            ax_b.text(0.5, 0.5, "No placement_summary.tsv available", ha="center", va="center", color=_INK_MUTED)
-
-        return export_figure(fig, "fig2_taxon_function_stratification", out_dir, formats=formats, dpi=dpi)
+    return _render_nsti_dual_domain_figure(
+        domain_rows,
+        nsti_groups,
+        "fig2_taxon_function_stratification",
+        out_dir,
+        formats,
+        dpi,
+        journal,
+        palette,
+        overrides,
+    )
 
 
 def _render_plate2_stratified(
@@ -876,17 +1014,19 @@ def _render_plate2_stratified(
     if not parsed:
         return []
 
-    # Build Family x PGPT summary matrices (mean CLR and positive link strength)
+    is_clr_src = (rec.get("stratified_clr_tsv") is not None) and (src_path == rec.get("stratified_clr_tsv"))
     taxa_totals: Dict[str, float] = {}
     pgpt_totals: Dict[str, float] = {}
     pair_mean: Dict[Tuple[str, str], float] = {}
     pair_strength: Dict[Tuple[str, str], float] = {}
     for col, taxon, pgpt in parsed:
         vals = df.get_column(col).cast(pl.Float64, strict=False).drop_nulls().to_numpy()
+        vals = vals[np.isfinite(vals)]
         if vals.size == 0:
             continue
         m_val = float(np.mean(vals))
-        s_val = float(np.mean(np.abs(vals)))
+        # For CLR tables, exp(mean_clr) recovers proportional geometric abundance (negative CLR = depleted, not strong).
+        s_val = float(np.exp(np.clip(m_val, -20.0, 20.0))) if is_clr_src else float(max(0.0, m_val))
         pair_mean[(taxon, pgpt)] = pair_mean.get((taxon, pgpt), 0.0) + m_val
         pair_strength[(taxon, pgpt)] = pair_strength.get((taxon, pgpt), 0.0) + s_val
         taxa_totals[taxon] = taxa_totals.get(taxon, 0.0) + s_val
@@ -909,7 +1049,7 @@ def _render_plate2_stratified(
 
     disp_pgpts = deduplicate_labels([format_pgpt_name(p, max_len=28) for p in top_pgpts])
     disp_taxa = deduplicate_labels([format_taxon_name(t, max_len=18) for t in top_taxa])
-    categories = [_infer_plabase_category(p) for p in top_pgpts]
+    categories = [_resolve_plabase_category(p) for p in top_pgpts]
     uniq_cats = sorted(set(categories))
     cat_lut = {cat: palette[i % len(palette)] for i, cat in enumerate(uniq_cats)}
 
@@ -917,7 +1057,7 @@ def _render_plate2_stratified(
     if ma is not None and mp is not None:
         try:
             hm = ma.Heatmap(heat_clipped, cmap="RdBu_r", vmin=-vmax, vmax=vmax, label="Centered CLR", width=3.2, height=3.2)
-            hm.add_left(mp.Colors(categories, palette=cat_lut, label="PLaBAse Lv1"), size=0.18, pad=0.05)
+            hm.add_left(mp.Colors(categories, palette=cat_lut, label="PLaBAse Lv2"), size=0.18, pad=0.05)
             hm.add_right(mp.Labels(disp_pgpts, fontsize=6.5))
             hm.add_bottom(mp.Labels(disp_taxa, rotation=45, fontsize=6.5))
             hm.add_legends()
@@ -934,14 +1074,16 @@ def _render_plate2_stratified(
             for c_idx, t_lbl in enumerate(disp_taxa):
                 for r_idx, cat in enumerate(categories):
                     cat_mat.loc[t_lbl, cat] += float(link_mat[c_idx, r_idx])
+            chord_cmap = {**cat_lut, **{t_lbl: "#94A3B8" for t_lbl in disp_taxa}}
             circos = Circos.initialize_from_matrix(
                 cat_mat,
                 space=3,
-                cmap=cat_lut,
-                label_kws=dict(size=6.5, r=108),
+                cmap=chord_cmap,
+                label_kws=dict(size=6.0, r=105, orientation="vertical"),
                 link_kws=dict(alpha=0.55, ec="white", lw=0.3),
             )
-            c_fig = circos.plotfig(figsize=journal_figsize(journal, aspect=0.6))
+            c_fig = circos.plotfig(figsize=journal_figsize(journal, aspect=0.92))
+            c_fig.subplots_adjust(left=0.18, right=0.82, top=0.84, bottom=0.16)
             export_figure(c_fig, "fig2b_pycirclize_chord", out_dir, formats=formats, dpi=dpi, tight_bbox=True)
         except Exception as exc:
             print(f"  [make_figures] pyCirclize chord fallback triggered: {exc}")
@@ -961,7 +1103,7 @@ def _render_plate2_stratified(
         ax_cat.set_yticks(np.arange(len(disp_pgpts)))
         ax_cat.set_yticklabels(disp_pgpts, fontsize=max(5.5, float(plt.rcParams.get("font.size", 7.5)) - 0.8))
         ax_cat.set_xticks([])
-        ax_cat.set_title("Lv1", fontsize=6.5)
+        ax_cat.set_title("Lv2", fontsize=6.5)
         for sp in ax_cat.spines.values():
             sp.set_visible(False)
 
@@ -1014,7 +1156,7 @@ def build_plate3_cross_dataset_synthesis(
         dt = rec.get("diff_tsv")
         if dt is not None and dt.exists():
             try:
-                df = pl.read_csv(dt, separator="\t")
+                df = pl.read_csv(dt, separator="\t", null_values=["NA", "nan", "NaN", "null", ""])
                 if {"Feature", "q_value"}.issubset(df.columns):
                     per_ds[rec["label"]] = df
             except Exception:
@@ -1027,17 +1169,26 @@ def build_plate3_cross_dataset_synthesis(
     ds_names = list(per_ds.keys())
     sig_sets: Dict[str, set] = {name: set() for name in ds_names}
     mean_effects: Dict[str, float] = {}
+    effect_kinds: Dict[str, str] = {}
     for name, df in per_ds.items():
-        sig_df = df.filter(pl.col("q_value").is_not_null() & (pl.col("q_value") < 0.05))
+        q_num = df.with_columns(pl.col("q_value").cast(pl.Float64, strict=False).alias("_q_num"))
+        sig_df = q_num.filter(
+            pl.col("_q_num").is_not_null() & pl.col("_q_num").is_finite() & (pl.col("_q_num") < 0.05)
+        )
         sig_sets[name] = set(sig_df["Feature"].drop_nulls().cast(pl.Utf8).to_list())
         if "epsilon_sq" in df.columns:
             vals = df["epsilon_sq"].cast(pl.Float64, strict=False).drop_nulls().to_numpy()
+            vals = vals[np.isfinite(vals)]
             mean_effects[name] = float(np.mean(vals)) if vals.size else 0.0
+            effect_kinds[name] = "ε²"
         elif "cliffs_delta" in df.columns:
             vals = np.abs(df["cliffs_delta"].cast(pl.Float64, strict=False).drop_nulls().to_numpy())
+            vals = vals[np.isfinite(vals)]
             mean_effects[name] = float(np.mean(vals)) if vals.size else 0.0
+            effect_kinds[name] = "|δ|"
         else:
             mean_effects[name] = float(len(sig_sets[name])) / max(1, df.height)
+            effect_kinds[name] = "sig frac"
 
     # Native Marsilea UpSet companion render when marsilea is installed and >= 2 non-empty sets exist
     if ma is not None and sum(1 for s in sig_sets.values() if s) >= 2:
@@ -1049,19 +1200,17 @@ def build_plate3_cross_dataset_synthesis(
         except Exception as exc:
             print(f"  [make_figures] Marsilea UpSet fallback triggered: {exc}")
 
-    # Compute exact exclusive intersections across dataset combinations
-    intersections: List[Tuple[Tuple[int, ...], str, int]] = []
-    n_ds = len(ds_names)
-    for bits in itertools.product([0, 1], repeat=n_ds):
-        if sum(bits) == 0:
-            continue
-        included = [ds_names[i] for i, b in enumerate(bits) if b == 1]
-        excluded = [ds_names[i] for i, b in enumerate(bits) if b == 0]
-        members = set.intersection(*(sig_sets[d] for d in included))
-        for d in excluded:
-            members = members - sig_sets[d]
-        if members:
-            intersections.append((bits, " & ".join(included), len(members)))
+    # Compute exact exclusive intersections in O(total_sig_features * n_ds)
+    combo_counts: Dict[Tuple[int, ...], int] = {}
+    all_sig_feats = set().union(*sig_sets.values()) if sig_sets else set()
+    for feat in all_sig_feats:
+        bits = tuple(1 if feat in sig_sets[d] else 0 for d in ds_names)
+        if any(bits):
+            combo_counts[bits] = combo_counts.get(bits, 0) + 1
+    intersections: List[Tuple[Tuple[int, ...], str, int]] = [
+        (bits, " & ".join(ds_names[i] for i, b in enumerate(bits) if b == 1), cnt)
+        for bits, cnt in combo_counts.items()
+    ]
     intersections.sort(key=lambda item: item[2], reverse=True)
     intersections = intersections[:10]
 
@@ -1095,6 +1244,7 @@ def build_plate3_cross_dataset_synthesis(
             plt.setp(ax_bar.get_xticklabels(), visible=False)
 
             # Dot-matrix below bars
+            n_ds = len(ds_names)
             _style_panel(ax_mat, grid_axis="none")
             ax_mat.spines["left"].set_visible(False)
             ax_mat.spines["bottom"].set_visible(False)
@@ -1137,16 +1287,21 @@ def build_plate3_cross_dataset_synthesis(
             cv_nested = cv.get("metrics") if isinstance(cv.get("metrics"), dict) else {}
             cv_score = None
             for key in ("balanced_accuracy", "macro_f1", "f1_macro", "r2", "oof_balanced_accuracy"):
-                if key in cv_nested and cv_nested[key] is not None:
-                    cv_score = cv_nested[key]
+                cand_val = cv_nested.get(key) if key in cv_nested else cv.get(key)
+                if isinstance(cand_val, (int, float)) and not isinstance(cand_val, bool) and np.isfinite(float(cand_val)):
+                    cv_score = float(cand_val)
                     break
-                if key in cv and cv[key] is not None:
-                    cv_score = cv[key]
-                    break
-            cv_vals.append(float(cv_score) if cv_score is not None else np.nan)
+            cv_vals.append(cv_score if cv_score is not None else np.nan)
 
+        uniq_eff_kinds = sorted(set(effect_kinds.values()))
+        eff_label = (
+            f"Mean Effect ({uniq_eff_kinds[0]})"
+            if len(uniq_eff_kinds) == 1
+            else "Mean Effect (ε² or |δ|)"
+        )
+        mixed_eff = len(uniq_eff_kinds) > 1
         series = [
-            ("Mean Effect Size", eff_vals, palette[0], -0.22),
+            (eff_label, eff_vals, palette[0], -0.22),
             ("PERMANOVA R²", r2_vals, palette[2], 0.0),
             ("OOF CV Score", cv_vals, palette[1], 0.22),
         ]
@@ -1158,16 +1313,18 @@ def build_plate3_cross_dataset_synthesis(
                 continue
             plotted_any = True
             ax_met.barh(y_ds[valid] + offset, arr[valid], height=0.20, color=color, edgecolor="white", label=lbl)
-            for yi, vi in zip(y_ds[valid] + offset, arr[valid]):
-                ax_met.text(vi + 0.02, yi, f"{vi:.2f}", va="center", ha="left", fontsize=annot_pt, color=_INK_DARK)
+            for idx_i, (yi, vi) in enumerate(zip(y_ds[valid] + offset, arr[valid])):
+                ds_idx = int(np.flatnonzero(valid)[idx_i])
+                txt = f"{vi:.2f} {effect_kinds[ds_names[ds_idx]]}" if (mixed_eff and lbl == eff_label) else f"{vi:.2f}"
+                ax_met.text(vi + 0.02, yi, txt, va="center", ha="left", fontsize=annot_pt, color=_INK_DARK)
 
         if plotted_any:
             ax_met.set_yticks(y_ds)
             ax_met.set_yticklabels(ds_names)
-            ax_met.set_xlim(0.0, 1.15)
+            ax_met.set_xlim(0.0, 1.24 if mixed_eff else 1.15)
             ax_met.set_xlabel("Metric Value (0 to 1 scale)")
             ax_met.set_title("Effect Size, PERMANOVA R² & CV", loc="left")
-            ax_met.legend(loc="lower right", frameon=False)
+            ax_met.legend(loc="upper center", bbox_to_anchor=(0.45, -0.14), ncol=2, frameon=False)
         else:
             ax_met.text(0.5, 0.5, "No summary metrics available", ha="center", va="center", color=_INK_MUTED)
 
@@ -1195,14 +1352,14 @@ def build_plate4_ranking_validation(
         dt = rec.get("diff_tsv")
         if dt is not None and dt.exists():
             try:
-                df = pl.read_csv(dt, separator="\t")
+                df = pl.read_csv(dt, separator="\t", null_values=["NA", "nan", "NaN", "null", ""])
                 if {"Feature", "q_value"}.issubset(df.columns):
                     per_ds[rec["label"]] = df
             except Exception:
                 pass
         if orth_df is None and rec.get("orthogonal_tsv") is not None and rec["orthogonal_tsv"].exists():
             try:
-                orth_df = pl.read_csv(rec["orthogonal_tsv"], separator="\t")
+                orth_df = pl.read_csv(rec["orthogonal_tsv"], separator="\t", null_values=["NA", "nan", "NaN", "null", ""])
             except Exception:
                 pass
         cons = rec.get("conservation")
@@ -1237,18 +1394,19 @@ def build_plate4_ranking_validation(
                 set.intersection(*(set(df["Feature"].drop_nulls().cast(pl.Utf8).to_list()) for df in per_ds.values()))
             )
             if shared_feats:
-                # Compute 1-based ranks per dataset (by q_value ascending, then effect descending)
+                # Compute 1-based ranks per dataset (by q_value ascending nulls last, then |effect| descending)
                 ranks_by_feat: Dict[str, List[float]] = {f: [] for f in shared_feats}
                 for ds_name in ds_list:
-                    df = per_ds[ds_name].filter(pl.col("Feature").is_in(shared_feats))
+                    df = per_ds[ds_name].filter(pl.col("Feature").cast(pl.Utf8).is_in(shared_feats))
+                    df = df.with_columns(pl.col("q_value").cast(pl.Float64, strict=False).alias("_q_num"))
                     eff_col = "epsilon_sq" if "epsilon_sq" in df.columns else ("cliffs_delta" if "cliffs_delta" in df.columns else None)
                     if eff_col:
                         df_s = (
                             df.with_columns(pl.col(eff_col).cast(pl.Float64, strict=False).abs().alias("_abs_eff"))
-                            .sort(["q_value", "_abs_eff"], descending=[False, True])
+                            .sort(["_q_num", "_abs_eff"], descending=[False, True], nulls_last=True)
                         )
                     else:
-                        df_s = df.sort("q_value", descending=False)
+                        df_s = df.sort("_q_num", descending=False, nulls_last=True)
                     order_map = {str(f): i + 1 for i, f in enumerate(df_s["Feature"].to_list())}
                     for f in shared_feats:
                         ranks_by_feat[f].append(float(order_map.get(f, len(shared_feats))))
@@ -1256,25 +1414,34 @@ def build_plate4_ranking_validation(
                 # Pick up to 6 features with highest average rank (lowest rank number)
                 top_feats = sorted(shared_feats, key=lambda f: np.mean(ranks_by_feat[f]))[:6]
                 x_vals = np.arange(len(ds_list), dtype=float)
-                y_matrix = [ranks_by_feat[f] for f in top_feats]
+                raw_y_matrix = [ranks_by_feat[f] for f in top_feats]
+                # Re-rank strictly 1..len(top_feats) per dataset so bumplot curves and labels share one exact scale
+                rel_matrix = np.zeros((len(top_feats), len(ds_list)), dtype=float)
+                for j in range(len(ds_list)):
+                    col_vals = [raw_y_matrix[i][j] for i in range(len(top_feats))]
+                    order = np.argsort(col_vals, kind="mergesort")
+                    for r_pos, i_feat in enumerate(order):
+                        rel_matrix[i_feat, j] = float(r_pos + 1)
+                y_matrix = [rel_matrix[i].tolist() for i in range(len(top_feats))]
                 feat_labels = deduplicate_labels([format_pgpt_name(f, max_len=24) for f in top_feats])
+                short_ds = [n.split(" (")[0] for n in ds_list]
 
                 used_bumplot = False
                 if _bumplot_fn is not None and len(top_feats) >= 2:
                     try:
                         import pandas as pd
-                        bp_df = pd.DataFrame(
-                            {lbl: ranks for lbl, ranks in zip(feat_labels, y_matrix)},
-                            index=x_vals,
-                        )
+                        bp_df = pd.DataFrame({"_x": x_vals})
+                        for lbl, ranks in zip(feat_labels, y_matrix):
+                            bp_df[lbl] = ranks
                         _bumplot_fn(
-                            x=x_vals,
+                            x="_x",
                             y_columns=feat_labels,
                             data=bp_df,
                             ax=ax_a,
                             colors=palette[: len(feat_labels)],
-                            line_kwargs={"lw": 1.6},
+                            plot_kwargs={"lw": 1.6},
                             scatter_kwargs={"s": 28},
+                            invert_y_axis=False,
                         )
                         used_bumplot = True
                     except Exception:
@@ -1284,28 +1451,20 @@ def build_plate4_ranking_validation(
                     for idx, (lbl, ranks) in enumerate(zip(feat_labels, y_matrix)):
                         c = palette[idx % len(palette)]
                         ax_a.plot(x_vals, ranks, "-o", color=c, linewidth=1.6, markersize=4.8, label=lbl)
-                        ax_a.text(x_vals[-1] + 0.08, ranks[-1], lbl, va="center", ha="left", fontsize=annot_pt, color=c)
 
-                # Highlight largest rank mover with a callout arrow
-                shifts = [abs(r[-1] - r[0]) for r in y_matrix]
-                if max(shifts) > 0:
-                    mover_idx = int(np.argmax(shifts))
-                    mid_x = 0.5 * (x_vals[0] + x_vals[-1])
-                    mid_y = 0.5 * (y_matrix[mover_idx][0] + y_matrix[mover_idx][-1])
-                    _draw_callout_arrow(
-                        ax_a,
-                        tail=(mid_x, max(1.0, mid_y - 0.9)),
-                        head=(mid_x, mid_y),
-                        label="Largest shift",
-                        color=_INK_DARK,
-                    )
-
+                leg_handles = [
+                    plt.Line2D([0], [0], color=palette[idx % len(palette)], lw=1.6, marker="o", ms=4.2, label=lbl)
+                    for idx, lbl in enumerate(feat_labels)
+                ]
+                ax_a.set_ylim(0.5, len(top_feats) + 0.5)
                 ax_a.invert_yaxis()
+                ax_a.set_yticks(np.arange(1, len(top_feats) + 1))
                 ax_a.set_xticks(x_vals)
-                ax_a.set_xticklabels(ds_list, rotation=15, ha="right")
-                ax_a.set_xlim(-0.15, x_vals[-1] + 0.85)
-                ax_a.set_ylabel("PGPT Rank (1 = top)")
-                ax_a.set_title("PGPT Ranking Turnover Across Datasets", loc="left")
+                ax_a.set_xticklabels(short_ds, rotation=32, ha="right", fontsize=max(5.0, annot_pt - 0.5))
+                ax_a.set_xlim(-0.35, x_vals[-1] + 0.35)
+                ax_a.set_ylabel("Relative Rank (1 = top)")
+                ax_a.set_title("PGPT Ranking Turnover (Top 6)", loc="left")
+                ax_a.legend(handles=leg_handles, loc="upper center", bbox_to_anchor=(0.5, -0.28), ncol=2, frameon=False, fontsize=max(5.0, annot_pt - 0.6))
             else:
                 ax_a.text(0.5, 0.5, "No shared PGPTs across datasets", ha="center", va="center", color=_INK_MUTED)
         else:
@@ -1332,21 +1491,27 @@ def build_plate4_ranking_validation(
             ax_b.set_title("Orthogonal Validation (16S vs. Reference)", loc="left")
             ax_b.legend(loc="lower right", frameon=False)
         elif cons_rows:
+            from matplotlib.ticker import LogFormatterMathtext, LogLocator
             y_pos = np.arange(len(cons_rows), dtype=float)
-            errs = [max(1e-16, r["max_abs_error"]) for r in cons_rows]
+            errs = [max(1e-12, r["max_abs_error"]) for r in cons_rows]
             tol = cons_rows[0]["tolerance"]
-            ax_b.hlines(y_pos, 1e-16, errs, color=palette[0], linewidth=1.8)
+            x_lo = min(1e-11, min(errs) * 0.2)
+            x_hi = max(1e-4, tol * 100.0, max(errs) * 20.0)
+            ax_b.hlines(y_pos, x_lo, errs, color=palette[0], linewidth=1.8)
             ax_b.scatter(errs, y_pos, color=palette[0], s=48, edgecolors="white", zorder=3)
             ax_b.axvline(tol, color="#D55E00", linestyle="--", linewidth=1.0, label=f"Tolerance ({tol:.0e})")
             ax_b.set_xscale("log")
-            ax_b.set_xlim(1e-12, 1e-4)
-            for y, err in zip(y_pos, errs):
-                ax_b.text(err * 1.8, y, f"{err:.2e}", va="center", ha="left", fontsize=annot_pt, color=_INK_DARK)
+            ax_b.set_xlim(x_lo, x_hi)
+            ax_b.xaxis.set_major_locator(LogLocator(base=10.0, subs=(1.0,), numticks=5))
+            ax_b.xaxis.set_major_formatter(LogFormatterMathtext(base=10.0))
+            for y, r, err in zip(y_pos, cons_rows, errs):
+                txt = "<1e-12" if r["max_abs_error"] < 1e-12 else f"{r['max_abs_error']:.2e}"
+                ax_b.text(err * 1.6, y, txt, va="center", ha="left", fontsize=annot_pt, color=_INK_DARK)
             ax_b.set_yticks(y_pos)
             ax_b.set_yticklabels([r["label"] for r in cons_rows])
             ax_b.set_xlabel("Max Abs Conservation Error (log)")
             ax_b.set_title("Abundance Mass Conservation QA", loc="left")
-            ax_b.legend(loc="lower right", frameon=False)
+            ax_b.legend(loc="upper center", bbox_to_anchor=(0.5, -0.28), ncol=1, frameon=False)
         else:
             ax_b.text(0.5, 0.5, "No orthogonal or conservation data", ha="center", va="center", color=_INK_MUTED)
             ax_b.set_title("Validation Summary", loc="left")
@@ -1470,6 +1635,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     generated: List[Path] = []
     generated.extend(build_plate1_scaling_runtime_rss(records, out_dir, run_formats, args.dpi, journal=args.journal))
     generated.extend(build_plate2_taxon_function_stratification(records, out_dir, run_formats, args.dpi, journal=args.journal))
+    has_stratified = any(
+        r.get("stratified_clr_tsv") is not None or r.get("stratified_raw_tsv") is not None
+        for r in records
+    )
+    if has_stratified:
+        generated.extend(build_plate5_nsti_dual_domain(records, out_dir, run_formats, args.dpi, journal=args.journal))
     generated.extend(build_plate3_cross_dataset_synthesis(records, out_dir, run_formats, args.dpi, journal=args.journal))
     generated.extend(build_plate4_ranking_validation(records, out_dir, run_formats, args.dpi, journal=args.journal))
 

@@ -59,7 +59,8 @@ logger = logging.getLogger(__name__)
 
 _ID_COL_RE = re.compile(
     r"(?:^|_)(?:sample|id|barcode|primer|seq|accession|sra|biosample|run|"
-    r"replicate|rep|batch|plot|block|index|well|plate|lane)(?:$|_)",
+    r"replicate|rep|batch|plot|block|index|well|plate|lane|"
+    r"base_count|read_count)(?:$|_)",
     re.I,
 )
 

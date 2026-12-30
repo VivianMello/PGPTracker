@@ -442,13 +442,18 @@ def plot_ml_lollipop(
     if warnings:
         subtitle_line = (subtitle_line + "\n" + " ".join(warnings)).strip()
 
-    title_pad = 10 if not subtitle_line else (22 if "\n" in subtitle_line else 15)
+    sub_fs = max(5.8, fonts["base_pt"] - 1.0)
+    if not subtitle_line:
+        title_pad = 10.0
+    else:
+        n_sub_lines = subtitle_line.count("\n") + 1
+        title_pad = 10.0 + n_sub_lines * (sub_fs * 1.32)
     ax.set_title(title, fontsize=fonts["title_pt"] - 1.0, weight="bold", color=INK_PRIMARY, loc="left", pad=title_pad)
     if subtitle_line:
         ax.text(
             0.0, 1.015, subtitle_line,
             transform=ax.transAxes, ha="left", va="bottom",
-            fontsize=max(5.8, fonts["base_pt"] - 1.0),
+            fontsize=sub_fs,
             color=COL_MAGENTA if warnings else INK_SECONDARY,
             linespacing=1.22,
         )

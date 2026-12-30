@@ -472,12 +472,13 @@ def test_make_figures_cli_help_and_synthetic_manifest(tmp_path):
         text=True,
         check=True,
     )
-    assert "Generated 8 figure file(s)" in res_run.stdout
+    assert "fig5_dual_domain_nsti" in res_run.stdout
     for stem in (
         "fig1_scaling_runtime_rss",
         "fig2_taxon_function_stratification",
         "fig3_cross_dataset_synthesis",
         "fig4_ranking_validation",
+        "fig5_dual_domain_nsti",
     ):
         _assert_valid_png(out_figs / f"{stem}.png")
         assert (out_figs / f"{stem}.pdf").exists()
