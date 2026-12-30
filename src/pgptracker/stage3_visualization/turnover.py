@@ -18,8 +18,10 @@ from scipy.spatial.distance import pdist
 
 from pgptracker.stage3_visualization.labels import (
     clean_family_name,
-    clean_habitat_label,
+    format_group_col_label,
     format_pgpt_name,
+    sanitize_group_slug,
+    format_unique_group_labels,
 )
 from pgptracker.stage3_visualization.tokens import (
     BG_WHITE,
@@ -28,7 +30,9 @@ from pgptracker.stage3_visualization.tokens import (
     INK_MUTED,
     INK_PRIMARY,
     INK_SECONDARY,
+    JOURNAL_PRESETS,
     RULE_HAIRLINE,
+    compute_legend_ncols,
     journal_figsize,
     preset_fonts,
     save_figure,
@@ -46,8 +50,8 @@ def compute_turnover_tables(
     top_n_families: int = 7,
 ) -> Tuple[List[str], List[str], List[str], Dict[str, int], Dict[str, pd.DataFrame], Dict[str, float]]:
     """
-    Compute per-habitat relative family shares and select top driving families
-    by mean relative contribution across habitats (balanced across groups).
+    Compute per-group relative family shares and select top driving families
+    by mean relative contribution across groups (balanced across groups).
     """
     if strat_otu_df is None or strat_otu_df.empty or strat_tax_df is None or strat_tax_df.empty:
         return [], [], [], {}, {}, {}
@@ -105,7 +109,7 @@ def compute_turnover_tables(
     if not chosen:
         return [], [], kept_groups, hab_counts, {}, {}
 
-    # Balanced selection: mean relative contribution across habitats averaged across chosen PGPTs
+    # Balanced selection: mean relative contribution across groups averaged across chosen PGPTs
     fam_score = pd.Series(dtype=float)
     for p in chosen:
         rel = all_rel[p]
@@ -131,7 +135,7 @@ def build_functional_turnover(
     group_col: str,
     out_dir: pathlib.Path,
     *,
-    stem: str = "04_functional_turnover_by_habitat",
+    stem: Optional[str] = None,
     selected_pgpts: Optional[Sequence[str]] = None,
     n_pgpts: int = 6,
     top_n_families: int = 7,
@@ -141,6 +145,11 @@ def build_functional_turnover(
 ) -> List[pathlib.Path]:
     """Render multi-panel 100% stacked horizontal bars showing taxonomic turnover per PGPT."""
     fonts = preset_fonts(journal)
+    if stem is None:
+        stem = f"04_functional_turnover_by_{sanitize_group_slug(group_col)}"
+    grp_label = format_group_col_label(group_col, default="Group")
+    grp_label_lower = grp_label.lower()
+
     chosen, top_fams, groups, hab_counts, rel_tables, bc_scores = compute_turnover_tables(
         strat_otu_df,
         strat_tax_df,
@@ -160,9 +169,10 @@ def build_functional_turnover(
     w_in, h_in = journal_figsize(journal, aspect=0.66 if nrows == 2 else 0.42)
     fig, axes = plt.subplots(nrows, ncols, figsize=(w_in, h_in), sharey=True, sharex=True, facecolor=BG_WHITE)
     axes_list = np.atleast_1d(axes).ravel().tolist()
-    fig.subplots_adjust(left=0.16, right=0.985, top=0.77, bottom=0.20, wspace=0.15, hspace=0.44)
+    fig.subplots_adjust(left=0.19, right=0.985, top=0.77, bottom=0.20, wspace=0.15, hspace=0.44)
 
-    y_labels = [f"{clean_habitat_label(g)} (n={hab_counts[g]})" for g in groups]
+    y_label_map = format_unique_group_labels(groups, max_chars=20)
+    y_labels = [f"{y_label_map[g]} (n={hab_counts[g]})" for g in groups]
     y_pos = np.arange(len(groups))[::-1]
 
     for ax, pgpt in zip(axes_list, chosen):
@@ -177,7 +187,7 @@ def build_functional_turnover(
 
         ax.set_xlim(0, 100)
         ax.set_yticks(y_pos)
-        ax.set_yticklabels(y_labels, fontsize=fonts["label_pt"] - 0.5, color=INK_PRIMARY)
+        ax.set_yticklabels(y_labels, fontsize=max(5.8, fonts["label_pt"] - 0.7), color=INK_PRIMARY)
         ax.set_xticks([0, 50, 100])
         ax.set_xticklabels(["0%", "50%", "100%"], fontsize=fonts["tick_pt"] - 0.4, color=INK_SECONDARY)
         ax.tick_params(which="minor", length=0)
@@ -200,11 +210,18 @@ def build_functional_turnover(
 
     handles = [mpatches.Patch(facecolor=fam_colors[f], edgecolor="none", label=f) for f in top_fams]
     handles.append(mpatches.Patch(facecolor=COL_OTHER_GREY, edgecolor="none", label="Other families"))
+    leg_ncols = compute_legend_ncols(
+        [h.get_label() for h in handles],
+        max_width_mm=JOURNAL_PRESETS[journal]["width_mm"] - 14.0,
+        font_pt=fonts["legend_pt"],
+        min_cols=2,
+        max_cols=4,
+    )
     fig.legend(
         handles=handles,
         loc="lower center",
         bbox_to_anchor=(0.54, 0.015),
-        ncol=min(4, max(2, len(handles))),
+        ncol=leg_ncols,
         frameon=False,
         fontsize=fonts["legend_pt"],
         labelcolor=INK_SECONDARY,
@@ -212,10 +229,11 @@ def build_functional_turnover(
         columnspacing=1.1,
     )
 
-    fig.text(0.025, 0.968, "Functional taxonomic turnover of key PGPTs across habitats", fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
+    title_txt = f"Functional taxonomic turnover of key PGPTs across {grp_label_lower}"
+    fig.text(0.025, 0.968, title_txt, fontsize=fonts["title_pt"] - (0.6 if len(title_txt) > 56 else 0.0), weight="bold", color=INK_PRIMARY, ha="left", va="top")
     fig.text(
         0.025, 0.916,
-        "Same function, different bacteria: % of each PGPT carried by top families per habitat; BC = 0 identical taxa, 1 complete turnover.",
+        f"Same function, different bacteria: % of each PGPT carried by top families per {grp_label_lower}; BC = 0 identical taxa, 1 complete turnover.",
         fontsize=fonts["base_pt"] - 0.3,
         color=INK_SECONDARY,
         ha="left",

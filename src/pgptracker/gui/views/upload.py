@@ -31,6 +31,24 @@ def _discover_clr_file(results_dir: Path) -> Path | None:
     return None
 
 
+def _discover_metadata_file(results_dir: Path) -> Path | None:
+    """
+    Locate metadata TSV in a Stage 2 results directory.
+
+    Search order:
+      1. ``exports/r_phyloseq/sample_data.tsv``
+      2. ``metadata.tsv``
+    """
+    candidates = [
+        results_dir / "exports" / "r_phyloseq" / "sample_data.tsv",
+        results_dir / "metadata.tsv",
+    ]
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return cand
+    return None
+
+
 def _count_samples(df_merged: pl.DataFrame, format_type: str) -> int:
     """Count unique samples accurately for both wide and long formats."""
     if format_type == "long" and "Sample" in df_merged.columns:
@@ -46,17 +64,17 @@ def auto_load_from_directory(results_dir: Path):
     Args:
         results_dir: Path to pipeline results directory
     """
-    # Only load once
-    if st.session_state.get('auto_load_attempted', False):
+    # Respect explicit Clear Data and only auto-load once
+    if st.session_state.get('auto_load_cleared', False) or st.session_state.get('auto_load_attempted', False):
         return
 
     st.session_state.auto_load_attempted = True
 
     # Look for expected files
     clr_file = _discover_clr_file(results_dir)
-    metadata_file = results_dir / "metadata.tsv"
+    metadata_file = _discover_metadata_file(results_dir)
 
-    if clr_file is not None and metadata_file.exists():
+    if clr_file is not None and metadata_file is not None:
         try:
             # Load files with caching
             df_clr = utils.load_tsv_file(clr_file)
@@ -68,6 +86,8 @@ def auto_load_from_directory(results_dir: Path):
                 # Store for manual selection
                 st.session_state.pending_metadata = df_metadata
                 st.session_state.pending_clr = df_clr
+                st.session_state.pending_clr_filename = clr_file.name
+                st.session_state.pending_metadata_filename = metadata_file.name
                 st.session_state.auto_load_status = "needs_manual_selection"
                 return
 
@@ -108,7 +128,10 @@ def render():
         if auto_status == "success":
             st.success("Auto-loaded data from results directory.")
         elif auto_status == "files_not_found":
-            st.warning("Expected files (clr_wide_N_D.tsv, metadata.tsv) not found in results directory.")
+            st.warning(
+                "Expected files (normalization/clr_wide_N_D_data.tsv or clr_wide_N_D.tsv, "
+                "and exports/r_phyloseq/sample_data.tsv or metadata.tsv) not found in results directory."
+            )
         elif auto_status and auto_status.startswith("error:"):
             st.error(auto_status)
         elif auto_status == "needs_manual_selection":
@@ -143,15 +166,51 @@ def render():
 
         # Option to reset
         if st.button("Clear Data and Load Different Files", type="secondary"):
-            # Clear all data from session state
+            # Clear all data from session state and suppress immediate sys.argv re-auto-load
             for key in ['data_loaded', 'df_merged', 'metadata_cols', 'feature_cols',
-                       'format_type', 'n_samples', 'n_features', 'n_metadata_cols',
-                       'auto_load_attempted', 'auto_load_status']:
+                       'format_type', 'is_clr', 'n_samples', 'n_features', 'n_metadata_cols',
+                       'auto_load_attempted', 'auto_load_status',
+                       'pending_metadata', 'pending_clr',
+                       'pending_clr_filename', 'pending_metadata_filename']:
                 if key in st.session_state:
                     del st.session_state[key]
+            st.session_state.auto_load_cleared = True
             st.rerun()
 
     else:
+        # Handle pending auto-load requiring manual Sample ID selection (UX-08)
+        pending_meta = st.session_state.get('pending_metadata')
+        pending_clr = st.session_state.get('pending_clr')
+        if pending_meta is not None and pending_clr is not None:
+            st.markdown("### Complete Auto-Load: Select Sample ID Column")
+            pending_clr_name = st.session_state.get('pending_clr_filename')
+            selected_col = st.selectbox(
+                "Which column contains the sample IDs in metadata?",
+                options=list(pending_meta.columns),
+                key="pending_sample_id_col",
+            )
+            if st.button("Load Auto-Discovered Data", type="primary", key="load_pending_btn"):
+                try:
+                    df_merged, metadata_cols, feature_cols, format_type, is_clr = utils.merge_data(
+                        pending_clr, pending_meta, selected_col, clr_filename=pending_clr_name
+                    )
+                    st.session_state.df_merged = df_merged
+                    st.session_state.metadata_cols = metadata_cols
+                    st.session_state.feature_cols = feature_cols
+                    st.session_state.format_type = format_type
+                    st.session_state.is_clr = is_clr
+                    st.session_state.n_samples = _count_samples(df_merged, format_type)
+                    st.session_state.n_features = len(feature_cols)
+                    st.session_state.n_metadata_cols = len(metadata_cols)
+                    st.session_state.data_loaded = True
+                    st.session_state.auto_load_status = "success"
+                    for k in ('pending_metadata', 'pending_clr', 'pending_clr_filename', 'pending_metadata_filename'):
+                        if k in st.session_state:
+                            del st.session_state[k]
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Error loading auto-discovered data: {e}")
+            st.markdown("---")
         # Manual upload interface
         st.markdown("### Manual Upload")
 

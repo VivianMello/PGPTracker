@@ -38,7 +38,7 @@ def main():
     )
 
     # Check for auto-load directory from command line
-    if len(sys.argv) > 1:
+    if len(sys.argv) > 1 and not st.session_state.get("auto_load_cleared", False):
         results_dir_str = sys.argv[1]
         results_dir = Path(results_dir_str)
         if results_dir.exists() and results_dir.is_dir():

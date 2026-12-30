@@ -13,6 +13,7 @@ import io
 import math
 import pathlib
 import re
+import textwrap
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.colors as mcolors
@@ -28,9 +29,9 @@ from scipy.spatial.distance import pdist, squareform
 from pgptracker.stage3_visualization.labels import (
     LV2_META,
     clean_family_name,
-    clean_habitat_label,
     get_lv2_category,
     load_plabase_lv3_to_lv2,
+    format_unique_group_labels,
 )
 from pgptracker.stage3_visualization.tokens import (
     BG_WHITE,
@@ -42,8 +43,10 @@ from pgptracker.stage3_visualization.tokens import (
     INK_MUTED,
     INK_PRIMARY,
     INK_SECONDARY,
+    JOURNAL_PRESETS,
     RULE_HAIRLINE,
     assign_group_style,
+    compute_legend_ncols,
     journal_figsize,
     preset_fonts,
     save_figure,
@@ -389,7 +392,8 @@ def build_circular_taxonomic_tree_pgpt(
 
     w_in, h_in = journal_figsize(journal, aspect=1.18)
     fig = circos.plotfig(figsize=(w_in, h_in))
-    fig.subplots_adjust(top=0.81, bottom=0.15, left=0.03, right=0.86)
+    fig.set_layout_engine(None)
+    fig.subplots_adjust(top=0.80, bottom=0.15, left=0.03, right=0.86)
     fig.axes[0].set_ylim(0, 128)
 
     # Colorbar for functional repertoire heatmap
@@ -411,17 +415,18 @@ def build_circular_taxonomic_tree_pgpt(
         else:
             title = f"Family functional repertoire (top {len(leaf_order)} families)"
     if has_lineage:
-        subtitle = (
+        subtitle_raw = (
             f"Phylum -> Class -> Order -> Family{ns_txt}; rings show Lv2 functional share (%) and prevalence (%)"
             + ("; outermost ring: mean NSTI" if has_nsti else "")
         )
     else:
-        subtitle = (
+        subtitle_raw = (
             f"Alphabetical order; upstream tax_table lacks Phylum/Class/Order ranks{ns_txt}"
             + ("; outermost ring: mean NSTI" if has_nsti else "")
         )
-    fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.942, subtitle, fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
+    subtitle = textwrap.fill(subtitle_raw, width=84)
+    fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"] - (0.6 if len(title) > 52 else 0.0), weight="bold", color=INK_PRIMARY, ha="left", va="top")
+    fig.text(0.03, 0.942, subtitle, fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top", linespacing=1.2)
 
     if has_lineage:
         legend_handles = [
@@ -655,32 +660,51 @@ def build_circular_sample_tree_aitchison(
             line_kws={"color": INK_MUTED, "lw": 0.4}, text_kws={"color": INK_SECONDARY},
         )
 
-    w_in, h_in = journal_figsize(journal, aspect=1.16)
-    fig = circos.plotfig(figsize=(w_in, h_in))
-    fig.subplots_adjust(top=0.81, bottom=0.14, left=0.04, right=0.96)
-    fig.axes[0].set_ylim(0, 128)
-
     if title is None:
         title = f"Aitchison sample clustering dendrogram ({method.title()} linkage)"
     id_note = "; sample IDs omitted (n > 40)" if hide_ids else ""
-    subtitle = (
+    subtitle_raw = (
         f"Euclidean distance on CLR PGPT profiles (n = {n_samp} samples){id_note}"
         + (f"; outer bars show Shannon diversity{shannon_range_note}" if has_alpha else "")
     )
-    fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.942, subtitle, fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
+    subtitle = textwrap.fill(subtitle_raw, width=84)
+    n_sub_lines = subtitle.count("\n") + 1
+
+    leg_label_map = format_unique_group_labels(groups, max_chars=24)
+    leg_labels = [leg_label_map[g] for g in groups]
+    leg_fs = max(5.5, fonts["legend_pt"] - 0.5)
+    leg_ncols = compute_legend_ncols(
+        leg_labels,
+        max_width_mm=JOURNAL_PRESETS[journal]["width_mm"] - 14.0,
+        font_pt=leg_fs,
+        min_cols=2,
+        max_cols=5,
+    )
+    n_leg_rows = math.ceil(len(leg_labels) / leg_ncols) if leg_labels else 1
+
+    aspect = 1.16 + 0.03 * max(0, n_leg_rows - 1) + 0.02 * max(0, n_sub_lines - 1)
+    w_in, h_in = journal_figsize(journal, aspect=aspect)
+    fig = circos.plotfig(figsize=(w_in, h_in))
+    fig.set_layout_engine(None)
+    top_margin = max(0.75, 0.81 - 0.025 * max(0, n_sub_lines - 1))
+    bottom_margin = 0.14 + 0.032 * max(0, n_leg_rows - 1)
+    fig.subplots_adjust(top=top_margin, bottom=bottom_margin, left=0.04, right=0.96)
+    fig.axes[0].set_ylim(0, 128)
+
+    fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"] - (0.6 if len(title) > 52 else 0.0), weight="bold", color=INK_PRIMARY, ha="left", va="top")
+    fig.text(0.03, 0.942, subtitle, fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top", linespacing=1.2)
 
     handles = [
-        mpatches.Patch(facecolor=g_styles[g]["color"], label=clean_habitat_label(g))
-        for g in groups
+        mpatches.Patch(facecolor=g_styles[g]["color"], label=lbl)
+        for g, lbl in zip(groups, leg_labels)
     ]
     fig.legend(
         handles=handles,
         loc="lower center",
         bbox_to_anchor=(0.5, 0.015),
-        ncol=min(5, max(2, len(handles))),
+        ncol=leg_ncols,
         frameon=False,
-        fontsize=max(5.5, fonts["legend_pt"] - 0.5),
+        fontsize=leg_fs,
         labelcolor=INK_SECONDARY,
         columnspacing=1.1,
     )

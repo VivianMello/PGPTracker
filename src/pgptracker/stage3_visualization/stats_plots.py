@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from pgptracker.stage3_visualization.labels import clean_habitat_label, format_pgpt_name
+from pgptracker.stage3_visualization.labels import format_pgpt_name, format_unique_group_labels, wrap_group_label
 from pgptracker.stage3_visualization.tokens import (
     BG_WHITE,
     CATEGORICAL_PALETTE,
@@ -107,7 +107,13 @@ def plot_alpha_diversity(
         )
 
     ax.set_xticks(positions)
-    ax.set_xticklabels([f"{clean_habitat_label(g)}\n(n={len(a)})" for g, a in zip(groups, arrays)], fontsize=fonts["label_pt"] - 0.3, color=INK_PRIMARY)
+    wrap_w = 14 if len(groups) >= 5 else 18
+    alpha_label_map = format_unique_group_labels(groups, max_chars=24)
+    ax.set_xticklabels(
+        [f"{wrap_group_label(alpha_label_map[g], width=wrap_w, max_lines=2)}\n(n={len(a)})" for g, a in zip(groups, arrays)],
+        fontsize=max(5.8, fonts["label_pt"] - (0.9 if len(groups) >= 5 else 0.3)),
+        color=INK_PRIMARY,
+    )
     ax.set_ylabel(metric.replace("_", " ").title(), fontsize=fonts["label_pt"], color=INK_PRIMARY)
     ax.tick_params(axis="y", labelsize=fonts["tick_pt"], color=INK_MUTED, labelcolor=INK_SECONDARY)
     ax.tick_params(which="minor", length=0)
@@ -159,14 +165,14 @@ def plot_volcano(
         colors = np.where(sg["x"] >= 0, COL_TURQUOISE, COL_MAGENTA)
         ax.scatter(sg["x"], sg["y"], s=32, c=colors, alpha=0.90, edgecolors=BG_WHITE, linewidths=0.4, label=f"q_FDR < {q_thresh} (n={len(sg)})")
 
-    ax.axhline(-np.log10(q_thresh), color=COL_AMBER, ls="--", lw=0.85, zorder=1)
+    threshold_objs = [ax.axhline(-np.log10(q_thresh), color=COL_AMBER, ls="--", lw=0.85, zorder=1)]
     if eff_col == "cliffs_delta":
-        ax.axvline(0.0, color=RULE_HAIRLINE, ls=":", lw=0.75, zorder=0)
+        threshold_objs.append(ax.axvline(0.0, color=RULE_HAIRLINE, ls=":", lw=0.75, zorder=0))
 
     to_lbl = df.assign(_absx=df["x"].abs()).sort_values(["y", "_absx"], ascending=[False, False]).head(top_labels)
     y_max = max(1.6, float(df["y"].max()))
     y_min = float(df["y"].min())
-    ax.set_ylim(max(0.0, y_min - 0.35), y_max * 1.18)
+    ax.set_ylim(max(0.0, y_min - 0.35), y_max * 1.22)
 
     # Check if top labels are tightly clustered vertically (e.g., BH step-up ties)
     y_vals = to_lbl["y"].to_numpy()
@@ -185,11 +191,20 @@ def plot_volcano(
                 va="center",
                 fontsize=fonts["tick_pt"] - 0.7,
                 color=INK_PRIMARY,
+                bbox={"boxstyle": "round,pad=0.10", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
                 arrowprops=dict(arrowstyle="-", color=INK_MUTED, lw=0.45, alpha=0.75, shrinkA=2, shrinkB=2),
             )
     else:
         texts = [
-            ax.text(float(r.x), float(r.y), r.display, fontsize=fonts["tick_pt"] - 0.5, color=INK_PRIMARY)
+            ax.text(
+                float(r.x),
+                float(r.y),
+                r.display,
+                fontsize=fonts["tick_pt"] - 0.6,
+                color=INK_PRIMARY,
+                bbox={"boxstyle": "round,pad=0.10", "fc": BG_WHITE, "ec": "none", "alpha": 0.82},
+                zorder=5,
+            )
             for r in to_lbl.itertuples()
         ]
         try:
@@ -198,9 +213,15 @@ def plot_volcano(
             if texts:
                 adjust_text(
                     texts,
+                    x=df["x"].to_numpy(dtype=float),
+                    y=df["y"].to_numpy(dtype=float),
+                    objects=threshold_objs,
                     ax=ax,
-                    expand=(1.25, 1.45),
-                    force_text=(0.5, 0.9),
+                    expand=(1.30, 1.50),
+                    force_text=(0.70, 0.95),
+                    force_static=(0.50, 0.75),
+                    ensure_inside_axes=True,
+                    iter_lim=250,
                     arrowprops=dict(arrowstyle="-", color=INK_MUTED, lw=0.5),
                 )
         except ImportError:

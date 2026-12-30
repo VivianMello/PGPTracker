@@ -547,7 +547,7 @@ def test_cli_fetch_dry_run_default_and_no_secret_leak(tmp_path, capsys):
 @patch("pgptracker.cli.interactive.fetch_command", return_value=0)
 def test_interactive_option_13_dispatches_fetch(mock_fetch, tmp_path):
     inputs = [
-        "13",              # select fetch
+        "14",              # select fetch
         "1",               # bioproject mode
         "PRJNA123456",     # accession
         "n",               # download=False (dry-run)

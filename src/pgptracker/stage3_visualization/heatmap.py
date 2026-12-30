@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import pathlib
+import textwrap
 from typing import List, Sequence, Tuple
 
 import matplotlib.colors as mcolors
@@ -17,8 +18,8 @@ from scipy.cluster.hierarchy import leaves_list, linkage
 
 from pgptracker.stage3_visualization.labels import (
     LV2_META,
-    clean_habitat_label,
     format_pgpt_name,
+    format_unique_group_labels,
     get_lv2_category,
     load_plabase_lv3_to_lv2,
 )
@@ -30,8 +31,10 @@ from pgptracker.stage3_visualization.tokens import (
     INK_MUTED,
     INK_PRIMARY,
     INK_SECONDARY,
+    JOURNAL_PRESETS,
     RULE_HAIRLINE,
     assign_group_style,
+    compute_legend_ncols,
     journal_figsize,
     preset_fonts,
     save_figure,
@@ -129,9 +132,6 @@ def build_heatmap_clr_centered(
     bar_xmax = max(2.0, float(math.ceil(nlq_max)))
     q05 = -math.log10(0.05)
 
-    w_in, h_in = journal_figsize(journal, aspect=0.80)
-    fig = plt.figure(figsize=(w_in, h_in), facecolor=BG_WHITE)
-
     row_heights = [len(g) for _, g in row_groups]
     col_widths = [len(ss) for _, ss in col_groups]
 
@@ -139,20 +139,14 @@ def build_heatmap_clr_centered(
     strip_w = 0.014
     strip_gap = 0.007
     matrix_left = left_margin + strip_w + strip_gap
-    matrix_total_w = 0.525
+    matrix_total_w = 0.505
     col_gap = 0.007
     avail_w = matrix_total_w - col_gap * max(0, len(col_groups) - 1)
     total_cols = sum(col_widths)
 
-    bar_gap = 0.018
+    bar_gap = 0.032
     bar_left = matrix_left + matrix_total_w + bar_gap
     bar_w = 0.155
-
-    top_y = 0.755
-    bottom_y = 0.235
-    row_gap = 0.010
-    avail_h = (top_y - bottom_y) - row_gap * max(0, len(row_groups) - 1)
-    total_rows = sum(row_heights)
 
     col_xspans: List[Tuple[float, float]] = []
     cur_x = matrix_left
@@ -161,6 +155,48 @@ def build_heatmap_clr_centered(
         col_xspans.append((cur_x, w))
         cur_x += w + col_gap
 
+    # Prepare concise unique headers and compute exact rotated header height so labels
+    # never collide with title/subtitle or the right-hand -log10(q_FDR) heading.
+    header_entries: List[Tuple[str, float]] = []
+    any_rotated = any(w < 0.16 for _x0, w in col_xspans)
+    max_chars = 18 if any_rotated else 22
+    unique_labels = format_unique_group_labels([grp for grp, _s in col_groups], max_chars=max_chars)
+    for (grp, samps), (_x0, w) in zip(col_groups, col_xspans):
+        angle = 30.0 if w < 0.16 else 0.0
+        hdr = f"{unique_labels[grp]} (n={len(samps)})"
+        header_entries.append((hdr, angle))
+
+    subtitle_raw = (
+        f"Each trait row is centered at its own mean (n = {len(all_samples)}): "
+        "turquoise (+) enriched, magenta (-) depleted. Columns Ward-ordered within group."
+    )
+    subtitle_txt = textwrap.fill(subtitle_raw, width=96)
+    n_sub_lines = subtitle_txt.count("\n") + 1
+    subtitle_y = 0.928
+    subtitle_bottom_est = subtitle_y - 0.028 * n_sub_lines
+
+    header_pt = max(5.8, fonts["label_pt"] - (1.0 if len(col_groups) >= 5 else 0.3))
+    w_in, h_in = journal_figsize(journal, aspect=0.86 if any_rotated else 0.80)
+    if any_rotated:
+        max_rot_len = max((len(t) for t, ang in header_entries if ang > 0), default=0)
+        # Project rotated text width onto vertical axis in figure coordinates.
+        proj_in = (max_rot_len * header_pt * 0.56 / 72.0) * math.sin(math.radians(30.0)) + (header_pt * 1.15 / 72.0)
+        needed_hdr_frac = proj_in / h_in
+    else:
+        needed_hdr_frac = (header_pt * 1.35 / 72.0) / h_in
+
+    hab_bar_h = 0.016
+    hab_bar_gap_below = 0.010
+    hdr_gap_above_bar = 0.008
+    clearance_below_sub = 0.026
+    top_y = min(0.755, max(0.56, subtitle_bottom_est - clearance_below_sub - needed_hdr_frac - hdr_gap_above_bar - hab_bar_h - hab_bar_gap_below))
+    bottom_y = 0.225
+    row_gap = 0.010
+    avail_h = (top_y - bottom_y) - row_gap * max(0, len(row_groups) - 1)
+    total_rows = sum(row_heights)
+
+    fig = plt.figure(figsize=(w_in, h_in), facecolor=BG_WHITE)
+
     row_yspans: List[Tuple[float, float]] = []
     cur_y = top_y
     for rh in row_heights:
@@ -168,9 +204,8 @@ def build_heatmap_clr_centered(
         row_yspans.append((cur_y - h, h))
         cur_y -= h + row_gap
 
-    hab_bar_y = top_y + 0.010
-    hab_bar_h = 0.016
-    for (grp, samps), (x0, w) in zip(col_groups, col_xspans):
+    hab_bar_y = top_y + hab_bar_gap_below
+    for (grp, _samps), (x0, w), (hdr_txt, angle) in zip(col_groups, col_xspans, header_entries):
         ax_hb = fig.add_axes([x0, hab_bar_y, w, hab_bar_h])
         ax_hb.set_facecolor(grp_styles[grp]["color"])
         for sp in ax_hb.spines.values():
@@ -178,12 +213,11 @@ def build_heatmap_clr_centered(
         ax_hb.set_xticks([])
         ax_hb.set_yticks([])
 
-        angle = 30 if w < 0.16 else 0
         fig.text(
-            x0 + w * 0.5,
-            hab_bar_y + hab_bar_h + 0.008,
-            f"{clean_habitat_label(grp)} (n={len(samps)})",
-            fontsize=fonts["label_pt"],
+            x0 + (w * 0.35 if angle else w * 0.5),
+            hab_bar_y + hab_bar_h + hdr_gap_above_bar,
+            hdr_txt,
+            fontsize=header_pt,
             weight="medium",
             color=INK_PRIMARY,
             ha="left" if angle else "center",
@@ -259,20 +293,21 @@ def build_heatmap_clr_centered(
             ax_bar.set_xticks([])
             ax_bar.tick_params(axis="x", length=0)
 
+    # Align the q_FDR heading to the right edge of the bar column so it clears rotated headers.
     fig.text(
-        bar_left + bar_w * 0.42,
-        hab_bar_y + hab_bar_h + 0.008,
-        "-log10(q_FDR)\n(dashed: q=0.05)",
-        fontsize=fonts["tick_pt"] - 0.4,
+        bar_left + bar_w,
+        hab_bar_y + hab_bar_h + hdr_gap_above_bar,
+        "-log10(q_FDR)\n(dash: q=0.05)",
+        fontsize=max(5.5, fonts["tick_pt"] - 0.6),
         color=INK_SECONDARY,
-        ha="center",
+        ha="right",
         va="bottom",
-        linespacing=1.2,
+        linespacing=1.18,
     )
 
     cb_w = 0.32
     cb_x = matrix_left + (matrix_total_w - cb_w) / 2.0
-    cb_ax = fig.add_axes([cb_x, 0.145, cb_w, 0.018])
+    cb_ax = fig.add_axes([cb_x, 0.135, cb_w, 0.017])
     cb = fig.colorbar(mesh_ref, cax=cb_ax, orientation="horizontal")
     cb.outline.set_edgecolor(RULE_HAIRLINE)
     cb.outline.set_linewidth(0.6)
@@ -291,28 +326,38 @@ def build_heatmap_clr_centered(
         mpatches.Patch(facecolor=LV2_META.get(lv2, LV2_META["OTHER"])["color"], edgecolor="none", label=LV2_META.get(lv2, LV2_META["OTHER"])["label"])
         for lv2, _ in row_groups
     ]
+    leg_fs = fonts["legend_pt"] - 0.4
+    leg_ncols = compute_legend_ncols(
+        [h.get_label() for h in lv2_handles],
+        max_width_mm=JOURNAL_PRESETS[journal]["width_mm"] - 14.0,
+        font_pt=leg_fs,
+        min_cols=2,
+        max_cols=4,
+    )
     fig.legend(
         handles=lv2_handles,
         loc="lower center",
-        bbox_to_anchor=(0.50, 0.006),
-        ncol=min(4, max(2, len(lv2_handles))),
+        bbox_to_anchor=(0.50, 0.008),
+        ncol=leg_ncols,
         frameon=False,
-        fontsize=fonts["legend_pt"] - 0.4,
+        fontsize=leg_fs,
         labelcolor=INK_SECONDARY,
         handlelength=1.1,
         columnspacing=1.0,
     )
 
-    fig.text(0.025, 0.968, title_txt, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
+    fig.text(0.025, 0.968, title_txt, fontsize=fonts["title_pt"] - (0.6 if len(title_txt) > 54 else 0.0), weight="bold", color=INK_PRIMARY, ha="left", va="top")
     fig.text(
-        0.025, 0.928,
-        f"Each trait row is centered at its own mean (n = {len(all_samples)}): turquoise (+) enriched, magenta (-) depleted. Columns Ward-ordered within group.",
-        fontsize=fonts["base_pt"] - 0.2,
+        0.025, subtitle_y,
+        subtitle_txt,
+        fontsize=fonts["base_pt"] - 0.3,
         color=INK_SECONDARY,
         ha="left",
         va="top",
+        linespacing=1.22,
     )
 
     written = save_figure(fig, out_dir, stem, formats=formats, dpi=dpi)
     plt.close(fig)
     return written
+

@@ -28,11 +28,11 @@ from statsmodels.stats.multitest import multipletests
 
 from pgptracker.stage3_visualization.labels import (
     LV2_META,
-    clean_habitat_label,
     format_metadata_var,
     format_pgpt_name,
     get_lv2_category,
     load_plabase_lv3_to_lv2,
+    format_unique_group_labels,
 )
 from pgptracker.stage3_visualization.tokens import (
     BG_WHITE,
@@ -42,10 +42,12 @@ from pgptracker.stage3_visualization.tokens import (
     INK_MUTED,
     INK_PRIMARY,
     INK_SECONDARY,
+    JOURNAL_PRESETS,
     RULE_HAIRLINE,
     ZOOM_EDGE,
     ZOOM_FILL,
     assign_group_style,
+    compute_legend_ncols,
     journal_figsize,
     preset_fonts,
     save_figure,
@@ -418,6 +420,7 @@ def _plot_pca_envfit(
             )
         )
 
+    unique_labels = format_unique_group_labels(unique_groups, max_chars=24)
     for grp in unique_groups:
         mask = grps == grp
         st = g_styles[grp]
@@ -426,7 +429,7 @@ def _plot_pca_envfit(
             coords.loc[mask, "PC1"], coords.loc[mask, "PC2"],
             s=32, c=st["color"], marker=st["marker"],
             edgecolors=BG_WHITE, lw=0.45, alpha=0.88,
-            label=f"{clean_habitat_label(grp)} (n={n_g})", zorder=3,
+            label=f"{unique_labels[grp]} (n={n_g})", zorder=3,
         )
         if use_zoom and grp not in outlier_groups:
             ax_b.scatter(
@@ -438,7 +441,7 @@ def _plot_pca_envfit(
     if use_zoom:
         for grp in outlier_groups:
             ot = plot_df[plot_df["_grp"] == grp]
-            note = f"{clean_habitat_label(grp)} (n={len(ot)})"
+            note = f"{unique_labels[grp]} (n={len(ot)})"
             ax_a.text(
                 float(ot["PC1"].mean()), float(ot["PC2"].max()) + 0.35,
                 note, ha="center", va="bottom",
@@ -532,11 +535,16 @@ def _plot_pca_envfit(
     if texts:
         try:
             adjust_text(
-                texts, ax=target_ax,
+                texts,
+                x=coords["PC1"].to_numpy(dtype=float),
+                y=coords["PC2"].to_numpy(dtype=float),
+                ax=target_ax,
                 arrowprops={"arrowstyle": "-", "color": INK_MUTED, "lw": 0.45, "alpha": 0.75},
-                expand=(1.25, 1.35),
-                force_text=(0.5, 0.65),
-                force_points=(0.25, 0.35),
+                expand=(1.25, 1.40),
+                force_text=(0.60, 0.75),
+                force_static=(0.35, 0.45),
+                ensure_inside_axes=True,
+                iter_lim=200,
             )
         except Exception:
             pass
@@ -549,14 +557,23 @@ def _plot_pca_envfit(
              fontsize=max(6.2, fonts["base_pt"] - 0.6), color=INK_SECONDARY, ha="left", va="top")
 
     handles, labels_leg = ax_a.get_legend_handles_labels()
+    leg_fs = max(5.5, fonts["legend_pt"] - 0.5)
+    leg_ncols = compute_legend_ncols(
+        labels_leg,
+        max_width_mm=JOURNAL_PRESETS[journal]["width_mm"] - 14.0,
+        font_pt=leg_fs,
+        min_cols=1,
+        max_cols=5,
+    )
+    n_leg_rows = math.ceil(len(labels_leg) / leg_ncols) if labels_leg else 1
     fig.legend(
         handles, labels_leg,
         loc="lower center", bbox_to_anchor=(0.5, 0.015),
-        ncol=min(5, max(2, len(handles))), frameon=False,
-        fontsize=max(5.5, fonts["legend_pt"] - 0.5), labelcolor=INK_SECONDARY,
+        ncol=leg_ncols, frameon=False,
+        fontsize=leg_fs, labelcolor=INK_SECONDARY,
         handletextpad=0.3, columnspacing=1.0,
     )
-    fig.subplots_adjust(top=0.82, bottom=0.20, left=0.09, right=0.97)
+    fig.subplots_adjust(top=0.82, bottom=0.19 + 0.035 * max(0, n_leg_rows - 1), left=0.09, right=0.97)
     written = save_figure(fig, out_dir, stem, formats=formats, dpi=dpi)
     plt.close(fig)
     return written

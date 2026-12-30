@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import pathlib
+import textwrap
 from typing import Dict, List, Optional, Sequence
 
 import matplotlib.patches as mpatches
@@ -23,8 +24,9 @@ from pycirclize import Circos
 from pgptracker.stage3_visualization.labels import (
     LV2_META,
     clean_family_name,
-    clean_habitat_label,
+    format_group_col_label,
     format_pgpt_name,
+    format_unique_group_labels,
     get_arc_label,
     get_lv2_category,
     load_plabase_lv3_to_lv2,
@@ -36,8 +38,10 @@ from pgptracker.stage3_visualization.tokens import (
     INK_MUTED,
     INK_PRIMARY,
     INK_SECONDARY,
+    JOURNAL_PRESETS,
     RULE_HAIRLINE,
     assign_group_style,
+    compute_legend_ncols,
     journal_figsize,
     preset_fonts,
     save_figure,
@@ -179,18 +183,26 @@ def build_circular_pgpt(
         t_band = sector.add_track((r_band_in, r_band_out))
         t_band.axis(fc=color, ec=BG_WHITE, lw=0.9)
         arc_text = get_arc_label(lv2, len(sub))
+        if lv2 == "PHYTOHORMONE|PLANT_SIGNAL_PRODUCTION":
+            arc_text = "Phyto." if len(sub) <= 3 else ("Phyto. & Sig." if len(sub) <= 6 else "Phyto. & Signals")
+        elif lv2 == "COMPETITIVE_EXCLUSION|CE" and 2 <= len(sub) <= 4:
+            arc_text = "Comp. Excl."
+        elif lv2 == "COLONIZING_PLANT_SYSTEM" and 2 <= len(sub) <= 3:
+            arc_text = "Colon."
+        elif lv2 == "BIO-FERTILIZATION" and 2 <= len(sub) <= 3:
+            arc_text = "Bio-fert."
         t_band.text(
             arc_text,
             x=sector.center,
             r=(r_band_in + r_band_out) / 2.0,
             color=BG_WHITE,
-            size=max(5.5, fonts["tick_pt"] - (0.3 if len(sub) >= 2 else 1.1)),
+            size=max(5.2, fonts["tick_pt"] - (0.6 if len(sub) >= 2 else 1.2)),
             weight="bold",
             orientation="horizontal",
             adjust_rotation=True,
         )
 
-        lbl_size = max(5.6, fonts["label_pt"] + 0.4) if is_compact else max(5.2, fonts["tick_pt"] - 1.1)
+        lbl_size = max(5.6, fonts["label_pt"] + 0.1) if is_compact else max(5.1, fonts["tick_pt"] - 1.2)
         for xi, row in zip(xs, sub.itertuples()):
             _draw_radial_label(sector, float(xi), row.display, r=r_label, size=lbl_size, color=INK_PRIMARY)
 
@@ -227,7 +239,7 @@ def build_circular_pgpt(
                     text_kws={"color": INK_SECONDARY},
                 )
 
-        # Inner track: dominant habitat dot+shape OR -log10(q_FDR) lollipops
+        # Inner track: dominant group dot+shape OR -log10(q_FDR) lollipops
         if show_dominant_habitat and dom_map:
             t_dom = sector.add_track(r_inner)
             t_dom.axis(fc=BG_WHITE, ec=RULE_HAIRLINE, lw=0.5)
@@ -290,11 +302,29 @@ def build_circular_pgpt(
                     text_kws={"color": INK_SECONDARY},
                 )
 
-    w_in, h_in = journal_figsize(journal, aspect=1.15)
+    has_dom_legend = bool(show_dominant_habitat and dom_map)
+    hab_label_map = format_unique_group_labels(groups, max_chars=24) if has_dom_legend else {}
+    hab_labels = [hab_label_map[g] for g in groups] if has_dom_legend else []
+    leg_ncols = compute_legend_ncols(
+        hab_labels,
+        max_width_mm=JOURNAL_PRESETS[journal]["width_mm"] - 14.0,
+        font_pt=fonts["legend_pt"],
+        min_cols=2,
+        max_cols=5,
+    ) if hab_labels else 1
+    n_leg_rows = math.ceil(len(hab_labels) / leg_ncols) if hab_labels else 0
+
+    aspect = 1.24 if has_dom_legend else 1.15
+    if has_dom_legend and n_leg_rows >= 2:
+        aspect += 0.045 * (n_leg_rows - 1)
+    w_in, h_in = journal_figsize(journal, aspect=aspect)
     fig = circos.plotfig(figsize=(w_in, h_in))
-    fig.subplots_adjust(top=0.80, bottom=0.15, left=0.04, right=0.96)
+    fig.set_layout_engine(None)
+
+    bottom_margin = (0.20 + 0.032 * max(0, n_leg_rows - 1)) if has_dom_legend else 0.16
+    fig.subplots_adjust(top=0.80, bottom=bottom_margin, left=0.04, right=0.96)
     ax = fig.axes[0]
-    ax.set_ylim(0, 134)
+    ax.set_ylim(0, 144 if has_dom_legend else 136)
 
     ns_txt = f" (n = {n_samples})" if n_samples is not None else ""
     sig_line = f"{n_sig}/{len(df)} q_FDR < 0.05" if n_sig < len(df) else "All q_FDR < 0.05"
@@ -305,10 +335,11 @@ def build_circular_pgpt(
     )
 
     eff_lbl = "epsilon²" if eff_col == "epsilon_sq" else "|Cliff's delta|" if eff_col == "cliffs_delta" else None
+    grp_label = format_group_col_label(group_col, default="group")
     if title is None:
         title = (
-            f"Top {len(df)} differentiated PGPTs and dominant groups"
-            if (show_dominant_habitat and top_n is not None)
+            f"Top {len(df)} differentiated PGPTs and dominant {grp_label.lower()}"
+            if (has_dom_legend and top_n is not None)
             else f"Top {len(df)} differentiated PGPTs by PLaBAse category"
             if top_n is not None
             else f"All {len(df)} PGPTs by PLaBAse Lv2 category"
@@ -319,23 +350,24 @@ def build_circular_pgpt(
         subtitle = f"No effect-size column; showing significance only (-log10 q_FDR: {nlq_min:.2f} to {nlq_max:.2f})"
     if n_sig == 0:
         subtitle += " [0 passed FDR q < 0.05]"
+    subtitle = textwrap.fill(subtitle, width=90)
 
-    fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.944, subtitle, fontsize=fonts["base_pt"], color=INK_SECONDARY, ha="left", va="top")
+    fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"] - (0.6 if len(title) > 52 else 0.0), weight="bold", color=INK_PRIMARY, ha="left", va="top")
+    fig.text(0.03, 0.942, subtitle, fontsize=fonts["base_pt"] - 0.2, color=INK_SECONDARY, ha="left", va="top", linespacing=1.2)
 
-    if show_dominant_habitat and dom_map:
+    if has_dom_legend:
         hab_handles = [
             plt.Line2D(
                 [0], [0],
                 marker=group_styles[g]["marker"],
                 linestyle="None",
-                markersize=6.8,
+                markersize=6.6,
                 markerfacecolor=group_styles[g]["color"],
                 markeredgecolor=BG_WHITE,
                 markeredgewidth=0.6,
-                label=clean_habitat_label(g),
+                label=lbl,
             )
-            for g in groups
+            for g, lbl in zip(groups, hab_labels)
         ]
         bar_handles = []
         if has_eff and eff_lbl:
@@ -346,13 +378,13 @@ def build_circular_pgpt(
             plt.Line2D([0], [0], linestyle="None", marker="", label="Inner values: -log10(q_FDR)")
         )
         fig.legend(
-            handles=hab_handles, loc="lower center", bbox_to_anchor=(0.5, 0.048),
-            ncol=min(5, max(2, len(hab_handles))), frameon=False, fontsize=fonts["legend_pt"],
-            title="Dominant group (highest mean CLR)", title_fontsize=fonts["legend_pt"],
+            handles=hab_handles, loc="lower center", bbox_to_anchor=(0.5, 0.044),
+            ncol=leg_ncols, frameon=False, fontsize=fonts["legend_pt"],
+            title=f"Dominant {grp_label.lower()} (highest mean CLR)", title_fontsize=fonts["legend_pt"],
             handletextpad=0.35, columnspacing=1.0,
         )
         fig.legend(
-            handles=bar_handles, loc="lower center", bbox_to_anchor=(0.5, 0.012),
+            handles=bar_handles, loc="lower center", bbox_to_anchor=(0.5, 0.008),
             ncol=max(1, len(bar_handles)), frameon=False, fontsize=fonts["legend_pt"] - 0.3,
             labelcolor=INK_SECONDARY, columnspacing=1.4,
         )
@@ -480,22 +512,32 @@ def build_chord_family_pgpt(
             weight="bold" if not is_fam else "normal",
         )
 
-    w_in, h_in = journal_figsize(journal, aspect=1.12)
+    ns_txt = f" (n = {n_samples})" if n_samples is not None else ""
+    omitted_raw = f"Omitted zero top-2 arcs: {', '.join(omitted_lv2)}." if omitted_lv2 else "All categories carry top-2 links."
+    omitted_note = textwrap.fill(omitted_raw, width=86)
+    sub_body = (
+        f"Top {len(top_fams)} families (right, slate) linked to PLaBAse Lv2 categories (left); "
+        f"ribbon width encodes summed stratified abundance{ns_txt}."
+    )
+    subtitle_txt = f"{textwrap.fill(sub_body, width=86)}\n{omitted_note}"
+    n_sub_lines = subtitle_txt.count("\n") + 1
+
+    w_in, h_in = journal_figsize(journal, aspect=1.20)
     fig = circos.plotfig(figsize=(w_in, h_in))
-    fig.subplots_adjust(top=0.76, bottom=0.04, left=0.04, right=0.96)
-    fig.axes[0].set_ylim(0, 140)
+    fig.set_layout_engine(None)
+    top_margin = max(0.68, 0.75 - 0.020 * max(0, n_sub_lines - 2))
+    fig.subplots_adjust(top=top_margin, bottom=0.04, left=0.04, right=0.96)
+    fig.axes[0].set_ylim(0, 150)
 
     fig.text(0.03, 0.980, "Dominant bacterial families and top PLaBAse links", fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    ns_txt = f" (n = {n_samples})" if n_samples is not None else ""
-    omitted_note = f"Omitted zero top-2 arcs: {', '.join(omitted_lv2)}." if omitted_lv2 else "All categories carry top-2 links."
     fig.text(
         0.03, 0.942,
-        f"Top {len(top_fams)} families (right, slate) linked to PLaBAse Lv2 categories (left); ribbon width encodes\nsummed stratified abundance{ns_txt}.\n{omitted_note}",
+        subtitle_txt,
         fontsize=fonts["base_pt"] - 0.5,
         color=INK_SECONDARY,
         ha="left",
         va="top",
-        linespacing=1.32,
+        linespacing=1.26,
     )
 
     written = save_figure(fig, out_dir, stem, formats=formats, dpi=dpi)

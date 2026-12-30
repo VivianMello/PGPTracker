@@ -244,11 +244,25 @@ def merge_data(
         # Fallback: use first column
         clr_sample_col = df_clr.columns[0]
 
-    # Harmonize column names to "Sample"
+    # Harmonize column names to "Sample" without colliding with existing columns (UX-10)
     if metadata_sample_col != "Sample":
+        if "Sample" in df_metadata.columns:
+            alt_name = "Sample_meta"
+            idx = 1
+            while alt_name in df_metadata.columns:
+                idx += 1
+                alt_name = f"Sample_meta_{idx}"
+            df_metadata = df_metadata.rename({"Sample": alt_name})
         df_metadata = df_metadata.rename({metadata_sample_col: "Sample"})
 
     if clr_sample_col != "Sample":
+        if "Sample" in df_clr.columns:
+            alt_name = "Sample_orig"
+            idx = 1
+            while alt_name in df_clr.columns:
+                idx += 1
+                alt_name = f"Sample_orig_{idx}"
+            df_clr = df_clr.rename({"Sample": alt_name})
         df_clr = df_clr.rename({clr_sample_col: "Sample"})
 
     # Merge on "Sample"

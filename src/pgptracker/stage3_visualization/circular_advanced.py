@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import pathlib
+import textwrap
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.colors as mcolors
@@ -25,11 +26,11 @@ from statsmodels.stats.multitest import multipletests
 from pgptracker.stage3_visualization.circular import _draw_radial_label
 from pgptracker.stage3_visualization.labels import (
     LV2_META,
-    clean_habitat_label,
     format_pgpt_name,
     get_arc_label,
     get_lv2_category,
     load_plabase_lv3_to_lv2,
+    format_unique_group_labels,
 )
 from pgptracker.stage3_visualization.tokens import (
     BG_WHITE,
@@ -41,7 +42,9 @@ from pgptracker.stage3_visualization.tokens import (
     INK_MUTED,
     INK_PRIMARY,
     INK_SECONDARY,
+    JOURNAL_PRESETS,
     RULE_HAIRLINE,
+    compute_legend_ncols,
     journal_figsize,
     preset_fonts,
     save_figure,
@@ -78,11 +81,27 @@ def _extract_boruta_confirmed(boruta_df: Optional[pd.DataFrame]) -> set[str]:
 def _safe_arc_label(lv2_key: str, n_items: int) -> str:
     """Return arc label sized to avoid sector-edge clipping on circular multi-track/network plots."""
     if lv2_key == "PHYTOHORMONE|PLANT_SIGNAL_PRODUCTION":
-        if n_items <= 1:
+        if n_items <= 4:
             return "Phyto."
-        if n_items <= 6:
-            return "Phytohormones"
-        return "Phytohormones & Sig."
+        if n_items <= 12:
+            return "Phyto. & Sig."
+        return "Phyto. & Signals"
+    if lv2_key == "PLANT_IMMUNE_RESPONSE_STIMULATION":
+        if n_items <= 1:
+            return "Imm."
+        return "Immune"
+    if lv2_key == "BIO-REMEDIATION":
+        if n_items <= 1:
+            return "Rem."
+        if n_items <= 3:
+            return "Bio-rem."
+        return "Bio-remed."
+    if lv2_key == "COMPETITIVE_EXCLUSION|CE" and n_items <= 7:
+        return "Comp. Excl."
+    if lv2_key == "COLONIZING_PLANT_SYSTEM" and n_items <= 6:
+        return "Colon."
+    if lv2_key == "BIO-FERTILIZATION" and n_items <= 6:
+        return "Bio-fert."
     return get_arc_label(lv2_key, n_items)
 
 
@@ -301,9 +320,19 @@ def build_circular_multitrack_heatmap(
                 edgecolors=BG_WHITE, lw=0.3, zorder=3,
             )
         if s_idx == 0:
-            if q05 / nlq_axis_max >= 0.22:
-                scat_ticks = [0.0, q05, nlq_axis_max]
-                scat_labels = ["0", ".05", f"{int(nlq_axis_max)}"]
+            q_ratio = q05 / nlq_axis_max
+            if 0.24 <= q_ratio <= 0.80:
+                scat_ticks = [0.0, nlq_axis_max]
+                scat_labels = ["0", f"{int(nlq_axis_max)}"]
+                # Offset ".05" label slightly above the dashed q_FDR=0.05 line so they never collide.
+                q_nudge = min(nlq_axis_max * 0.88, q05 + 0.14 * nlq_axis_max)
+                t_scat.yticks(
+                    [q_nudge],
+                    labels=[".05"],
+                    vmin=0, vmax=nlq_axis_max, side="left", tick_length=0.0,
+                    label_size=max(4.0, fonts["tick_pt"] - 2.7), label_margin=0.6,
+                    line_kws={"color": "none", "lw": 0.0}, text_kws={"color": COL_AMBER},
+                )
             else:
                 scat_ticks = [0.0, nlq_axis_max]
                 scat_labels = ["0", f"{int(nlq_axis_max)}"]
@@ -358,15 +387,29 @@ def build_circular_multitrack_heatmap(
                     line_kws={"color": "none", "lw": 0.0}, text_kws={"color": INK_SECONDARY},
                 )
 
+    eff_lbl = "epsilon²" if eff_col == "epsilon_sq" else "|Cliff's delta|" if eff_col == "cliffs_delta" else None
+    if title is None:
+        if eff_lbl:
+            title = f"Multi-track PGPT profile: abundance, significance, and {eff_lbl}"
+        else:
+            title = "Multi-track PGPT profile: abundance and significance"
+    ring_label_map = format_unique_group_labels(groups, max_chars=26)
+    ring_desc = ", ".join(f"G{i + 1}: {ring_label_map[g]}" for i, g in enumerate(groups))
+    subtitle_raw = f"Outer rings (row-centered mean CLR, ±{vlim:.2f}): {ring_desc}"
+    subtitle = textwrap.fill(subtitle_raw, width=82)
+    n_sub_lines = subtitle.count("\n") + 1
+
     # Wider horizontal aspect ensures generous right-side room between labels and colorbar
-    w_in, h_in = journal_figsize(journal, aspect=0.95)
+    w_in, h_in = journal_figsize(journal, aspect=0.98 + 0.03 * max(0, n_sub_lines - 1))
     fig = circos.plotfig(figsize=(w_in, h_in))
-    fig.subplots_adjust(top=0.75, bottom=0.14, left=0.02, right=0.80)
+    fig.set_layout_engine(None)
+    top_margin = max(0.66, 0.76 - 0.030 * max(0, n_sub_lines - 1))
+    fig.subplots_adjust(top=top_margin, bottom=0.14, left=0.02, right=0.80)
     ax = fig.axes[0]
-    ax.set_ylim(0, 146)
+    ax.set_ylim(0, 148)
 
     # Colorbar placed well clear of rightmost radial labels
-    cax = fig.add_axes([0.925, 0.30, 0.017, 0.36])
+    cax = fig.add_axes([0.922, 0.28, 0.017, 0.34])
     norm = mcolors.TwoSlopeNorm(vmin=-vlim, vcenter=0.0, vmax=vlim)
     sm = plt.cm.ScalarMappable(cmap=CMAP_DIVERGING, norm=norm)
     sm.set_array([])
@@ -388,17 +431,8 @@ def build_circular_multitrack_heatmap(
         fontsize=max(5.6, fonts["base_pt"] - 1.2), color=INK_PRIMARY, linespacing=1.28, weight="medium",
     )
 
-    eff_lbl = "epsilon²" if eff_col == "epsilon_sq" else "|Cliff's delta|" if eff_col == "cliffs_delta" else None
-    if title is None:
-        if eff_lbl:
-            title = f"Multi-track PGPT profile: abundance, significance, and {eff_lbl}"
-        else:
-            title = "Multi-track PGPT profile: abundance and significance"
-    ring_desc = ", ".join(f"G{i + 1}: {clean_habitat_label(g)}" for i, g in enumerate(groups))
-    subtitle = f"Outer rings (row-centered mean CLR, ±{vlim:.2f}): {ring_desc}"
-
-    fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.938, subtitle, fontsize=max(6.2, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
+    fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"] - (0.6 if len(title) > 52 else 0.0), weight="bold", color=INK_PRIMARY, ha="left", va="top")
+    fig.text(0.03, 0.938, subtitle, fontsize=max(6.2, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top", linespacing=1.22)
 
     legend_handles = []
     if has_eff and eff_lbl:
@@ -434,13 +468,21 @@ def build_circular_multitrack_heatmap(
             )
         )
 
+    leg_fs = max(5.6, fonts["legend_pt"] - 0.5)
+    leg_ncols = compute_legend_ncols(
+        [h.get_label() for h in legend_handles],
+        max_width_mm=JOURNAL_PRESETS[journal]["width_mm"] - 16.0,
+        font_pt=leg_fs,
+        min_cols=1,
+        max_cols=3,
+    )
     fig.legend(
         handles=legend_handles,
         loc="lower center",
-        bbox_to_anchor=(0.45, 0.015),
-        ncol=min(3, len(legend_handles)),
+        bbox_to_anchor=(0.45, 0.014),
+        ncol=leg_ncols,
         frameon=False,
-        fontsize=max(5.6, fonts["legend_pt"] - 0.5),
+        fontsize=leg_fs,
         labelcolor=INK_SECONDARY,
         columnspacing=1.1,
     )
@@ -723,9 +765,21 @@ def build_circular_synergy_network(
             ec=BG_WHITE,
         )
 
-    w_in, h_in = journal_figsize(journal, aspect=1.16)
+    ns_txt = f" (n = {n_samples})" if n_samples is not None else ""
+    if title is None:
+        title = "Cross-category PGPT co-abundance network"
+    subtitle_raw = (
+        f"Top {len(edges_df)} Spearman CLR links (compositional correlation; |r| >= {r_thresh:.2f}, q_FDR < {q_thresh:.2f}){ns_txt}: "
+        f"{n_pos} positive, {n_neg} negative"
+    )
+    subtitle = textwrap.fill(subtitle_raw, width=88)
+    n_sub_lines = subtitle.count("\n") + 1
+
+    w_in, h_in = journal_figsize(journal, aspect=1.16 + 0.02 * max(0, n_sub_lines - 1))
     fig = circos.plotfig(figsize=(w_in, h_in))
-    fig.subplots_adjust(top=0.80, bottom=0.14, left=0.04, right=0.96)
+    fig.set_layout_engine(None)
+    top_margin = max(0.74, 0.80 - 0.025 * max(0, n_sub_lines - 1))
+    fig.subplots_adjust(top=top_margin, bottom=0.14, left=0.04, right=0.96)
     ax = fig.axes[0]
     ax.set_ylim(0, 134)
 
@@ -740,15 +794,8 @@ def build_circular_synergy_network(
             bbox={"boxstyle": "round,pad=0.45", "fc": "#F8FAFC", "ec": RULE_HAIRLINE, "lw": 0.7},
         )
 
-    ns_txt = f" (n = {n_samples})" if n_samples is not None else ""
-    if title is None:
-        title = "Cross-category PGPT co-abundance network"
-    subtitle = (
-        f"Top {len(edges_df)} Spearman CLR links (compositional correlation; |r| >= {r_thresh:.2f}, q_FDR < {q_thresh:.2f}){ns_txt}: "
-        f"{n_pos} positive, {n_neg} negative"
-    )
     fig.text(0.03, 0.980, title, fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
-    fig.text(0.03, 0.942, subtitle, fontsize=max(6.2, fonts["base_pt"] - 0.6), color=INK_SECONDARY, ha="left", va="top")
+    fig.text(0.03, 0.942, subtitle, fontsize=max(6.2, fonts["base_pt"] - 0.6), color=INK_SECONDARY, ha="left", va="top", linespacing=1.2)
 
     prev_src = "raw OTU" if (raw_otu_df is not None and not raw_otu_df.empty) else "CLR fallback"
     handles = [
@@ -759,13 +806,21 @@ def build_circular_synergy_network(
                    markerfacecolor=INK_PRIMARY, markeredgecolor=BG_WHITE,
                    label=f"Inner dots: {eff_label}"),
     ]
+    leg_fs = max(5.8, fonts["legend_pt"] - 0.4)
+    leg_ncols = compute_legend_ncols(
+        [h.get_label() for h in handles],
+        max_width_mm=JOURNAL_PRESETS[journal]["width_mm"] - 14.0,
+        font_pt=leg_fs,
+        min_cols=1,
+        max_cols=2,
+    )
     fig.legend(
         handles=handles,
         loc="lower center",
         bbox_to_anchor=(0.5, 0.015),
-        ncol=2,
+        ncol=leg_ncols,
         frameon=False,
-        fontsize=max(5.8, fonts["legend_pt"] - 0.4),
+        fontsize=leg_fs,
         labelcolor=INK_SECONDARY,
         columnspacing=1.4,
     )

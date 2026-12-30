@@ -64,7 +64,11 @@ def gui_command(args: argparse.Namespace) -> int:
     """Launch Stage 2 GUI (Streamlit)."""
     try:
         from pgptracker.gui import run_app
-        run_app(port=args.port)
+        results_dir = getattr(args, "results_dir", None)
+        if results_dir:
+            run_app(results_dir=results_dir, port=args.port)
+        else:
+            run_app(port=args.port)
         return 0
     except Exception as e:
         print(f"Failed to start GUI: {e}")
@@ -107,6 +111,8 @@ def create_parser() -> argparse.ArgumentParser:
     gui_parser = subparsers.add_parser("gui", help="Launch Data Explorer")
     gui_parser.add_argument("--port", type=int, default=8501,
                             help="Port for the Streamlit server (default: 8501)")
+    gui_parser.add_argument("--results-dir", default=None, metavar="PATH",
+                            help="Optional Stage 2 results directory to auto-load")
     gui_parser.set_defaults(func=gui_command)
 
     # Subcommands registration

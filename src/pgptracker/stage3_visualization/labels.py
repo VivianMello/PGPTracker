@@ -11,7 +11,7 @@ import importlib.resources
 import pathlib
 import re
 from functools import lru_cache
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Sequence
 
 from pgptracker.stage3_visualization.tokens import (
     COL_AMBER,
@@ -285,4 +285,169 @@ def format_metadata_var(raw: str, n: Optional[int] = None) -> str:
     if n is not None:
         return f"{label} (n={int(n)})"
     return label
+
+
+_GROUP_COL_ALIASES: Dict[str, str] = {
+    "env_feature": "Habitat",
+    "habitat": "Habitat",
+    "habitats": "Habitat",
+}
+
+_PRESERVE_TOKENS: Dict[str, str] = {
+    "ph": "pH",
+    "id": "ID",
+    "dna": "DNA",
+    "rna": "RNA",
+    "gps": "GPS",
+    "co2": "CO2",
+    "npk": "NPK",
+    "tr4": "TR4",
+}
+
+
+def sanitize_group_slug(group_col: Optional[str], default: str = "group") -> str:
+    """Return a filesystem-safe lowercase slug for a metadata grouping column."""
+    if group_col is None:
+        return default
+    raw = str(group_col).strip().lower()
+    if not raw:
+        return default
+    slug = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
+    return slug or default
+
+
+def format_group_col_label(group_col: Optional[str], default: str = "Group") -> str:
+    """Return a clean human-readable display label for a metadata grouping column."""
+    if group_col is None:
+        return default
+    raw = str(group_col).strip()
+    if not raw:
+        return default
+    alias = _GROUP_COL_ALIASES.get(raw.lower())
+    if alias:
+        return alias
+    cleaned = re.sub(r"[_\-\s]+", " ", raw).strip()
+    if not cleaned:
+        return default
+    words = cleaned.split()
+    out_words = []
+    for w in words:
+        lw = w.lower()
+        if lw in _PRESERVE_TOKENS:
+            out_words.append(_PRESERVE_TOKENS[lw])
+        elif w.islower() or (len(w) > 1 and w.isupper()):
+            out_words.append(w.capitalize())
+        else:
+            out_words.append(w)
+    return " ".join(out_words)
+
+
+def shorten_group_label(raw: str, max_chars: int = 24) -> str:
+    """Return a concise group value label truncated cleanly to max_chars without ellipses."""
+    label = clean_habitat_label(raw)
+    if len(label) <= max_chars:
+        return label
+    words = label.split()
+    if len(words) >= 2:
+        acc = ""
+        for w in words:
+            cand = f"{acc} {w}".strip() if acc else w
+            if len(cand) <= max_chars:
+                acc = cand
+            else:
+                break
+        if acc:
+            return acc
+    return label[:max_chars].rstrip()
+
+
+def wrap_group_label(raw: str, width: int = 18, max_lines: int = 2) -> str:
+    """Wrap a group label to at most max_lines lines of ~width characters."""
+    import textwrap
+
+    label = clean_habitat_label(raw)
+    if len(label) <= width:
+        return label
+    lines = textwrap.wrap(label, width=width, break_long_words=True, break_on_hyphens=True)
+    if len(lines) <= max_lines:
+        return "\n".join(lines)
+    kept = lines[:max_lines]
+    if len(kept[-1]) > width:
+        kept[-1] = kept[-1][:width].rstrip()
+    return "\n".join(kept)
+
+
+def format_unique_group_labels(groups: Sequence[str], max_chars: int = 24) -> Dict[str, str]:
+    """
+    Shorten a sequence of group names to <= max_chars while preserving uniqueness
+    when distinct groups share leading words (e.g., 'Spray on root ...' vs
+    'Spray on leaves ...', even when one string fits in max_chars and the other does not).
+    """
+    from collections import defaultdict
+
+    raw_list = [str(g) for g in groups]
+    out: Dict[str, str] = {g: shorten_group_label(g, max_chars=max_chars) for g in raw_list}
+
+    # Group by identical shortened labels OR any pair where a truncated label shares
+    # >= 2 leading tokens with another group whose shortened label differs only by suffix.
+    buckets: Dict[str, List[str]] = defaultdict(list)
+    for g in raw_list:
+        buckets[out[g]].append(g)
+
+    # Expand buckets for prefix-truncation collisions (e.g., "Isotianil spray on" vs "Isotianil spray on root")
+    merged_groups: List[List[str]] = []
+    seen: set[str] = set()
+    for g in raw_list:
+        if g in seen:
+            continue
+        lbl = out[g]
+        was_truncated = len(clean_habitat_label(g)) > max_chars
+        if len(buckets[lbl]) > 1:
+            cluster = list(buckets[lbl])
+            seen.update(cluster)
+            merged_groups.append(cluster)
+        elif was_truncated:
+            prefix_toks = clean_habitat_label(g).split()[:2]
+            if len(prefix_toks) >= 2:
+                peers = [
+                    h for h in raw_list
+                    if h not in seen
+                    and len(clean_habitat_label(h)) > max_chars
+                    and clean_habitat_label(h).split()[:2] == prefix_toks
+                ]
+                if len(peers) > 1:
+                    seen.update(peers)
+                    merged_groups.append(peers)
+
+    for members in merged_groups:
+        cleaned_tokens = [clean_habitat_label(m).split() for m in members]
+        token_sets = [set(toks) for toks in cleaned_tokens]
+        common_tokens = set.intersection(*token_sets) if token_sets else set()
+        used: set[str] = set(out[g] for g in raw_list if g not in members)
+
+        for idx, (orig, toks) in enumerate(zip(members, cleaned_tokens)):
+            diff = [t for t in toks if t not in common_tokens]
+            if diff:
+                tag = " ".join(diff)
+                prefix_raw = toks[0] if toks else ""
+                if len(prefix_raw) + len(tag) + 3 <= max_chars:
+                    cand = f"{prefix_raw} ({tag})"
+                elif len(prefix_raw) + len(diff[0]) + 3 <= max_chars:
+                    cand = f"{prefix_raw} ({diff[0]})"
+                elif len(diff[0]) + 4 > max_chars:
+                    cand = shorten_group_label(tag, max_chars=max_chars)
+                else:
+                    base_budget = max(5, max_chars - len(diff[0]) - 3)
+                    cand = f"{prefix_raw[:base_budget]} ({diff[0]})"
+            else:
+                base = out[orig]
+                suffix = f" #{idx + 1}"
+                cand = base[: max(1, max_chars - len(suffix))].rstrip() + suffix
+            if cand in used:
+                suffix = f" #{idx + 1}"
+                cand = cand[: max(1, max_chars - len(suffix))].rstrip() + suffix
+            used.add(cand)
+            out[orig] = cand
+
+    return out
 

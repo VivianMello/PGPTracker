@@ -634,3 +634,141 @@ def test_circular_no_effect_size_no_duplication(tmp_path):
     assert "No effect-size column" in svg_txt
     assert "Middle bars" not in svg_txt
 
+
+def test_dynamic_group_slug_and_labels():
+    assert labels.sanitize_group_slug("sample type") == "sample_type"
+    assert labels.sanitize_group_slug("env_feature") == "env_feature"
+    assert labels.sanitize_group_slug("Treatment") == "treatment"
+    assert labels.sanitize_group_slug("fertilizer regimen") == "fertilizer_regimen"
+    assert labels.format_group_col_label("sample type") == "Sample Type"
+    assert labels.format_group_col_label("env_feature") == "Habitat"
+    assert labels.format_group_col_label("Treatment") == "Treatment"
+    assert len(labels.shorten_group_label("Very Long Metadata Group Label Name Here", max_chars=20)) <= 20
+
+    # Shared-prefix collision guard (e.g., PRJNA949124 Isotianil root vs leaves)
+    raw = [
+        "Isotianil spray on root and Inoculation FocTR4",
+        "Isotianil spray on leaves and Inoculation FocTR4",
+        "Root application Serenade and Inoculation FocTR4",
+        "Inoculation FocTR4",
+        "water",
+    ]
+    mapped = labels.format_unique_group_labels(raw, max_chars=24)
+    assert len(set(mapped.values())) == len(raw), mapped
+    assert all(len(v) <= 24 for v in mapped.values()), mapped
+    assert "root" in mapped[raw[0]].lower()
+    assert "leaves" in mapped[raw[1]].lower()
+
+
+@_SKIP_VIZ
+def test_dynamic_stems_titles_and_html_grouping(tmp_path):
+    s2, st, *_ = _make_synthetic_stage2(tmp_path, include_numeric=True)
+    # Rename Group column to "sample type" to test whitespace sanitization
+    meta_p = s2 / "exports" / "r_phyloseq" / "sample_data.tsv"
+    mdf = pd.read_csv(meta_p, sep="\t").rename(columns={"Group": "sample type"})
+    mdf.to_csv(meta_p, sep="\t", index=False)
+
+    out = tmp_path / "out_dyn"
+    res = runner.run_stage3_visualization(
+        s2, out,
+        group_col="sample type",
+        stratified_dir=st,
+        formats=("svg", "png"),
+        dpi=100,
+        include_all=True,
+        write_html=True,
+    )
+    stems = {p.stem for p in res.written_files}
+    assert "01a_circular_top16_sample_type" in stems
+    assert "04_functional_turnover_by_sample_type" in stems
+    assert "01a_circular_top16_habitat" not in stems
+    assert "04_functional_turnover_by_habitat" not in stems
+
+    turnover_svg = (out / "04_functional_turnover_by_sample_type.svg").read_text(encoding="utf-8")
+    assert "across sample type" in turnover_svg
+    red_svg = (out / "13_functional_redundancy.svg").read_text(encoding="utf-8")
+    assert "Sample Type-driven specialists" in red_svg
+
+    html_txt = res.html_report.read_text(encoding="utf-8")
+    assert "01a_circular_top16_sample_type" in html_txt
+    assert "04_functional_turnover_by_sample_type" in html_txt
+    assert "Other Figures" not in html_txt
+
+
+@_SKIP_VIZ
+def test_five_long_group_names_width_within_210mm_and_clean_warnings(tmp_path, caplog):
+    import warnings
+
+    rng = np.random.default_rng(42)
+    long_groups = [
+        "Bulk Soil Non-Infested Control",
+        "Rhizosphere Fusarium Infected",
+        "Endosphere Healthy Banana Root",
+        "Pseudostem Lower Tissue Sample",
+        "Compost Amended Suppression Plot",
+    ]
+    samps = [f"S{i}" for i in range(25)]
+    feats = [
+        "NITROGEN_ACQUISITION",
+        "PHOSPHATE_SOLUBILIZATION",
+        "FLUORIDE_DETOXIFICATION",
+        "CE-SPORE_PRODUCTION",
+        "ROOT_COLONIZATION",
+        "PHYTOHORMONE-ETHYLENE_DEGRADATION",
+        "PHYTOHORMONE-ABSCISIC_ACID_DEGRADATION",
+        "PHYTOHORMONE-CYTOKININS_DERIVATE_PRODUCTION",
+        "PHYTOHORMONE-GIBBERELLINS_PRODUCTION",
+        "PLANT_SIGNAL-BRANCHING_INHIBITION",
+        "PLANT_SIGNAL-CARNITINE_PRODUCTION",
+        "PLANT_SIGNAL-GERMINATION_STIMULATION",
+    ]
+    clr_df = pd.DataFrame(rng.normal(size=(len(feats), len(samps))), index=feats, columns=samps)
+    da_df = pd.DataFrame({
+        "Feature": feats,
+        "p_value": np.linspace(1e-4, 0.04, len(feats)),
+        "q_value": np.linspace(1e-3, 0.045, len(feats)),
+        "epsilon_sq": np.linspace(0.75, 0.25, len(feats)),
+    })
+    meta_df = pd.DataFrame({"samp_mat_process": [long_groups[i % 5] for i in range(len(samps))]}, index=samps)
+    scores_df = pd.DataFrame({
+        "Sample": samps,
+        "PC1": rng.normal(size=len(samps)),
+        "PC2": rng.normal(size=len(samps)),
+    })
+    var_df = pd.DataFrame({"PC": ["PC1", "PC2"], "explained_variance_ratio": [0.45, 0.25]})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tokens.configure_typography("elsevier_double")
+        paths = []
+        paths += circular.build_circular_pgpt(
+            da_df, tmp_path, stem="01a_stress", clr_df=clr_df, meta_df=meta_df,
+            group_col="samp_mat_process", top_n=12, show_dominant_habitat=True, formats=("png",), dpi=150,
+        )
+        paths += heatmap.build_heatmap_clr_centered(
+            da_df, clr_df, meta_df, "samp_mat_process", tmp_path, stem="02_stress", formats=("png",), dpi=150,
+        )
+        paths += ordination.build_pca_biplot(
+            scores_df, meta_df, "samp_mat_process", tmp_path,
+            clr_df=clr_df, pca_variance_df=var_df, stem="03_stress", formats=("png",), dpi=150,
+        )
+        paths += circular_advanced.build_circular_multitrack_heatmap(
+            da_df, clr_df, meta_df, "samp_mat_process", tmp_path, stem="09_stress", formats=("png",), dpi=150,
+        )
+        paths += trees.build_circular_sample_tree_aitchison(
+            clr_df, meta_df, "samp_mat_process", tmp_path, stem="12_stress", formats=("png",), dpi=150,
+        )
+
+    for p in paths:
+        with Image.open(p) as im:
+            width_mm = im.width / 150.0 * 25.4
+        assert width_mm <= 210.0, f"{p.name} exceeded width limit: {width_mm:.1f} mm"
+
+    bad_warnings = [
+        str(w.message) for w in caught
+        if "not compatible with tight_layout" in str(w.message)
+        or "Failed to find font weight bold" in str(w.message)
+    ]
+    assert bad_warnings == [], f"Unexpected layout/font warnings: {bad_warnings}"
+
+

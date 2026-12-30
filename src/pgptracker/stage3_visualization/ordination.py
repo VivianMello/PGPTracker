@@ -18,16 +18,18 @@ from matplotlib.patches import ConnectionPatch, Ellipse
 from scipy.stats import chi2
 from sklearn.decomposition import PCA
 
-from pgptracker.stage3_visualization.labels import clean_habitat_label, format_pgpt_name
+from pgptracker.stage3_visualization.labels import format_pgpt_name, format_unique_group_labels
 from pgptracker.stage3_visualization.tokens import (
     BG_WHITE,
     INK_MUTED,
     INK_PRIMARY,
     INK_SECONDARY,
+    JOURNAL_PRESETS,
     RULE_HAIRLINE,
     ZOOM_EDGE,
     ZOOM_FILL,
     assign_group_style,
+    compute_legend_ncols,
     journal_figsize,
     preset_fonts,
     save_figure,
@@ -234,6 +236,7 @@ def build_pca_biplot(
             )
         )
 
+    unique_labels = format_unique_group_labels(groups, max_chars=24)
     for grp in groups:
         sub = plot_df[plot_df[group_col].astype(str) == grp]
         st = styles[grp]
@@ -242,7 +245,7 @@ def build_pca_biplot(
         ax_a.scatter(
             x, y, s=34, c=st["color"], marker=st["marker"],
             edgecolors=BG_WHITE, linewidths=0.45,
-            label=f"{clean_habitat_label(grp)} (n={len(sub)})", zorder=4,
+            label=f"{unique_labels[grp]} (n={len(sub)})", zorder=4,
         )
         if use_zoom and grp not in outlier_groups:
             _add_confidence_ellipse(ax_b, x, y, st["color"])
@@ -254,7 +257,7 @@ def build_pca_biplot(
     if use_zoom:
         for grp in outlier_groups:
             ot = plot_df[plot_df[group_col].astype(str) == grp]
-            note = f"{clean_habitat_label(grp)} (n = {len(ot)})" + ("\nno ellipse (n < 4)" if len(ot) < 4 else "")
+            note = f"{unique_labels[grp]} (n = {len(ot)})" + ("\nno ellipse (n < 4)" if len(ot) < 4 else "")
             ax_a.text(
                 float(ot["PC1"].mean()), float(ot["PC2"].max()) + 0.32,
                 note, ha="center", va="bottom", fontsize=fonts["label_pt"] - 0.6,
@@ -396,7 +399,19 @@ def build_pca_biplot(
         )
 
     handles, labels = ax_a.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="b", ncols=min(5, max(2, len(handles))), frameon=False, fontsize=fonts["legend_pt"], handletextpad=0.3, columnspacing=0.9)
+    leg_ncols = compute_legend_ncols(
+        labels,
+        max_width_mm=JOURNAL_PRESETS[journal]["width_mm"] - 14.0,
+        font_pt=fonts["legend_pt"],
+        min_cols=1,
+        max_cols=5,
+        handle_mm=8.5,
+        col_gap_mm=4.5,
+    )
+    fig.legend(
+        handles, labels, loc="b", ncols=leg_ncols, frameon=False,
+        fontsize=fonts["legend_pt"], handletextpad=0.3, columnspacing=0.9,
+    )
     fig.suptitle("Compositional PCA ordination of PGPT profiles (CLR)", fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", x=0.04)
 
     matplotlib.rcParams["pdf.fonttype"] = 42

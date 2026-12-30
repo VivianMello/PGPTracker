@@ -88,21 +88,51 @@ def configure_typography(journal: str = "elsevier_double") -> Tuple[str, str]:
     and enforce TrueType PDF (fonttype=42) + editable SVG text (fonttype="none"),
     explicitly overriding UltraPlot defaults.
     """
+    # Import ultraplot first so any font-cache initialization runs before addfont().
+    uplt = None
+    try:
+        import ultraplot as _uplt
+
+        uplt = _uplt
+    except ImportError:
+        pass
+
     chosen_family = "Liberation Sans"
     resolved_path = ""
     try:
         import pyfonts
 
-        loaded = []
-        for weight, italic in ((400, False), (500, False), (700, False), (400, True)):
-            fp = pyfonts.load_google_font("Inter", weight=weight, italic=italic, use_cache=True)
-            fpath = pathlib.Path(fp.get_file())
+        existing_fnames = {str(pathlib.Path(fe.fname).resolve()) for fe in fm.fontManager.ttflist if fe.fname}
+        added_any = False
+        loaded_weights: Dict[Tuple[int, bool], pathlib.Path] = {}
+        for weight, italic in ((400, False), (500, False), (700, False), (400, True), (700, True)):
+            try:
+                fp = pyfonts.load_google_font("Inter", weight=weight, italic=italic, use_cache=True)
+                fpath = pathlib.Path(fp.get_file()).resolve()
+            except Exception:
+                continue
             if fpath.exists() and fpath.stat().st_size > 10_000:
-                fm.fontManager.addfont(str(fpath))
-                loaded.append(fpath)
-        if loaded:
-            chosen_family = "Inter"
-            resolved_path = fm.findfont(fm.FontProperties(family="Inter", weight="normal"))
+                if str(fpath) not in existing_fnames:
+                    fm.fontManager.addfont(str(fpath))
+                    existing_fnames.add(str(fpath))
+                    added_any = True
+                loaded_weights[(weight, italic)] = fpath
+
+        if added_any and hasattr(fm.findfont, "cache_clear"):
+            fm.findfont.cache_clear()
+
+        if (400, False) in loaded_weights and (700, False) in loaded_weights:
+            bold_path = fm.findfont(
+                fm.FontProperties(family="Inter", weight="bold"),
+                fallback_to_default=False,
+            )
+            normal_path = fm.findfont(
+                fm.FontProperties(family="Inter", weight="normal"),
+                fallback_to_default=False,
+            )
+            if bold_path and normal_path:
+                chosen_family = "Inter"
+                resolved_path = normal_path
     except Exception:
         pass
 
@@ -136,9 +166,7 @@ def configure_typography(journal: str = "elsevier_double") -> Tuple[str, str]:
     }
     matplotlib.rcParams.update(rc_updates)
 
-    try:
-        import ultraplot as uplt
-
+    if uplt is not None:
         uplt.rc["font.sans-serif"] = chosen_family
         uplt.rc["pdf.fonttype"] = 42
         uplt.rc["ps.fonttype"] = 42
@@ -148,10 +176,41 @@ def configure_typography(journal: str = "elsevier_double") -> Tuple[str, str]:
         uplt.rc["meta.color"] = INK_SECONDARY
         uplt.rc["axes.edgecolor"] = RULE_HAIRLINE
         uplt.rc["axes.linewidth"] = 0.7
-    except ImportError:
-        pass
 
     return chosen_family, resolved_path
+
+
+def compute_legend_ncols(
+    labels: Sequence[str],
+    max_width_mm: float = 180.0,
+    font_pt: float = 7.6,
+    *,
+    min_cols: int = 1,
+    max_cols: int = 5,
+    handle_mm: float = 9.0,
+    col_gap_mm: float = 5.5,
+) -> int:
+    """Estimate the largest legend column count whose widest row fits inside max_width_mm."""
+    clean = [str(lbl) for lbl in labels if lbl is not None]
+    if not clean:
+        return max(1, min_cols)
+    mm_per_char = font_pt * 0.56 * (MM_PER_INCH / 72.0)
+    widths = [
+        max((len(line) for line in lbl.splitlines()), default=0) * mm_per_char + handle_mm
+        for lbl in clean
+    ]
+    upper = min(max_cols, len(clean))
+    lower = min(min_cols, upper)
+    for nc in range(upper, lower - 1, -1):
+        # Conservative estimate: check both column-major and row-major slicing
+        col_major_w = sum(max(widths[c::nc]) for c in range(nc) if widths[c::nc]) + col_gap_mm * max(0, nc - 1)
+        row_major_w = max(
+            sum(widths[r:r + nc]) + col_gap_mm * max(0, len(widths[r:r + nc]) - 1)
+            for r in range(0, len(widths), nc)
+        )
+        if max(col_major_w, row_major_w) <= max_width_mm:
+            return nc
+    return max(1, lower)
 
 
 def save_figure(

@@ -133,12 +133,17 @@ def render():
 
     with col2:
         if format_type_normalized == "long":
-            # For long format, let user select taxonomic/functional column
-            feature_col = st.selectbox(
-                "Stratification Column:",
-                options=feature_cols,
-                help="Select the taxonomic or functional stratification column (e.g., Taxonomy, PGPT)"
-            )
+            if len(feature_cols) > 1:
+                feature_col = st.selectbox(
+                    "Stratification Column:",
+                    options=feature_cols,
+                    help="Select the taxonomic or functional stratification column (e.g., Taxonomy, PGPT)"
+                )
+            elif len(feature_cols) == 1:
+                feature_col = feature_cols[0]
+                st.caption(f"Stratification Column: {feature_col}")
+            else:
+                feature_col = None
         elif is_stratified:
             # For wide-stratified: Let user choose to view by Taxon OR PGPT
             view_by = st.radio(
@@ -172,6 +177,23 @@ def render():
                 help="Select a feature to visualize"
             )
 
+    # For LONG mode, allow filtering to a specific value of the selected Stratification Column (UX-13)
+    long_strat_val = "All (combined)"
+    df_long_active = df_merged
+    if format_type_normalized == "long" and feature_col and feature_col in df_merged.columns:
+        strat_values = sorted(df_merged[feature_col].drop_nulls().cast(pl.String).unique().to_list())
+        if len(strat_values) > 1:
+            long_strat_val = st.selectbox(
+                f"Filter {feature_col} value:",
+                options=["All (combined)"] + strat_values,
+                key=f"long_strat_val_{feature_col}",
+                help="Filter Boxplot and Summary Table by a specific category in the selected stratification column",
+            )
+            if long_strat_val != "All (combined)":
+                df_long_active = df_merged.filter(pl.col(feature_col).cast(pl.String) == long_strat_val)
+        elif len(strat_values) == 1:
+            long_strat_val = strat_values[0]
+
     # Visualization tabs
     viz_tab1, viz_tab2, viz_tab3, viz_tab4 = st.tabs([
         "Boxplot",
@@ -183,7 +205,8 @@ def render():
     with viz_tab1:
         if format_type_normalized == "long":
             st.markdown(f"### Abundance Distribution by **{group_col}**")
-            st.caption(f"Stratified by: {feature_col}")
+            if feature_col:
+                st.caption(f"Stratified by: {feature_col} = {long_strat_val}")
 
             # For long format, use Abundance column
             # Detect abundance column name (PGPTracker uses Total_PGPT_Abundance)
@@ -194,14 +217,14 @@ def render():
                     break
 
             if abundance_col:
-                # Create boxplot with Abundance on y-axis
+                title_suffix = f" ({feature_col}: {long_strat_val})" if feature_col and long_strat_val != "All (combined)" else ""
                 fig = px.box(
-                    df_merged,
+                    df_long_active,
                     x=group_col,
                     y=abundance_col,
                     color=group_col,
                     points="all",
-                    title=f"Abundance Distribution by {group_col}"
+                    title=f"Abundance Distribution by {group_col}{title_suffix}"
                 )
             else:
                 st.error("Could not find Abundance/Count/Value column in data.")
@@ -279,7 +302,7 @@ def render():
                 'displayModeBar': True,
                 'displaylogo': False
             }
-            st.plotly_chart(fig, width='stretch', config=config)
+            st.plotly_chart(fig, width='stretch', config=config, key="main_boxplot_chart")
 
     with viz_tab2:
         st.markdown("### Scatter Plot")
@@ -299,24 +322,27 @@ def render():
             if not abundance_col:
                 st.error("Could not find abundance column.")
             else:
-                # Separate Taxon and PGPT columns
-                # Common taxonomy column names: Taxonomy, Taxon, Family, LV3, Genus, Species
-                # Common PGPT column names: PGPT, Function, Pathway, Feature
+                # Separate Taxon and PGPT columns; check PGPT/Lv* before taxonomy so
+                # 'lv3' or 'pgpt' never match as taxon_col (UX-05).
                 taxon_col = None
                 pgpt_col = None
+                pgpt_keys = ('pgpt', 'function', 'pathway', 'lv1', 'lv2', 'lv3', 'lv4', 'lv5')
+                tax_keys = ('taxonomy', 'taxon', 'family', 'genus', 'species', 'order', 'class', 'phylum', 'kingdom')
 
                 for col in feature_cols:
                     col_lower = col.lower()
-                    if any(tax in col_lower for tax in ['taxonomy', 'taxon', 'family', 'lv3', 'genus', 'species']):
-                        taxon_col = col
-                    elif any(func in col_lower for func in ['pgpt', 'function', 'pathway', 'feature']):
-                        pgpt_col = col
+                    if any(func in col_lower for func in pgpt_keys):
+                        if pgpt_col is None:
+                            pgpt_col = col
+                    elif any(tax in col_lower for tax in tax_keys):
+                        if taxon_col is None:
+                            taxon_col = col
 
                 # If we found both Taxon and PGPT columns, use separated lists
                 if taxon_col and pgpt_col:
-                    # Extract unique values for each
-                    taxon_values = sorted(df_merged[taxon_col].unique().to_list())
-                    pgpt_values = sorted(df_merged[pgpt_col].unique().to_list())
+                    # Drop nulls before sorting to prevent TypeError (UX-06)
+                    taxon_values = sorted(df_merged[taxon_col].drop_nulls().cast(pl.String).unique().to_list())
+                    pgpt_values = sorted(df_merged[pgpt_col].drop_nulls().cast(pl.String).unique().to_list())
 
                     if not taxon_values or not pgpt_values:
                         st.error("No entities found: feature columns appear to be empty.")
@@ -354,7 +380,7 @@ def render():
                     # Step A: Get abundances for selected taxon across samples
                     df_x = (
                         df_merged
-                        .filter(pl.col(taxon_col) == selected_taxon)
+                        .filter(pl.col(taxon_col).cast(pl.String) == selected_taxon)
                         .group_by("Sample")
                         .agg(agg_func.alias("Taxon_Abundance"))
                     )
@@ -362,7 +388,7 @@ def render():
                     # Step B: Get abundances for selected PGPT across samples
                     df_y = (
                         df_merged
-                        .filter(pl.col(pgpt_col) == selected_pgpt)
+                        .filter(pl.col(pgpt_col).cast(pl.String) == selected_pgpt)
                         .group_by("Sample")
                         .agg(agg_func.alias("PGPT_Abundance"))
                     )
@@ -371,8 +397,8 @@ def render():
                     df_scatter = df_x.join(df_y, on="Sample", how="inner")
 
                     # Count how many rows contributed to each aggregation
-                    n_taxon_rows = df_merged.filter(pl.col(taxon_col) == selected_taxon).height
-                    n_pgpt_rows = df_merged.filter(pl.col(pgpt_col) == selected_pgpt).height
+                    n_taxon_rows = df_merged.filter(pl.col(taxon_col).cast(pl.String) == selected_taxon).height
+                    n_pgpt_rows = df_merged.filter(pl.col(pgpt_col).cast(pl.String) == selected_pgpt).height
 
                     # Step D: Join with metadata for coloring
                     if scatter_color != "None":
@@ -399,10 +425,10 @@ def render():
                     st.warning("Could not detect separate Taxon and PGPT columns. Using generic entity selection.")
                     st.caption(f"Detected feature columns: {feature_cols}")
 
-                    # Get all unique values from all feature columns combined
+                    # Get all unique non-null values from all feature columns combined
                     all_entities = {}
                     for feat_col in feature_cols:
-                        unique_vals = df_merged[feat_col].unique().to_list()
+                        unique_vals = df_merged[feat_col].drop_nulls().cast(pl.String).unique().to_list()
                         for val in unique_vals:
                             if val not in all_entities:
                                 all_entities[val] = feat_col
@@ -614,14 +640,26 @@ def render():
                 'displayModeBar': True,
                 'displaylogo': False
             }
-            st.plotly_chart(fig_scatter, width='stretch', config=config_scatter)
+            st.plotly_chart(fig_scatter, width='stretch', config=config_scatter, key="main_scatter_chart")
 
     with viz_tab3:
         st.markdown(f"### Summary Statistics for **{feature_col}** by **{group_col}**")
 
+        def _with_cv(tbl: pl.DataFrame) -> pl.DataFrame:
+            if is_clr:
+                return tbl
+            return tbl.with_columns(
+                pl.when(pl.col("Mean") != 0)
+                .then(pl.col("Std") / pl.col("Mean") * 100)
+                .otherwise(None)
+                .alias("CV%")
+            )
+
         # Calculate summary statistics based on format
         if format_type_normalized == "long":
-            # For long format, compute stats on Abundance column
+            # For long format, compute stats on Abundance column (filtered by active stratification value)
+            if feature_col:
+                st.caption(f"Stratified by: {feature_col} = {long_strat_val}")
             abundance_col = None
             for col in df_merged.columns:
                 if col.lower() in ['abundance', 'count', 'value', 'total_pgpt_abundance']:
@@ -629,8 +667,8 @@ def render():
                     break
 
             if abundance_col:
-                summary = (
-                    df_merged
+                summary = _with_cv(
+                    df_long_active
                     .group_by(group_col)
                     .agg([
                         pl.col(abundance_col).count().alias("N"),
@@ -640,9 +678,6 @@ def render():
                         pl.col(abundance_col).median().alias("Median"),
                         pl.col(abundance_col).max().alias("Max"),
                     ])
-                    .with_columns(
-                        (pl.col("Std") / pl.col("Mean") * 100).alias("CV%")
-                    )
                     .sort(group_col)
                 )
             else:
@@ -650,7 +685,6 @@ def render():
                 summary = None
         elif is_stratified:
             # For wide-stratified format, use the aggregated abundance column from boxplot
-            # Check if aggregated plot was created
             if matching_cols:
                 # CLR data: use MEAN to preserve scale | Raw data: use SUM
                 if is_clr:
@@ -661,7 +695,7 @@ def render():
                     df_aggregated = df_merged.with_columns(
                         pl.sum_horizontal([pl.col(c) for c in matching_cols]).alias("Aggregated_Abundance")
                     )
-                summary = (
+                summary = _with_cv(
                     df_aggregated
                     .group_by(group_col)
                     .agg([
@@ -672,9 +706,6 @@ def render():
                         pl.col("Aggregated_Abundance").median().alias("Median"),
                         pl.col("Aggregated_Abundance").max().alias("Max"),
                     ])
-                    .with_columns(
-                        (pl.col("Std") / pl.col("Mean") * 100).alias("CV%")
-                    )
                     .sort(group_col)
                 )
             else:
@@ -682,7 +713,7 @@ def render():
                 summary = None
         else:
             # For regular wide format, compute stats on selected feature column
-            summary = (
+            summary = _with_cv(
                 df_merged
                 .group_by(group_col)
                 .agg([
@@ -693,11 +724,11 @@ def render():
                     pl.col(feature_col).median().alias("Median"),
                     pl.col(feature_col).max().alias("Max"),
                 ])
-                .with_columns(
-                    (pl.col("Std") / pl.col("Mean") * 100).alias("CV%")
-                )
                 .sort(group_col)
             )
+
+        if is_clr:
+            st.caption("CV% is omitted for CLR-transformed data because centered log-ratio means can be zero or negative.")
 
         # Streamlit supports Polars DataFrames directly
         if summary is not None:
@@ -713,15 +744,21 @@ def render():
 
         # Only available for wide format with numeric features
         if format_type_normalized == "wide":
-            # CRITICAL: Detect if group_col is continuous or categorical
-            unique_groups = df_merged[group_col].unique().to_list()
+            # Drop null/NaN values before counting valid groups or computing min/max (UX-06, UX-11)
+            group_series_clean = df_merged[group_col].drop_nulls()
+            is_numeric = df_merged[group_col].dtype.is_numeric()
+            if is_numeric and group_series_clean.dtype.is_float():
+                group_series_clean = group_series_clean.drop_nans()
+            unique_groups = group_series_clean.unique().sort().to_list()
             num_groups = len(unique_groups)
 
             # Check if variable is continuous (>10 unique numeric values)
-            is_numeric = df_merged[group_col].dtype.is_numeric()
             is_continuous = is_numeric and num_groups > 10
 
-            if is_continuous:
+            if num_groups == 0:
+                st.warning(f"Column '{group_col}' has no non-null values.")
+                test_options = []
+            elif is_continuous:
                 from pgptracker.stage2_analysis.statistics import fdr_correction
 
                 st.warning(f"{group_col} appears to be a continuous variable ({num_groups} unique values: {min(unique_groups):.2f} to {max(unique_groups):.2f}).")
@@ -740,21 +777,27 @@ def render():
                     with st.spinner("Computing correlations..."):
                         import scipy.stats as ss
 
-                        # Extract continuous variable values
-                        metadata_values = df_merged[group_col].to_numpy()
+                        # Safely cast Polars columns to Float64 numpy arrays with NaN for nulls (UX-06)
+                        metadata_values = (
+                            df_merged[group_col].cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy()
+                        )
 
                         # Compute correlation for each feature
                         correlation_results = []
                         for feat in feature_cols:
-                            feature_values = df_merged[feat].to_numpy()
+                            feature_values = (
+                                df_merged[feat].cast(pl.Float64, strict=False).fill_null(np.nan).to_numpy()
+                            )
 
                             # Remove NaN pairs
-                            mask = ~(np.isnan(metadata_values) | np.isnan(feature_values))
+                            mask = np.isfinite(metadata_values) & np.isfinite(feature_values)
                             if mask.sum() < 3:  # Need at least 3 points
                                 continue
 
                             x = metadata_values[mask]
                             y = feature_values[mask]
+                            if np.std(x) == 0.0 or np.std(y) == 0.0:
+                                continue
 
                             if "Spearman" in corr_method:
                                 corr, pval = ss.spearmanr(x, y)
@@ -763,49 +806,52 @@ def render():
 
                             correlation_results.append({
                                 "Feature": feat,
-                                "correlation": corr,
-                                "p_value": pval
+                                "correlation": float(corr),
+                                "p_value": float(pval),
                             })
 
-                        # Convert to Polars DataFrame
-                        results = pl.DataFrame(correlation_results)
+                        if not correlation_results:
+                            st.warning("No valid features with >= 3 finite paired observations and non-zero variance.")
+                        else:
+                            # Convert to Polars DataFrame
+                            results = pl.DataFrame(correlation_results)
 
-                        # Add FDR correction
-                        q_values = fdr_correction(results["p_value"], method='fdr_bh', alpha=0.05)
-                        results = results.with_columns(q_values.alias("q_value"))
+                            # Add FDR correction
+                            q_values = fdr_correction(results["p_value"], method='fdr_bh', alpha=0.05)
+                            results = results.with_columns(q_values.alias("q_value"))
 
-                        # Add significance markers
-                        results = results.with_columns([
-                            (pl.col("p_value") < 0.05).alias("p_sig"),
-                            (pl.col("q_value") < 0.05).alias("q_sig"),
-                            pl.col("correlation").abs().alias("abs_correlation")
-                        ])
+                            # Add significance markers
+                            results = results.with_columns([
+                                (pl.col("p_value") < 0.05).alias("p_sig"),
+                                (pl.col("q_value") < 0.05).alias("q_sig"),
+                                pl.col("correlation").abs().alias("abs_correlation")
+                            ])
 
-                        st.success(f"Correlation analysis completed for {results.height} features.")
+                            st.success(f"Correlation analysis completed for {results.height} features.")
 
-                        # Summary metrics
-                        col1, col2, col3 = st.columns(3)
-                        with col1:
-                            st.metric("Total Features", results.height)
-                        with col2:
-                            n_p_sig = results.filter(pl.col("p_sig")).height
-                            st.metric("p < 0.05", f"{n_p_sig} ({100*n_p_sig/results.height:.1f}%)")
-                        with col3:
-                            n_q_sig = results.filter(pl.col("q_sig")).height
-                            st.metric("q < 0.05 (FDR)", f"{n_q_sig} ({100*n_q_sig/results.height:.1f}%)")
+                            # Summary metrics
+                            col1, col2, col3 = st.columns(3)
+                            with col1:
+                                st.metric("Total Features", results.height)
+                            with col2:
+                                n_p_sig = results.filter(pl.col("p_sig")).height
+                                st.metric("p < 0.05", f"{n_p_sig} ({100*n_p_sig/results.height:.1f}%)")
+                            with col3:
+                                n_q_sig = results.filter(pl.col("q_sig")).height
+                                st.metric("q < 0.05 (FDR)", f"{n_q_sig} ({100*n_q_sig/results.height:.1f}%)")
 
-                        # Show top correlations
-                        results_sorted = results.sort("abs_correlation", descending=True)
-                        st.dataframe(results_sorted, width='stretch', height=400)
+                            # Show top correlations
+                            results_sorted = results.sort("abs_correlation", descending=True)
+                            st.dataframe(results_sorted, width='stretch', height=400)
 
-                        # Download button
-                        csv_stats = results_sorted.write_csv()
-                        st.download_button(
-                            label="Download Correlation Results (CSV)",
-                            data=csv_stats,
-                            file_name=f"correlation_{group_col}_{corr_method.split()[0]}.csv",
-                            mime="text/csv"
-                        )
+                            # Download button
+                            csv_stats = results_sorted.write_csv()
+                            st.download_button(
+                                label="Download Correlation Results (CSV)",
+                                data=csv_stats,
+                                file_name=f"correlation_{group_col}_{corr_method.split()[0]}.csv",
+                                mime="text/csv"
+                            )
 
                 # Don't show group comparison tests for continuous variables
                 test_options = []
@@ -824,6 +870,16 @@ def render():
             if test_options:
                 selected_test = st.radio("Select test:", test_options)
 
+                # Keep Mann-Whitney group selectors outside the button callback to avoid rerun trap (UX-03).
+                group_1 = None
+                group_2 = None
+                if "Mann-Whitney" in selected_test:
+                    col_mw1, col_mw2 = st.columns(2)
+                    with col_mw1:
+                        group_1 = st.selectbox("Group 1:", unique_groups, key="mw_g1")
+                    with col_mw2:
+                        group_2 = st.selectbox("Group 2:", unique_groups, index=min(1, len(unique_groups) - 1), key="mw_g2")
+
                 if st.button("Run Statistical Test", type="primary"):
                     with st.spinner("Running statistical analysis..."):
                         # Import statistical functions
@@ -837,6 +893,7 @@ def render():
                         # Metadata with group column
                         df_metadata_for_stats = df_merged.select(["Sample", group_col])
 
+                        results = None
                         if "Kruskal-Wallis" in selected_test:
                             # Run Kruskal-Wallis
                             results = kruskal_wallis_test(
@@ -861,13 +918,6 @@ def render():
                             st.success(f"Kruskal-Wallis test completed for {results.height} features.")
 
                         elif "Mann-Whitney" in selected_test:
-                            # Select 2 groups to compare
-                            col1, col2 = st.columns(2)
-                            with col1:
-                                group_1 = st.selectbox("Group 1:", unique_groups, key="mw_g1")
-                            with col2:
-                                group_2 = st.selectbox("Group 2:", unique_groups, index=min(1, len(unique_groups)-1), key="mw_g2")
-
                             if group_1 != group_2:
                                 results = mann_whitney_u_test(
                                     df_wide_N_D=df_wide_N_D,
@@ -933,67 +983,75 @@ def render():
     with st.expander("Compare Features", expanded=False):
         # Let user select multiple features to compare
         if format_type_normalized == "wide":
-            # For wide format, select multiple feature columns
-            num_features = st.slider(
-                "Number of features to compare:",
-                min_value=2,
-                max_value=min(6, len(feature_cols)),  # Max 6 for readability
-                value=2,
-                help="Select how many features to display side-by-side"
-            )
+            if len(feature_cols) < 2:
+                st.info("Side-by-side comparison requires at least 2 features.")
+                num_features = 0
+            elif len(feature_cols) == 2:
+                st.caption("Showing both available features side-by-side.")
+                num_features = 2
+            else:
+                max_cmp = min(6, len(feature_cols))
+                num_features = st.slider(
+                    "Number of features to compare:",
+                    min_value=2,
+                    max_value=max_cmp,
+                    value=2,
+                    help="Select how many features to display side-by-side"
+                )
 
-            selected_features = []
-            cols_selector = st.columns(num_features)
-            for i, col in enumerate(cols_selector):
-                with col:
-                    feat = st.selectbox(
-                        f"Feature {i+1}:",
-                        options=feature_cols,
-                        index=min(i, len(feature_cols)-1),
-                        key=f"compare_feat_{i}"
-                    )
-                    selected_features.append(feat)
+            if num_features >= 2:
+                selected_features = []
+                cols_selector = st.columns(num_features)
+                for i, col in enumerate(cols_selector):
+                    with col:
+                        feat = st.selectbox(
+                            f"Feature {i+1}:",
+                            options=feature_cols,
+                            index=min(i, len(feature_cols) - 1),
+                            key=f"compare_feat_{i}"
+                        )
+                        selected_features.append(feat)
 
-            # Create side-by-side boxplots
-            st.markdown(f"### Comparison by **{group_col}**")
+                # Create side-by-side boxplots
+                st.markdown(f"### Comparison by **{group_col}**")
 
-            comparison_cols = st.columns(num_features)
-            for i, (col, feat) in enumerate(zip(comparison_cols, selected_features)):
-                with col:
-                    fig_comp = px.box(
-                        df_merged,
-                        x=group_col,
-                        y=feat,
-                        color=group_col,
-                        points="all",
-                        title=f"{feat[:40]}..." if len(feat) > 40 else feat
-                    )
-                    fig_comp.update_layout(
-                        height=400,
-                        showlegend=False,
-                        template=plotly_template,
-                        margin=dict(l=20, r=20, t=40, b=20)
-                    )
-                    config_comp = {
-                        'toImageButtonOptions': {
-                            'format': 'png',
-                            'filename': f'comparison_{feat}_{group_col}',
-                            'height': 1080,
-                            'width': 720,
-                            'scale': 2
-                        },
-                        'displayModeBar': True,
-                        'displaylogo': False
-                    }
-                    st.plotly_chart(fig_comp, width='stretch', config=config_comp)
+                comparison_cols = st.columns(num_features)
+                for i, (col, feat) in enumerate(zip(comparison_cols, selected_features)):
+                    with col:
+                        fig_comp = px.box(
+                            df_merged,
+                            x=group_col,
+                            y=feat,
+                            color=group_col,
+                            points="all",
+                            title=f"{feat[:40]}..." if len(feat) > 40 else feat
+                        )
+                        fig_comp.update_layout(
+                            height=400,
+                            showlegend=False,
+                            template=plotly_template,
+                            margin=dict(l=20, r=20, t=40, b=20)
+                        )
+                        config_comp = {
+                            'toImageButtonOptions': {
+                                'format': 'png',
+                                'filename': f'comparison_{feat}_{group_col}',
+                                'height': 1080,
+                                'width': 720,
+                                'scale': 2
+                            },
+                            'displayModeBar': True,
+                            'displaylogo': False
+                        }
+                        st.plotly_chart(fig_comp, width='stretch', config=config_comp, key=f"compare_plotly_{i}")
 
-                    # Mini summary stats
-                    mini_stats = df_merged.group_by(group_col).agg([
-                        pl.col(feat).mean().alias("Mean"),
-                        pl.col(feat).std().alias("Std")
-                    ])
-                    st.caption("Summary Stats")
-                    st.dataframe(mini_stats, height=150, width='content')
+                        # Mini summary stats
+                        mini_stats = df_merged.group_by(group_col).agg([
+                            pl.col(feat).mean().alias("Mean"),
+                            pl.col(feat).std().alias("Std")
+                        ])
+                        st.caption("Summary Stats")
+                        st.dataframe(mini_stats, height=150, width='content')
 
         else:
             st.info("Side-by-side comparison requires WIDE format. In LONG format, switch features in the Boxplot tab.")
@@ -1005,35 +1063,41 @@ def render():
     # Initialize with full data
     df_filtered = df_merged
 
-    # Add filters
+    # Add filters (dispatch strictly by dtype so string columns in LONG mode use multiselect, UX-02)
     with st.expander("Filter Data"):
         filter_col = st.selectbox("Filter by column:", options=metadata_cols + feature_cols)
+        is_num_filter = df_merged[filter_col].dtype.is_numeric()
 
-        if filter_col in metadata_cols:
-            # Categorical filter (Polars native)
-            unique_values = df_merged[filter_col].unique().to_list()
+        if is_num_filter:
+            num_series = df_merged[filter_col].cast(pl.Float64, strict=False).drop_nulls().drop_nans()
+            if num_series.len() == 0:
+                st.caption(f"No numeric values available for {filter_col}.")
+            else:
+                min_val = float(num_series.min())
+                max_val = float(num_series.max())
+                if min_val == max_val:
+                    st.caption(f"Constant value for {filter_col}: {min_val}")
+                else:
+                    range_val = st.slider(
+                        f"Range for {filter_col}:",
+                        min_value=min_val,
+                        max_value=max_val,
+                        value=(min_val, max_val)
+                    )
+                    df_filtered = df_merged.filter(
+                        (pl.col(filter_col) >= range_val[0]) &
+                        (pl.col(filter_col) <= range_val[1])
+                    )
+        else:
+            unique_values = sorted(df_merged[filter_col].drop_nulls().cast(pl.String).unique().to_list())
             selected_values = st.multiselect(
                 f"Select {filter_col} values:",
                 options=unique_values,
                 default=unique_values
             )
-            df_filtered = df_merged.filter(pl.col(filter_col).is_in(selected_values))
-        else:
-            # Numeric filter (Polars native)
-            min_val = float(df_merged[filter_col].min())
-            max_val = float(df_merged[filter_col].max())
-            range_val = st.slider(
-                f"Range for {filter_col}:",
-                min_value=min_val,
-                max_value=max_val,
-                value=(min_val, max_val)
-            )
-            df_filtered = df_merged.filter(
-                (pl.col(filter_col) >= range_val[0]) &
-                (pl.col(filter_col) <= range_val[1])
-            )
+            df_filtered = df_merged.filter(pl.col(filter_col).cast(pl.String).is_in(selected_values))
 
-        st.caption(f"Showing {len(df_filtered)} / {len(df_merged)} samples")
+        st.caption(f"Showing {len(df_filtered)} / {len(df_merged)} rows")
 
     # Display table
     st.dataframe(

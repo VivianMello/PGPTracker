@@ -22,6 +22,7 @@ from pgptracker.stage3_visualization.circular_advanced import (
 from pgptracker.stage3_visualization.cvd_qa import generate_cvd_qa_sheet
 from pgptracker.stage3_visualization.gradients import build_environmental_gradients
 from pgptracker.stage3_visualization.heatmap import build_heatmap_clr_centered
+from pgptracker.stage3_visualization.labels import sanitize_group_slug
 from pgptracker.stage3_visualization.ordination import build_pca_biplot
 from pgptracker.stage3_visualization.redundancy import (
     build_functional_redundancy,
@@ -122,6 +123,7 @@ def run_stage3_visualization(
     stage2_dir = pathlib.Path(stage2_dir)
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    group_slug = sanitize_group_slug(group_col)
 
     if include_all:
         include_chord = True
@@ -174,7 +176,8 @@ def run_stage3_visualization(
             if include_redundancy:
                 redundancy_df, red_files = build_functional_redundancy(
                     strat_otu, strat_tax, out_dir,
-                    da_df=da_df, journal=journal, formats=formats, dpi=dpi,
+                    da_df=da_df, group_col=group_col,
+                    journal=journal, formats=formats, dpi=dpi,
                 )
                 result.written_files += red_files
             elif include_multitrack:
@@ -183,7 +186,7 @@ def run_stage3_visualization(
     if da_df is not None and not da_df.empty:
         result.written_files += build_circular_pgpt(
             da_df, out_dir,
-            stem="01a_circular_top16_habitat",
+            stem=f"01a_circular_top16_{group_slug}",
             clr_df=clr_df, meta_df=meta_df, group_col=group_col,
             top_n=16, show_dominant_habitat=True,
             journal=journal, formats=formats, dpi=dpi, n_samples=n_samples,
@@ -243,6 +246,7 @@ def run_stage3_visualization(
         if meta_df is not None and group_col in meta_df.columns:
             result.written_files += build_functional_turnover(
                 strat_otu, strat_tax, meta_df, group_col, out_dir,
+                stem=f"04_functional_turnover_by_{group_slug}",
                 journal=journal, formats=formats, dpi=dpi,
             )
 

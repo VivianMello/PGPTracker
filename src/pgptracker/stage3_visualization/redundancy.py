@@ -19,6 +19,7 @@ from adjustText import adjust_text
 from pgptracker.stage3_visualization.labels import (
     LV2_META,
     clean_family_name,
+    format_group_col_label,
     format_pgpt_name,
     get_lv2_category,
     load_plabase_lv3_to_lv2,
@@ -135,6 +136,7 @@ def build_functional_redundancy(
     out_dir: pathlib.Path,
     *,
     da_df: Optional[pd.DataFrame] = None,
+    group_col: Optional[str] = None,
     stem: str = "13_functional_redundancy",
     journal: str = "elsevier_double",
     formats: Sequence[str] = ("pdf", "svg", "png"),
@@ -183,13 +185,13 @@ def build_functional_redundancy(
     y_col = "Effective_Families"
     y_med = float(plot_df[y_col].median())
 
-    w_in, h_in = journal_figsize(journal, aspect=0.68)
+    w_in, h_in = journal_figsize(journal, aspect=0.70)
     fig, ax = plt.subplots(figsize=(w_in, h_in), facecolor=BG_WHITE)
     ax.set_facecolor(BG_WHITE)
 
     # Quadrant guide lines
-    ax.axvline(x_med, color=INK_MUTED, lw=1.0, ls="--", alpha=0.75, zorder=1)
-    ax.axhline(y_med, color=INK_MUTED, lw=1.0, ls="--", alpha=0.75, zorder=1)
+    vline = ax.axvline(x_med, color=INK_MUTED, lw=1.0, ls="--", alpha=0.75, zorder=1)
+    hline = ax.axhline(y_med, color=INK_MUTED, lw=1.0, ls="--", alpha=0.75, zorder=1)
 
     def _bubble_size(dom_share_arr: np.ndarray) -> np.ndarray:
         return 22.0 + 210.0 * (1.0 - np.clip(dom_share_arr, 0.0, 1.0))
@@ -209,6 +211,12 @@ def build_functional_redundancy(
             zorder=3,
         )
 
+    # Reserve headroom before label repulsion so top-right labels clear quadrant text.
+    xlim = ax.get_xlim()
+    ylim = ax.get_ylim()
+    ax.set_ylim(ylim[0], ylim[1] + 0.16 * (ylim[1] - ylim[0]))
+    ylim = ax.get_ylim()
+
     # Pick notable generalists (top Effective_Families) and specialists (lowest Effective_Families)
     half = max(2, n_labels // 2)
     top_gen = plot_df.nlargest(half, y_col)
@@ -222,8 +230,9 @@ def build_functional_redundancy(
                 row.x_val,
                 getattr(row, y_col),
                 row.Display_Name,
-                fontsize=max(5.5, fonts["tick_pt"] - 0.9),
+                fontsize=max(5.4, fonts["tick_pt"] - 1.0),
                 color=INK_PRIMARY,
+                bbox={"boxstyle": "round,pad=0.10", "fc": BG_WHITE, "ec": "none", "alpha": 0.82},
                 zorder=5,
             )
         )
@@ -231,38 +240,42 @@ def build_functional_redundancy(
         try:
             adjust_text(
                 texts,
+                x=plot_df["x_val"].to_numpy(dtype=float),
+                y=plot_df[y_col].to_numpy(dtype=float),
+                objects=[vline, hline],
                 ax=ax,
                 arrowprops={"arrowstyle": "-", "color": INK_MUTED, "lw": 0.45, "alpha": 0.75},
-                expand=(1.35, 1.45),
-                force_text=(0.55, 0.75),
-                force_points=(0.35, 0.45),
+                expand=(1.35, 1.50),
+                force_text=(0.75, 0.95),
+                force_static=(0.55, 0.80),
+                ensure_inside_axes=True,
+                iter_lim=250,
             )
         except Exception:
             pass
 
-    # Subtle honest quadrant annotations (add top headroom so top-right labels clear text)
-    xlim = ax.get_xlim()
-    ylim = ax.get_ylim()
-    ax.set_ylim(ylim[0], ylim[1] + 0.14 * (ylim[1] - ylim[0]))
-    ylim = ax.get_ylim()
+    grp_label = format_group_col_label(group_col, default="Group")
     q_fs = max(5.2, fonts["tick_pt"] - 1.3)
     ax.text(
         xlim[0] + 0.02 * (xlim[1] - xlim[0]),
         ylim[1] - 0.03 * (ylim[1] - ylim[0]),
-        "Widespread generalists\n(low habitat divergence)",
+        f"Widespread generalists\n(low {grp_label.lower()} divergence)",
         fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="left", weight="medium",
+        bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
     )
     ax.text(
         xlim[1] - 0.02 * (xlim[1] - xlim[0]),
         ylim[1] - 0.03 * (ylim[1] - ylim[0]),
         "Differentiated generalists",
         fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="right", weight="medium",
+        bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
     )
     ax.text(
         xlim[1] - 0.02 * (xlim[1] - xlim[0]),
         ylim[0] + 0.04 * (ylim[1] - ylim[0]),
-        "Habitat-driven specialists\n(low redundancy)",
+        f"{grp_label}-driven specialists\n(low redundancy)",
         fontsize=q_fs, color=COL_AMBER, va="bottom", ha="right", weight="medium",
+        bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
     )
 
     ax.set_xlabel(x_label, fontsize=fonts["label_pt"], color=INK_PRIMARY)

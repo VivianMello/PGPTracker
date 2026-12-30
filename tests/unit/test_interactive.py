@@ -123,7 +123,7 @@ def test_interactive_export_command(mock_export):
     """Test selecting export command."""
     mock_export.return_value = 0
     inputs = [
-        '2',  # Select export
+        '3',  # Select export
         '/path/to/rep_seqs.qza',  # rep_seqs
         '/path/to/feature_table.qza',  # feature_table
         ''  # default output
@@ -219,6 +219,7 @@ def test_interactive_prompt_clr_real_integration(tmp_path):
         "1",            # format: wide
         "1",            # orientation: D_N
         "Lv3",          # wide_id_col
+        "",             # clr_method: default multiplicative
     ]
     with patch("builtins.input", side_effect=wide_inputs):
         args = _prompt_clr()
@@ -245,6 +246,7 @@ def test_interactive_prompt_clr_real_integration(tmp_path):
         "2",            # format: long
         "SampleID",     # long_sample_col
         "Abun",         # long_value_col
+        "",             # clr_method: default multiplicative
     ]
     with patch("builtins.input", side_effect=long_menu_inputs):
         rc = run_interactive_mode()
@@ -257,7 +259,7 @@ def test_interactive_prompt_clr_real_integration(tmp_path):
 
 
 def test_interactive_prompt_analysis_sets_ml_defaults_and_matches_cli(tmp_path):
-    """Verify _prompt_analysis sets safe defaults for all 6 ML flags and output_dir."""
+    """Verify _prompt_analysis sets safe defaults for all ML/v1.6 flags and output_dir."""
     from pgptracker.cli.interactive import _prompt_analysis
     from pgptracker.cli.cli import create_parser
 
@@ -274,10 +276,17 @@ def test_interactive_prompt_analysis_sets_ml_defaults_and_matches_cli(tmp_path):
         "1",              # input_format -> 'wide'
         "1",              # orientation -> 'D_N'
         "",               # feature_col_name -> 'Lv3'
+        "",               # clr_method -> 'multiplicative'
         "Group",          # group_col
+        "",               # min_group_size -> 1
+        "y",              # run_stats -> True
         "y",              # run_ml -> True
         "1",              # ml_type -> 'classification'
         "",               # target_col -> default group_col
+        "y",              # generate_report -> True
+        "y",              # run_plots -> True
+        "n",              # export_mqc -> False
+        "n",              # export_r -> False
     ]
     with patch("builtins.input", side_effect=inputs):
         interactive_args = _prompt_analysis()
@@ -293,6 +302,7 @@ def test_interactive_prompt_analysis_sets_ml_defaults_and_matches_cli(tmp_path):
     assert interactive_args.output_dir == "results_stage2"
     for attr in (
         "clr_method",
+        "min_group_size",
         "ml_screen",
         "ml_min_prevalence",
         "ml_min_variance",
@@ -302,6 +312,7 @@ def test_interactive_prompt_analysis_sets_ml_defaults_and_matches_cli(tmp_path):
         "boruta_max_iter",
         "n_jobs",
         "generate_report",
+        "run_plots",
         "export_mqc",
         "export_r",
     ):
@@ -327,8 +338,15 @@ def test_interactive_option_10_dispatches_analysis_with_ml_defaults(mock_analysi
         "1",              # wide
         "1",              # D_N
         "",               # Lv3
+        "",               # clr_method -> multiplicative
         "Group",          # group_col
+        "",               # min_group_size -> 1
+        "y",              # run_stats -> True
         "n",              # run_ml -> False
+        "y",              # generate_report -> True
+        "y",              # run_plots -> True
+        "n",              # export_mqc -> False
+        "n",              # export_r -> False
     ]
     with patch("builtins.input", side_effect=inputs):
         rc = run_interactive_mode()
@@ -344,20 +362,21 @@ def test_interactive_option_10_dispatches_analysis_with_ml_defaults(mock_analysi
     assert dispatched_args.boruta_max_iter == 100
     assert dispatched_args.n_jobs == -1
     assert dispatched_args.generate_report is True
+    assert dispatched_args.run_plots is True
     assert dispatched_args.export_mqc is False
     assert dispatched_args.export_r is False
 
 
 @patch("pgptracker.cli.interactive.validate_command", return_value=0)
 def test_interactive_option_12_dispatches_validate(mock_validate, tmp_path):
-    """Verify option 12 in interactive mode dispatches validate_command."""
+    """Verify option 13 in interactive mode dispatches validate_command."""
     table_path = tmp_path / "pgpt.tsv"
     meta_path = tmp_path / "meta.tsv"
     table_path.write_text("Lv3\tS1\nP1\t10\n", encoding="utf-8")
     meta_path.write_text("#SampleID\tGroup\nS1\tA\n", encoding="utf-8")
 
     inputs = [
-        "12",             # select validate
+        "13",             # select validate
         str(table_path),  # input_table
         str(meta_path),   # metadata
         "",               # marker_nsti (skip)
