@@ -188,51 +188,32 @@ class TestExportQzaFiles:
     
     @patch('pgptracker.wrappers.qiime.export_module._run_export')
     def test_export_both_qza(self, mock_run_export, qza_inputs, temp_dir):
-        """Test exporting when both inputs are .qza."""
-        
-        # Configura o mock para retornar os caminhos finais
-        # O side_effect é chamado em ordem
+        """Test exporting when both inputs are .qza (legacy qiime2 backend)."""
         mock_run_export.side_effect = [
             temp_dir / "exports" / "dna-sequences.fna", # 1ª chamada
             temp_dir / "exports" / "feature-table.biom" # 2ª chamada
         ]
-        
-        result = export_qza_files(qza_inputs, temp_dir)
-        
-        # Verifica se _run_export foi chamado duas vezes
+        result = export_qza_files(qza_inputs, temp_dir, backend="qiime2")
         assert mock_run_export.call_count == 2
-        
-        # Verifica a primeira chamada (sequências)
-        call_args_seq = mock_run_export.call_args_list[0][1] # kwargs da 1ª chamada
+        call_args_seq = mock_run_export.call_args_list[0][1]
         assert call_args_seq['qza_path'] == qza_inputs['sequences']
         assert call_args_seq['expected_filename'] == "dna-sequences.fasta"
         assert call_args_seq['final_filename'] == "dna-sequences.fna"
-        
-        # Verifica a segunda chamada (tabela)
-        call_args_table = mock_run_export.call_args_list[1][1] # kwargs da 2ª chamada
+        call_args_table = mock_run_export.call_args_list[1][1]
         assert call_args_table['qza_path'] == qza_inputs['table']
         assert call_args_table['expected_filename'] == "feature-table.biom"
         assert call_args_table['final_filename'] == "feature-table.biom"
-        
-        # Verifica o resultado
         assert result['sequences'] == temp_dir / "exports" / "dna-sequences.fna"
         assert result['table'] == temp_dir / "exports" / "feature-table.biom"
     
     @patch('pgptracker.wrappers.qiime.export_module._copy_file')
     def test_export_both_fasta(self, mock_copy, fasta_inputs, temp_dir):
         """Test when both inputs are already .fna/.biom."""
-        
-        # Simula o _copy_file retornando o destino
         def copy_side_effect(src, dst):
             return dst
         mock_copy.side_effect = copy_side_effect
-        
         result = export_qza_files(fasta_inputs, temp_dir)
-        
-        # Verifica se _copy_file foi chamado duas vezes
         assert mock_copy.call_count == 2
-        
-        # Verifica o resultado
         assert result['sequences'] == temp_dir / "exports" / "dna-sequences.fna"
         assert result['table'] == temp_dir / "exports" / "feature-table.biom"
     
@@ -246,17 +227,11 @@ class TestExportQzaFiles:
             'seq_format': 'qza',
             'table_format': 'biom'
         }
-        
-        # Configura os mocks
         mock_export.return_value = temp_dir / "exports" / "dna-sequences.fna"
         mock_copy.return_value = temp_dir / "exports" / "feature-table.biom"
-        
-        result = export_qza_files(inputs, temp_dir)
-        
-        # Verifica as chamadas
-        mock_export.assert_called_once() # Para as sequências .qza
-        mock_copy.assert_called_once()   # Para a tabela .biom
-        
+        result = export_qza_files(inputs, temp_dir, backend="qiime2")
+        mock_export.assert_called_once()
+        mock_copy.assert_called_once()
         assert result['sequences'] == temp_dir / "exports" / "dna-sequences.fna"
         assert result['table'] == temp_dir / "exports" / "feature-table.biom"
     
@@ -264,52 +239,64 @@ class TestExportQzaFiles:
         """Test that exports/ subdirectory is created."""
         with patch('pgptracker.wrappers.qiime.export_module._copy_file') as mock_copy:
             mock_copy.return_value = temp_dir / "exports" / "file.txt"
-            
             export_qza_files(fasta_inputs, temp_dir)
-            
             exports_dir = temp_dir / "exports"
             assert exports_dir.exists()
             assert exports_dir.is_dir()
+
+    def test_native_zipfile_export(self, temp_dir):
+        """Default backend='native' extracts real .qza archives without calling qiime."""
+        import zipfile
+
+        seq_qza = temp_dir / "real_seqs.qza"
+        with zipfile.ZipFile(seq_qza, "w") as zf:
+            zf.writestr("uuid-1/metadata.yaml", "uuid: uuid-1\ntype: FeatureData[Sequence]\n")
+            zf.writestr("uuid-1/data/dna-sequences.fasta", ">ASV1\nACGTACGT\n")
+
+        tab_qza = temp_dir / "real_table.qza"
+        with zipfile.ZipFile(tab_qza, "w") as zf:
+            zf.writestr("uuid-2/metadata.yaml", "uuid: uuid-2\ntype: FeatureTable[Frequency]\n")
+            zf.writestr("uuid-2/data/feature-table.biom", "fake-biom-bytes")
+
+        with patch('pgptracker.wrappers.qiime.export_module.run_command') as mock_run:
+            result = export_qza_files(
+                {
+                    "sequences": seq_qza,
+                    "table": tab_qza,
+                    "seq_format": "qza",
+                    "table_format": "qza",
+                },
+                temp_dir,
+            )
+        assert mock_run.call_count == 0
+        assert result["sequences"].read_text() == ">ASV1\nACGTACGT\n"
+        assert result["table"].read_text() == "fake-biom-bytes"
 
 class TestExportIntegration:
     """Integration-like tests (mocked run_command but test full flow)."""
     
     @patch('pgptracker.wrappers.qiime.export_module.run_command')
     def test_full_qza_export_flow(self, mock_run, qza_inputs, temp_dir):
-        """Test complete flow of exporting .qza files."""
-        
-        # Simula o QIIME2 criando os arquivos de exportação
+        """Test complete flow of exporting .qza files (legacy qiime2 backend)."""
         def create_export_files(*args, **kwargs):
-            tool = args[0]
             cmd = args[1]
-            
-            # Encontra o --output-path no comando
             output_path_str = cmd[cmd.index("--output-path") + 1]
             output_path = Path(output_path_str)
-            
             if "exported_sequences" in str(output_path):
                 output_path.mkdir(parents=True, exist_ok=True)
                 (output_path / "dna-sequences.fasta").write_text(">ASV\nATCG\n")
             elif "exported_table" in str(output_path):
                 output_path.mkdir(parents=True, exist_ok=True)
                 (output_path / "feature-table.biom").write_text("biom")
-            
             return MagicMock(returncode=0)
         
         mock_run.side_effect = create_export_files
-        
-        result = export_qza_files(qza_inputs, temp_dir)
-        
-        # Verifica se 'run_command' foi chamado 2 vezes (1 p/ seq, 1 p/ table)
+        result = export_qza_files(qza_inputs, temp_dir, backend="qiime2")
         assert mock_run.call_count == 2
-        
-        # Verifica se os arquivos finais existem
         assert result['sequences'].exists()
         assert result['table'].exists()
         assert result['sequences'].read_text() == ">ASV\nATCG\n"
         assert result['table'].read_text() == "biom"
-        
-        # Verifica se a limpeza aconteceu (não devem sobrar subdiretórios)
         exports_dir = temp_dir / "exports"
         subdirs = [d for d in exports_dir.iterdir() if d.is_dir()]
         assert len(subdirs) == 0

@@ -67,7 +67,8 @@ def test_classify_happy_path_with_QZA(mock_run_command, mock_paths):
         seq_format='qza',                          
         classifier_qza_path=mock_paths["classifier"],
         output_dir=mock_paths["output_dir"],
-        threads=4
+        threads=4,
+        classifier_backend="qiime2",
     )
 
     # --- Assert ---
@@ -107,7 +108,8 @@ def test_classify_happy_path_with_FNA(mock_run_command, mock_paths):
         seq_format='fasta',                          # Specify 'fasta' format
         classifier_qza_path=mock_paths["classifier"],
         output_dir=mock_paths["output_dir"],
-        threads=4
+        threads=4,
+        classifier_backend="qiime2",
     )
 
     # --- Assert ---
@@ -129,7 +131,8 @@ def test_classify_fna_import_fails(mock_paths):
             seq_format='fasta',                          
             classifier_qza_path=mock_paths["classifier"],
             output_dir=mock_paths["output_dir"],
-            threads=4
+            threads=4,
+            classifier_backend="qiime2",
         )
 
 @patch('pgptracker.wrappers.qiime.classify.run_command', Mock(side_effect=CalledProcessError(1, "cmd", "classify failed")))
@@ -141,7 +144,8 @@ def test_classify_sklearn_fails_with_qza(mock_paths):
             seq_format='qza',                          
             classifier_qza_path=mock_paths["classifier"],
             output_dir=mock_paths["output_dir"],
-            threads=4
+            threads=4,
+            classifier_backend="qiime2",
         )
 
 @patch('pgptracker.wrappers.qiime.classify.run_command')
@@ -172,7 +176,8 @@ def test_export_fails_with_qza(mock_run_command, mock_paths):
             seq_format='qza',
             classifier_qza_path=mock_paths["classifier"],
             output_dir=mock_paths["output_dir"],
-            threads=4
+            threads=4,
+            classifier_backend="qiime2",
         )
     
     # Verificação extra: garantir que a etapa 1 foi chamada
@@ -199,5 +204,32 @@ def test_header_fix_fails_with_qza(mock_run_command, mock_paths):
             seq_format='qza',
             classifier_qza_path=mock_paths["classifier"],
             output_dir=mock_paths["output_dir"],
-            threads=4
+            threads=4,
+            classifier_backend="qiime2",
         )
+
+
+def test_classify_default_uses_native_backend(mock_paths):
+    """Default classifier_backend is 'native' and never invokes run_command."""
+    mock_paths["rep_seqs_fasta"].write_text(">ASV1\nACGTACGT\n", encoding="utf-8")
+
+    def fake_native(**kwargs):
+        out = kwargs["output_tsv"]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("#OTU/ASV_ID\ttaxonomy\tconfidence\nASV1\tk__Bacteria\t0.95\n", encoding="utf-8")
+        return out
+
+    with (
+        patch('pgptracker.wrappers.qiime.classify.run_command') as mock_run,
+        patch('pgptracker.taxonomy.native_nb.classify_fasta_native', side_effect=fake_native) as mock_native,
+    ):
+        result_path = classify.classify_taxonomy(
+            rep_seqs_path=mock_paths["rep_seqs_fasta"],
+            seq_format='fasta',
+            classifier_qza_path=mock_paths["classifier"],
+            output_dir=mock_paths["output_dir"],
+            threads=2,
+        )
+    assert result_path == mock_paths["final_tsv"]
+    assert mock_run.call_count == 0
+    mock_native.assert_called_once()

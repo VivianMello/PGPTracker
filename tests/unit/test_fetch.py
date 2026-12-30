@@ -624,6 +624,7 @@ def test_classifier_region_mismatch_warning_and_qza_override(tmp_path, capsys):
             threads=2,
             classifier_preset="v3-v4",
             region_hints=["16S", "V3-V4"],
+            classifier_backend="qiime2",
         )
     assert res.exists()
     classify_cmd = mock_run.call_args_list[0][0][1]
