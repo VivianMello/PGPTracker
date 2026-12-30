@@ -58,6 +58,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Port number for the Streamlit server (default: {DEFAULT_PORT})"
     )
     parser.add_argument(
+        "--results-dir",
+        default=None,
+        metavar="PATH",
+        help="Optional Stage 2 results directory to auto-load",
+    )
+    parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         help="Enable verbose logging (INFO level)"
@@ -80,7 +86,10 @@ def main(argv=None):
         print("Press Ctrl+C to stop the server")
         print("=" * 60)
 
-    run_app(port=args.port)
+    if args.results_dir:
+        run_app(results_dir=args.results_dir, port=args.port)
+    else:
+        run_app(port=args.port)
 
 
 if __name__ == "__main__":

@@ -15,8 +15,10 @@ Run with: pytest tests/unit/test_profiler.py -v
 """
 
 import contextlib
-import gc
 from io import StringIO
+import subprocess
+import sys
+import textwrap
 import time
 from unittest.mock import MagicMock, patch
 
@@ -197,42 +199,82 @@ class TestMemoryProfiler:
 
     def test_captures_real_native_numpy_and_polars_memory_peak(self):
         """
-        Real integration test (no mocks): verifies the daemon RSS sampler captures
-        transient native NumPy + Polars allocations even when freed before return,
-        and that subsequent lightweight calls do NOT inherit the previous peak.
+        Real integration test (no mocks) executed in a fresh Python subprocess so
+        glibc RSS arena reuse from earlier tests cannot mask physical RSS growth.
+        Verifies the daemon RSS sampler captures transient native NumPy + Polars
+        allocations even when freed before return, and that subsequent lightweight
+        calls do NOT inherit the previous peak.
         """
-        @profile_memory
-        def allocate_native_spike():
-            # Allocate ~48 MB in native NumPy (touch pages via ones) + Polars DataFrame
-            arr = np.ones((6_000_000,), dtype=np.float64)
-            df = pl.DataFrame({"x": arr})
-            time.sleep(0.08)  # Allow daemon sampler (10 ms) to observe the physical peak
-            n_rows = df.height
-            del df, arr
-            gc.collect()
-            time.sleep(0.03)
-            return n_rows
+        script = textwrap.dedent(
+            """
+            import gc
+            import time
+            import numpy as np
+            import polars as pl
+            from pgptracker.utils.profiling_tools.profile_config import ProfilerConfig, set_config
+            from pgptracker.utils.profiling_tools.profiler import (
+                BYTES_PER_MB,
+                MemoryProfiler,
+                profile_memory,
+            )
 
-        @profile_memory
-        def tiny_helper():
-            return 42
+            MemoryProfiler.disable()
+            MemoryProfiler.clear_profiles()
+            set_config(ProfilerConfig(enabled=True))
+            MemoryProfiler.enable(sample_interval_s=0.01)
 
-        baseline_rss_mb = MemoryProfiler._get_process_tree_rss_bytes() / BYTES_PER_MB
-        assert allocate_native_spike() == 6_000_000
-        assert tiny_helper() == 42
+            @profile_memory
+            def allocate_native_spike():
+                arr = np.ones((6_000_000,), dtype=np.float64)
+                df = pl.DataFrame({"x": arr})
+                time.sleep(0.08)
+                n_rows = df.height
+                del df, arr
+                gc.collect()
+                time.sleep(0.03)
+                return n_rows
 
-        profiles = MemoryProfiler.get_profiles()
-        assert len(profiles) == 2
+            @profile_memory
+            def tiny_helper():
+                return 42
 
-        spike_prof, tiny_prof = profiles[0], profiles[1]
-        assert spike_prof.function_name == "allocate_native_spike"
-        # Native NumPy/Polars allocation must raise physical RSS well above baseline
-        assert spike_prof.peak_mb >= baseline_rss_mb + 25.0
-        assert spike_prof.duration_seconds >= 0.08
+            try:
+                baseline_rss_mb = MemoryProfiler._get_process_tree_rss_bytes() / BYTES_PER_MB
+                assert allocate_native_spike() == 6_000_000
+                assert tiny_helper() == 42
 
-        # Scoped peak isolation: tiny_helper must reflect current RSS, not inherit spike
-        assert tiny_prof.function_name == "tiny_helper"
-        assert tiny_prof.peak_mb <= spike_prof.peak_mb
+                profiles = MemoryProfiler.get_profiles()
+                assert len(profiles) == 2, f"Expected 2 profiles, got {len(profiles)}"
+
+                spike_prof, tiny_prof = profiles[0], profiles[1]
+                assert spike_prof.function_name == "allocate_native_spike"
+                assert spike_prof.peak_mb >= baseline_rss_mb + 25.0, (
+                    f"Expected peak >= {baseline_rss_mb + 25.0:.2f} MB, got {spike_prof.peak_mb:.2f} MB "
+                    f"(baseline={baseline_rss_mb:.2f} MB)"
+                )
+                assert spike_prof.duration_seconds >= 0.08, (
+                    f"Expected duration >= 0.08s, got {spike_prof.duration_seconds}"
+                )
+                assert tiny_prof.function_name == "tiny_helper"
+                assert tiny_prof.peak_mb <= spike_prof.peak_mb, (
+                    f"tiny_helper peak ({tiny_prof.peak_mb}) exceeded spike ({spike_prof.peak_mb})"
+                )
+            finally:
+                MemoryProfiler.disable()
+                MemoryProfiler.clear_profiles()
+            """
+        )
+
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, (
+            f"Subprocess RSS peak test failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
 
     def test_nested_scopes_and_exception_cleanup(self):
         """Verifies nested @profile_memory scopes and clean scope removal on exception."""
@@ -480,3 +522,130 @@ class TestProfileReporter:
         assert warnings[0][0] == p_mem and warnings[0][1] == 'memory'
         assert warnings[1][0] == p_time and warnings[1][1] == 'duration'
         assert warnings[2][0] == p_both and warnings[2][1] == 'memory & duration'
+
+
+class TestCpuProfiling:
+    """Tests for per-call and summary CPU tracking (in-process + child subprocesses)."""
+
+    def test_in_process_and_child_subprocess_cpu_capture(self, tmp_path):
+        """Verifies real CPU time/percent capture for in-process and spawned child work."""
+        from pgptracker.utils.profiling_tools.profile_reporter import generate_text_report
+
+        @profile_memory
+        def cpu_in_process():
+            total = 0
+            for i in range(600_000):
+                total += (i * i) % 97
+            return total
+
+        @profile_memory
+        def cpu_child_subprocess():
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "s = sum((i * i) % 97 for i in range(800_000)); print(s)",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return int(proc.stdout.strip())
+
+        @profile_memory
+        def parent_with_nested_cpu():
+            a = cpu_in_process()
+            b = cpu_child_subprocess()
+            return a + b
+
+        res = parent_with_nested_cpu()
+        assert res > 0
+
+        profiles = MemoryProfiler.get_profiles()
+        by_name = {p.function_name: p for p in profiles}
+        in_p = by_name["cpu_in_process"]
+        ch_p = by_name["cpu_child_subprocess"]
+        par_p = by_name["parent_with_nested_cpu"]
+
+        assert in_p.cpu_time_s > 0.0
+        assert in_p.cpu_percent > 0.0
+        assert in_p.avg_cores_used > 0.0
+        assert ch_p.cpu_time_s > 0.0
+        assert ch_p.cpu_percent > 0.0
+        assert par_p.cpu_time_s >= in_p.cpu_time_s
+        assert par_p.cpu_time_s >= ch_p.cpu_time_s
+
+        # Summary must NOT double-count parent + children CPU time
+        summary = get_profiling_summary()
+        assert summary["total_cpu_time_s"] == pytest.approx(par_p.cpu_time_s, abs=0.02)
+        assert summary["total_cpu_time_s"] < (par_p.cpu_time_s + in_p.cpu_time_s + ch_p.cpu_time_s)
+        assert summary["avg_cpu_percent"] > 0.0
+        assert summary["avg_cores_used"] > 0.0
+
+        # Verify TSV and text reports expose new CPU columns
+        tsv_path = generate_tsv_report(tmp_path / "cpu_profile.tsv")
+        txt_path = generate_text_report(tmp_path / "cpu_profile.txt")
+
+        header_cols = tsv_path.read_text(encoding="utf-8").splitlines()[0].split("\t")
+        for col in ("cpu_user_s", "cpu_system_s", "cpu_time_s", "cpu_percent", "avg_cores_used"):
+            assert col in header_cols
+
+        txt = txt_path.read_text(encoding="utf-8")
+        assert "CPU (s)" in txt
+        assert "CPU (%)" in txt
+        assert "Avg Cores" in txt
+        assert "Total CPU time:" in txt
+
+    def test_cpu_delta_handles_preexisting_live_reaped_and_jitter(self):
+        """Unit test for _compute_cpu_delta edge cases without double-counting pre-existing workers."""
+        from pgptracker.utils.profiling_tools.profiler import _CpuSnapshot
+
+        # Worker (101, 1.0) existed before with 10.0u/2.0s and stayed alive (+0.5u/+0.1s).
+        # Worker (102, 2.0) existed before with 5.0u/1.0s and was reaped during call after +0.4u/+0.2s.
+        # Worker (103, 3.0) was spawned during call and is still alive (0.3u/0.05s).
+        # Worker (104, 4.0) was spawned AND reaped during call (0.7u/0.15s).
+        before = _CpuSnapshot(
+            self_user=1.0,
+            self_system=0.5,
+            reaped_user=20.0,
+            reaped_system=4.0,
+            live_children={
+                (101, 1.0): (10.0, 2.0),
+                (102, 2.0): (5.0, 1.0),
+            },
+        )
+        after = _CpuSnapshot(
+            self_user=1.2,
+            self_system=0.6,
+            reaped_user=20.0 + (5.0 + 0.4) + 0.7,
+            reaped_system=4.0 + (1.0 + 0.2) + 0.15,
+            live_children={
+                (101, 1.0): (10.5, 2.1),
+                (103, 3.0): (0.3, 0.05),
+            },
+        )
+        du, ds = MemoryProfiler._compute_cpu_delta(before, after)
+        # Expected user: 0.2 (self) + 0.5 (101) + 0.3 (103) + 0.4 (102) + 0.7 (104) = 2.1
+        # Expected sys:  0.1 (self) + 0.1 (101) + 0.05 (103) + 0.2 (102) + 0.15 (104) = 0.6
+        assert du == pytest.approx(2.1, abs=1e-9)
+        assert ds == pytest.approx(0.6, abs=1e-9)
+
+        # Tiny negative jitter clamps cleanly to 0.0
+        jitter_after = _CpuSnapshot(
+            self_user=0.999,
+            self_system=0.499,
+            reaped_user=19.999,
+            reaped_system=3.999,
+            live_children={(101, 1.0): (9.999, 1.999)},
+        )
+        du_j, ds_j = MemoryProfiler._compute_cpu_delta(before, jitter_after)
+        assert du_j == 0.0
+        assert ds_j == 0.0
+
+
+def test_format_duration_rounding_boundary():
+    """Duration rounding near a minute boundary carries over instead of emitting '2m 60.0s'."""
+    from pgptracker.utils.profiling_tools.profile_reporter import _format_duration
+
+    assert _format_duration(179.98) == "3m 0.0s"
+    assert _format_duration(3599.98) == "1h 0m 0.0s"

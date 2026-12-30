@@ -8,66 +8,96 @@ using QIIME2 tools export command.
 from pathlib import Path
 from typing import Dict, Any
 import shutil
-import subprocess 
 from pgptracker.utils.env_manager import run_command
+from pgptracker.utils.qza_io import extract_qza_member
 
 
-def export_qza_files(inputs: Dict[str, Any], output_dir: Path) -> Dict[str, Path]:
+def export_qza_files(
+    inputs: Dict[str, Any],
+    output_dir: Path,
+    *,
+    backend: str = "native",
+) -> Dict[str, Path]:
     """
     Exports .qza files to .fna and .biom formats if needed.
-    
+
+    Defaults to ``backend="native"`` (pure-Python ``zipfile`` extraction via
+    ``pgptracker.utils.qza_io``, zero QIIME 2 dependency). Pass
+    ``backend="qiime2"`` to invoke legacy ``qiime tools export``.
+
     If inputs are already in .fna/.biom format, copies them to export directory
     for consistent pipeline structure.
-    ...
     """
+    if backend not in ("native", "qiime2"):
+        raise ValueError(f"Unsupported export backend '{backend}'. Expected 'native' or 'qiime2'.")
+
     # Create exports subdirectory
-    exports_dir = output_dir / "exports"
+    exports_dir = Path(output_dir) / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
-    
+
     print("Exporting input files...")
-    
+
     # Export or copy sequences
     if inputs['seq_format'] == 'qza':
-        print("  -> Exporting sequences from .qza...")
-        sequences_path = _run_export(
-            qza_path=inputs['sequences'],
-            export_dir=exports_dir,
-            temp_subdir_name="exported_sequences",
-            expected_filename="dna-sequences.fasta", 
-            final_filename="dna-sequences.fna"    
-        )
+        if backend == "native":
+            print("  -> Extracting sequences from .qza (native zipfile)...")
+            sequences_path = extract_qza_member(
+                qza_path=Path(inputs['sequences']),
+                member_relpath="dna-sequences.fasta",
+                dest_path=exports_dir / "dna-sequences.fna",
+                expected_type_prefix="FeatureData[Sequence]",
+            )
+        else:
+            print("  -> Exporting sequences from .qza (legacy qiime2)...")
+            sequences_path = _run_export(
+                qza_path=inputs['sequences'],
+                export_dir=exports_dir,
+                temp_subdir_name="exported_sequences",
+                expected_filename="dna-sequences.fasta",
+                final_filename="dna-sequences.fna",
+            )
     else:
         print("  -> Copying sequences (.fna already in correct format)...")
         sequences_path = _copy_file(
             inputs['sequences'],
-            exports_dir / "dna-sequences.fna"
+            exports_dir / "dna-sequences.fna",
         )
-    
+
     # Export or copy feature table
     if inputs['table_format'] == 'qza':
-        print("  -> Exporting feature table from .qza...")
-        table_path = _run_export(
-            qza_path=inputs['table'],
-            export_dir=exports_dir,
-            temp_subdir_name="exported_table",
-            expected_filename="feature-table.biom", 
-            final_filename="feature-table.biom"    
-        )
+        if backend == "native":
+            print("  -> Extracting feature table from .qza (native zipfile)...")
+            table_path = extract_qza_member(
+                qza_path=Path(inputs['table']),
+                member_relpath="feature-table.biom",
+                dest_path=exports_dir / "feature-table.biom",
+                expected_type_prefix="FeatureTable[Frequency]",
+            )
+        else:
+            print("  -> Exporting feature table from .qza (legacy qiime2)...")
+            table_path = _run_export(
+                qza_path=inputs['table'],
+                export_dir=exports_dir,
+                temp_subdir_name="exported_table",
+                expected_filename="feature-table.biom",
+                final_filename="feature-table.biom",
+            )
     else:
         print("  -> Copying feature table (.biom already in correct format)...")
         table_path = _copy_file(
             inputs['table'],
-            exports_dir / "feature-table.biom"
+            exports_dir / "feature-table.biom",
         )
-    
+
     print("Export completed successfully")
     print(f"  Sequences: {sequences_path}")
     print(f"  Table: {table_path}")
-    
+
     return {
         'sequences': sequences_path,
-        'table': table_path
+        'table': table_path,
     }
+
 
 
 def _run_export(

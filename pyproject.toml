@@ -2,6 +2,9 @@
 requires = ["setuptools>=45", "setuptools_scm>=6.2"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools_scm]
+fallback_version = "1.6.0.dev0"
+
 [tool.pytest.ini_options]
 minversion = "6.0"
 addopts = "-ra -q"

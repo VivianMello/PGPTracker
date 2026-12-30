@@ -1,0 +1,8 @@
+# Optional Stage 3 publication visualization dependencies (`pip install "pgptracker[viz]"`)
+matplotlib>=3.10,<3.12
+ultraplot[circos]
+adjustText>=1.4.0
+pyfonts
+drawarrow
+bumplot
+pillow>=10.0

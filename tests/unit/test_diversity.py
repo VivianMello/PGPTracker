@@ -1,7 +1,6 @@
 import pytest
 import polars as pl
 import numpy as np
-import skbio
 from typing import cast, List
 from pgptracker.stage2_analysis.diversity import (
     calculate_alpha_diversity,
@@ -187,3 +186,165 @@ class TestDiversity:
                 metadata,
                 sample_id_col='SampleID',
                 formula="~NonExistentColumn")
+
+    def test_aitchison_pdist_equivalence_with_pairwise_euclidean(self):
+        """Verifies pdist/squareform Aitchison matches pairwise scipy euclidean on CLR data."""
+        from scipy.spatial.distance import euclidean
+
+        rng = np.random.default_rng(2026)
+        n_samples, n_feats = 8, 25
+        mat = rng.normal(loc=0.0, scale=2.5, size=(n_samples, n_feats))
+        mat -= mat.mean(axis=1, keepdims=True)
+        samples = [f"S{i}" for i in range(n_samples)]
+        df_clr = pl.DataFrame(
+            {"Sample": samples, **{f"F{j}": mat[:, j] for j in range(n_feats)}}
+        )
+
+        dm = calculate_beta_diversity(df_clr, "Sample", "aitchison")
+        for i in range(n_samples):
+            for j in range(n_samples):
+                expected = euclidean(mat[i], mat[j])
+                assert dm[samples[i], samples[j]] == pytest.approx(expected, abs=1e-12)
+
+    def test_permanova_r_squared_and_native_python_scalars(self):
+        """Verifies exact PERMANOVA R^2 (SS_between / SS_total) and native scalar serialization."""
+        from skbio.stats.distance import DistanceMatrix
+
+        # Known 1D Euclidean distance matrix: Group A = [0, 2], Group B = [10, 12]
+        # Group means: 1 and 11, grand mean: 6
+        # SS_within = (1^2 + 1^2) + (1^2 + 1^2) = 4
+        # SS_between = 2*(1-6)^2 + 2*(11-6)^2 = 100
+        # SS_total = 104, R^2 = 100 / 104
+        coords = np.array([0.0, 2.0, 10.0, 12.0])
+        dmat = np.abs(coords[:, None] - coords[None, :])
+        dm = DistanceMatrix(dmat, ids=["S1", "S2", "S3", "S4"])
+        meta = pl.DataFrame({
+            "Sample": ["S1", "S2", "S3", "S4"],
+            "Group": ["A", "A", "B", "B"],
+        })
+
+        res = permanova_test(dm, meta, sample_id_col="Sample", formula="~Group")
+
+        assert type(res["p_value"]) is float
+        assert type(res["test_statistic"]) is float
+        assert type(res["r_squared"]) is float
+        assert type(res["permutations"]) is int
+        assert "np.float" not in str(res)
+        assert "np.int" not in str(res)
+
+        expected_r2 = 100.0 / 104.0
+        assert res["r_squared"] == pytest.approx(expected_r2, abs=1e-12)
+        # Verify exact algebraic identity with pseudo-F: R^2 = F*(G-1) / (F*(G-1) + (N-G))
+        f_stat = res["test_statistic"]
+        assert res["r_squared"] == pytest.approx(f_stat / (f_stat + 2.0), abs=1e-12)
+
+    def test_permanova_deterministic_seed(self):
+        """Verifies permanova_test passes seed deterministically and records it."""
+        from skbio.stats.distance import DistanceMatrix
+
+        dmat = np.array([
+            [0.0, 1.0, 2.5, 3.0, 1.8, 2.2],
+            [1.0, 0.0, 2.1, 2.7, 1.5, 2.0],
+            [2.5, 2.1, 0.0, 0.9, 1.4, 1.1],
+            [3.0, 2.7, 0.9, 0.0, 1.9, 1.3],
+            [1.8, 1.5, 1.4, 1.9, 0.0, 0.8],
+            [2.2, 2.0, 1.1, 1.3, 0.8, 0.0],
+        ])
+        ids = ["S1", "S2", "S3", "S4", "S5", "S6"]
+        dm = DistanceMatrix(dmat, ids=ids)
+        meta = pl.DataFrame({"Sample": ids, "Group": ["A", "A", "B", "B", "C", "C"]})
+
+        r1 = permanova_test(dm, meta, "Sample", "~Group", seed=42)
+        r2 = permanova_test(dm, meta, "Sample", "~Group", seed=42)
+        assert r1["seed"] == 42
+        assert r1["p_value"] == r2["p_value"]
+        assert r1["test_statistic"] == r2["test_statistic"]
+
+    def test_beta_diversity_explicit_d_n_orientation(self):
+        """Regression test for BUG-ST2-001: explicit D_N orientation returns sample IDs, not feature IDs."""
+        df_dn = pl.DataFrame({
+            "Feature": ["F1", "F2", "F3"],
+            "S1": [0.5, -0.1, -0.4],
+            "S2": [-0.2, 0.3, -0.1],
+            "S3": [0.1, -0.3, 0.2],
+        })
+        dm = calculate_beta_diversity(df_dn, "Feature", "aitchison", orientation="D_N")
+        assert list(dm.ids) == ["S1", "S2", "S3"]
+        assert dm["S1", "S2"] == pytest.approx(np.sqrt(0.74))
+
+    def test_pielou_evenness_all_zero_sample_is_none(self):
+        """Regression test for BUG-ST2-002: pielou_e must return None for S=0 consistently with S=1."""
+        df_zero = pl.DataFrame({
+            "Sample": ["S_zero", "S_one", "S_two"],
+            "F1": [0, 10, 10],
+            "F2": [0, 0, 10],
+        })
+        res = calculate_alpha_diversity(df_zero, "Sample", ["pielou_e"])
+        val_map = dict(zip(res["Sample"].to_list(), res["Value"].to_list()))
+        assert val_map["S_zero"] is None
+        assert val_map["S_one"] is None
+        assert val_map["S_two"] == pytest.approx(1.0)
+
+    def test_permanova_exact_repeatability_under_ties(self):
+        """Regression test for BUG-ST2-004: deterministic single-threaded PERMANOVA has zero p-value jitter."""
+        from skbio.stats.distance import DistanceMatrix
+
+        dmat = np.array(
+            [
+                [0, 1, 2, 3, 4, 5],
+                [1, 0, 1, 2, 3, 4],
+                [2, 1, 0, 1, 2, 3],
+                [3, 2, 1, 0, 1, 2],
+                [4, 3, 2, 1, 0, 1],
+                [5, 4, 3, 2, 1, 0],
+            ],
+            dtype=np.float64,
+        )
+        ids = ["S1", "S2", "S3", "S4", "S5", "S6"]
+        dm = DistanceMatrix(dmat, ids=ids)
+        meta = pl.DataFrame({"Sample": ids, "Group": ["A", "A", "B", "B", "B", "A"]})
+
+        runs = [permanova_test(dm, meta, "Sample", "~Group", seed=42) for _ in range(5)]
+        stats = {r["test_statistic"] for r in runs}
+        pvals = {r["p_value"] for r in runs}
+        r2s = {r["r_squared"] for r in runs}
+        assert len(stats) == 1
+        assert len(pvals) == 1
+        assert len(r2s) == 1
+        assert next(iter(stats)) == pytest.approx(0.375, abs=1e-12)
+
+
+class TestAlphaDiversitySchemaRegression:
+    """Regression test for BUG-C01: n >= 100 integer observed_features must not truncate floats."""
+
+    def test_n150_preserves_float64_values(self):
+        rng = np.random.default_rng(123)
+        n_samples = 150
+        n_features = 43
+        counts = rng.integers(10, 500, size=(n_samples, n_features)).astype(np.float64)
+        sample_ids = [f"S{i:03d}" for i in range(n_samples)]
+        data = {"Sample": sample_ids}
+        for j in range(n_features):
+            data[f"F{j:02d}"] = counts[:, j]
+        df_raw = pl.DataFrame(data)
+
+        res = calculate_alpha_diversity(
+            df_raw,
+            sample_id_col="Sample",
+            metrics=["observed_features", "shannon", "pielou_e", "simpson"],
+        )
+
+        assert res.schema["Value"] == pl.Float64
+        for metric in ("shannon", "pielou_e", "simpson"):
+            vals = res.filter(pl.col("Metric") == metric).get_column("Value").to_numpy()
+            assert vals.size == n_samples
+            assert np.all(np.isfinite(vals))
+            assert np.any(np.abs(vals - np.round(vals)) > 1e-4), (
+                f"Metric '{metric}' appears truncated to integers for n={n_samples}"
+            )
+        sh_vals = res.filter(pl.col("Metric") == "shannon").get_column("Value").to_numpy()
+        assert sh_vals.min() > 4.0 and len(np.unique(np.round(sh_vals, 6))) > 10
+        pe_vals = res.filter(pl.col("Metric") == "pielou_e").get_column("Value").to_numpy()
+        assert 0.5 < pe_vals.mean() < 1.0
+        si_vals = res.filter(pl.col("Metric") == "simpson").get_column("Value").to_numpy()
+        assert 0.5 < si_vals.mean() < 1.0

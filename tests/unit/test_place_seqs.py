@@ -5,7 +5,6 @@ run by: pytest tests/unit/test_place_seqs.py -v
 """
 
 import pytest
-from pathlib import Path
 from unittest.mock import Mock, patch
 from subprocess import CalledProcessError
 from pgptracker.wrappers.picrust.place_seqs import build_phylogenetic_tree, _validate_output

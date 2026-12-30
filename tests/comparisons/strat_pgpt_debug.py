@@ -16,7 +16,6 @@ from typing import List, Optional
 import polars as pl
 
 from pgptracker.stage1_processing.strat_pgpt import (
-    TAXONOMY_COLS,
     collapse_ko_to_pgpt_by_asv,
     identify_sample_columns,
     join_and_calculate_batched,

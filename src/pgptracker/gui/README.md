@@ -45,15 +45,17 @@ pip install -r requirements.txt
 ### Via the CLI (recommended)
 
 ```bash
-pgptracker gui                 # http://localhost:8501
-pgptracker gui --port 8502     # custom port
+pgptracker gui                               # http://localhost:8501
+pgptracker gui --port 8502                   # custom port
+pgptracker gui --results-dir results_stage2  # auto-load Stage 2 directory
 ```
 
 ### From the repository root (development)
 
 ```bash
-python run_gui.py              # http://localhost:8501
+python run_gui.py                                # http://localhost:8501
 python run_gui.py --port 8502 --verbose
+python run_gui.py --results-dir results_stage2
 ```
 
 ### Directly with Streamlit (optional results directory for auto-loading)
@@ -63,6 +65,10 @@ streamlit run src/pgptracker/gui/app.py --server.port 8501 -- path/to/results_di
 ```
 
 ## Input Files
+
+When auto-loading a Stage 2 results directory, the GUI checks:
+- Feature table: `normalization/clr_wide_N_D_data.tsv`, `clr_wide_N_D.tsv`, or `normalization/clr_wide_N_D_*.tsv`
+- Metadata: `exports/r_phyloseq/sample_data.tsv` (fallback: `metadata.tsv`)
 
 ### 1. Feature table
 
@@ -79,7 +85,7 @@ S1        -0.523         1.234
 S2        0.891          -0.456
 ```
 
-### 2. Metadata (`metadata.tsv`)
+### 2. Metadata (`exports/r_phyloseq/sample_data.tsv` or `metadata.tsv`)
 
 - Must contain a sample ID column (e.g. `Sample` or `SampleID`)
 - Any grouping or continuous columns (e.g. `Treatment`, `Site`, `pH`)

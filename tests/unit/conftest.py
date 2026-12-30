@@ -1,7 +1,6 @@
 # tests/unit/conftest.py
 import pytest
 import polars as pl
-from pathlib import Path
 
 # --- Fixtures for LONG format ---
 

@@ -31,5 +31,73 @@ jobs:
           pip install pytest pytest-mock pytest-cov setuptools_scm
           pip install --no-build-isolation --no-deps -e .
 
+      - name: Run static code audit (strict)
+        run: python3 scripts/bench/code_audit_cleanup.py --check --strict
+
+      - name: Run mathematical oracle (strict)
+        run: python3 scripts/bench/audit_oracle.py --strict
+
       - name: Run unit test suite
         run: pytest tests/unit -v
+
+  stage3-viz-tests:
+    name: Run Stage 3 Viz Tests (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            requirements-viz.txt
+            setup.py
+
+      - name: Install core and optional viz dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-viz.txt
+          pip install pytest pytest-mock pytest-cov setuptools_scm
+          pip install --no-build-isolation --no-deps -e .
+
+      - name: Run Stage 3 visualization test suite
+        run: pytest tests/unit/test_stage3_viz.py -v
+
+  wheel-smoke:
+    name: Non-Editable Wheel Build & CLI Smoke Test (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and verify isolated install from /tmp
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist/
+          python -m venv /tmp/pgptracker_wheel_venv
+          /tmp/pgptracker_wheel_venv/bin/pip install --upgrade pip
+          /tmp/pgptracker_wheel_venv/bin/pip install dist/pgptracker-*.whl
+          cd /tmp
+          /tmp/pgptracker_wheel_venv/bin/pgptracker --version
+          /tmp/pgptracker_wheel_venv/bin/pgptracker --help > /dev/null
+          for sub in process setup db denoise export infer metagenome classify merge stratify unstratify_pgpt clr analysis validate fetch; do
+            /tmp/pgptracker_wheel_venv/bin/pgptracker "$sub" --help > /dev/null
+          done
+          /tmp/pgptracker_wheel_venv/bin/python -c "import importlib.resources as r; p = r.files('pgptracker') / 'environments' / 'pgptracker-phylo.yml'; assert p.is_file(), f'Missing {p}'"
+

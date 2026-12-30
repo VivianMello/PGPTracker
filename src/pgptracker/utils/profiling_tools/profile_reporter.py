@@ -16,20 +16,30 @@ from pgptracker.utils.profiling_tools.profile_config import get_config
 from pgptracker.utils.profiling_tools.profiler import (
     FunctionProfile,
     MemoryProfiler,
+    compute_non_overlapping_duration,
     get_profiling_summary,
     recommend_system_ram_gb,
 )
+
+
+_SUBPROCESS_STEP_BINARIES = {
+    "run_hmmalign_chunked": "hmmalign",
+    "run_epa_ng_and_graft": "epa-ng, gappa",
+    "run_metagenome_pipeline": "biom (optional)",
+}
 
 
 def _format_duration(seconds: float) -> str:
     """Format seconds into a human-friendly duration string (e.g. '7m 19.8s')."""
     if seconds < 60.0:
         return f"{seconds:.2f}s"
-    minutes, rem = divmod(seconds, 60.0)
-    if minutes < 60:
-        return f"{int(minutes)}m {rem:04.1f}s"
-    hours, rem_min = divmod(minutes, 60.0)
-    return f"{int(hours)}h {int(rem_min)}m {rem:04.1f}s"
+    total_tenths = round(seconds * 10)
+    total_minutes, rem_tenths = divmod(total_tenths, 600)
+    rem = rem_tenths / 10.0
+    if total_minutes < 60:
+        return f"{total_minutes}m {rem:.1f}s"
+    hours, rem_min = divmod(total_minutes, 60)
+    return f"{hours}h {rem_min}m {rem:.1f}s"
 
 
 def _safe_int_attr(obj: Any, attr: str, default: int = 0) -> int:
@@ -40,13 +50,6 @@ def _safe_int_attr(obj: Any, attr: str, default: int = 0) -> int:
 def _safe_float_attr(obj: Any, attr: str, default: float = 0.0) -> float:
     val = getattr(obj, attr, default)
     return float(val) if isinstance(val, (int, float)) else default
-
-
-def _compute_total_wall_seconds(profiles: Sequence[Any]) -> float:
-    """Compute top-level wall-clock duration without double-counting nested calls."""
-    top_level = [p for p in profiles if _safe_int_attr(p, "depth", -1) == 0]
-    src = top_level if top_level else profiles
-    return sum(_safe_float_attr(p, "duration_seconds", 0.0) for p in src)
 
 
 def generate_tsv_report(output_path: Path) -> Path:
@@ -70,7 +73,7 @@ def generate_tsv_report(output_path: Path) -> Path:
     if not profiles:
         raise ValueError("No profiling data available. Did you call MemoryProfiler.enable()?")
 
-    total_wall = _compute_total_wall_seconds(profiles)
+    total_wall = compute_non_overlapping_duration(profiles)
 
     # Sort by peak memory descending
     sorted_profiles = sorted(profiles, key=lambda p: p.peak_mb, reverse=True)
@@ -78,13 +81,14 @@ def generate_tsv_report(output_path: Path) -> Path:
     # Create output directory if needed
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Write TSV (preserves all original column names/order, appends human-friendly columns)
+    # Write TSV (preserves all original column names/order, appends human-friendly and CPU columns)
     with open(output_path, 'w') as f:
         f.write(
             "function\tmodule\ttimestamp\tduration_s\tpeak_mb\t"
             "diff_baseline_mb\tprocess_total_mb\tsystem_available_mb\t"
             "input_shapes\toutput_shapes\tcalls\t"
-            "pct_total_time\tpeak_gb\tpeak_delta_mb\tdepth\tstart_order\n"
+            "pct_total_time\tpeak_gb\tpeak_delta_mb\tdepth\tstart_order\t"
+            "cpu_user_s\tcpu_system_s\tcpu_time_s\tcpu_percent\tavg_cores_used\n"
         )
 
         for p in sorted_profiles:
@@ -93,13 +97,19 @@ def generate_tsv_report(output_path: Path) -> Path:
             peak_delta_mb = round(_safe_float_attr(p, "peak_delta_mb", 0.0), 2)
             depth = _safe_int_attr(p, "depth", 0)
             start_order = _safe_int_attr(p, "start_order", 0)
+            cpu_user_s = round(_safe_float_attr(p, "cpu_user_s", 0.0), 3)
+            cpu_system_s = round(_safe_float_attr(p, "cpu_system_s", 0.0), 3)
+            cpu_time_s = round(_safe_float_attr(p, "cpu_time_s", 0.0), 3)
+            cpu_percent = round(_safe_float_attr(p, "cpu_percent", 0.0), 1)
+            avg_cores_used = round(_safe_float_attr(p, "avg_cores_used", 0.0), 2)
             f.write(
                 f"{p.function_name}\t{p.module_name}\t{p.timestamp}\t"
                 f"{p.duration_seconds}\t{p.peak_mb}\t"
                 f"{p.diff_from_baseline_mb}\t{p.process_total_mb}\t"
                 f"{p.system_available_mb}\t{p.input_shapes}\t"
                 f"{p.output_shapes}\t{p.calls}\t"
-                f"{pct_time}\t{peak_gb}\t{peak_delta_mb}\t{depth}\t{start_order}\n"
+                f"{pct_time}\t{peak_gb}\t{peak_delta_mb}\t{depth}\t{start_order}\t"
+                f"{cpu_user_s}\t{cpu_system_s}\t{cpu_time_s}\t{cpu_percent}\t{avg_cores_used}\n"
             )
 
     print(f"[INFO] TSV report saved to: {output_path}")
@@ -119,7 +129,7 @@ def format_pretty_report() -> str:
 
     lines: List[str] = []
     summary = get_profiling_summary()
-    total_wall = summary.get('total_duration', 0.0) or _compute_total_wall_seconds(profiles)
+    total_wall = summary.get('total_duration', 0.0) or compute_non_overlapping_duration(profiles)
 
     # 1. Chronological hierarchical breakdown (Stage -> Sub-step)
     has_hierarchy = any(_safe_int_attr(p, "start_order", 0) > 0 for p in profiles)
@@ -134,6 +144,9 @@ def format_pretty_report() -> str:
             f"{'Stage / Step':<{name_col_width}} "
             f"{'Duration':>10} "
             f"{'% Time':>7} "
+            f"{'CPU (s)':>9} "
+            f"{'CPU (%)':>8} "
+            f"{'Avg Cores':>9} "
             f"{'Peak RAM':>11} "
             f"{'Spike (+MB)':>12} "
             f"{'Net Δ (MB)':>11} "
@@ -144,6 +157,9 @@ def format_pretty_report() -> str:
             prefix = ("  " * (depth - 1) + "└─ ") if depth > 0 else ""
             label = f"{prefix}{p.function_name}"
             pct = (p.duration_seconds / total_wall * 100.0) if total_wall > 0 else 0.0
+            cpu_s = _safe_float_attr(p, "cpu_time_s", 0.0)
+            cpu_pct = _safe_float_attr(p, "cpu_percent", 0.0)
+            avg_cores = _safe_float_attr(p, "avg_cores_used", 0.0)
             peak_gb = p.peak_mb / 1024.0
             peak_str = f"{peak_gb:.2f} GB" if p.peak_mb >= 1024.0 else f"{p.peak_mb:.1f} MB"
             spike_mb = _safe_float_attr(p, "peak_delta_mb", 0.0)
@@ -154,6 +170,9 @@ def format_pretty_report() -> str:
                 f"{label:<{name_col_width}} "
                 f"{_format_duration(p.duration_seconds):>10} "
                 f"{pct:>6.1f}% "
+                f"{cpu_s:>9.2f} "
+                f"{cpu_pct:>7.1f}% "
+                f"{avg_cores:>9.2f} "
                 f"{peak_str:>11} "
                 f"{f'+{spike_mb:.1f}':>12} "
                 f"{p.diff_from_baseline_mb:>+11.1f} "
@@ -179,6 +198,9 @@ def format_pretty_report() -> str:
         f"{'Module':<{module_width}} "
         f"{'Timestamp':<19} "
         f"{'Duration':>10} "
+        f"{'CPU (s)':>9} "
+        f"{'CPU (%)':>8} "
+        f"{'Avg Cores':>9} "
         f"{'Peak MB':>10} "
         f"{'Diff MB':>10} "
         f"{'Proc MB':>10} "
@@ -188,11 +210,17 @@ def format_pretty_report() -> str:
     )
 
     for p in sorted_profiles:
+        cpu_s = _safe_float_attr(p, "cpu_time_s", 0.0)
+        cpu_pct = _safe_float_attr(p, "cpu_percent", 0.0)
+        avg_cores = _safe_float_attr(p, "avg_cores_used", 0.0)
         lines.append(
             f"{p.function_name:<{func_width}} "
             f"{p.module_name:<{module_width}} "
             f"{p.timestamp:<19} "
             f"{p.duration_seconds:>10.2f}s "
+            f"{cpu_s:>9.2f} "
+            f"{cpu_pct:>7.1f}% "
+            f"{avg_cores:>9.2f} "
             f"{p.peak_mb:>10.2f} "
             f"{p.diff_from_baseline_mb:>10.2f} "
             f"{p.process_total_mb:>10.2f} "
@@ -212,6 +240,12 @@ def format_pretty_report() -> str:
     lines.append("\nSUMMARY / HARDWARE FOOTPRINT:")
     lines.append(f"  Total functions profiled: {summary['total_functions']}")
     lines.append(f"  Total execution time: {summary['total_duration']:.2f}s ({_format_duration(summary['total_duration'])})")
+    if 'total_cpu_time_s' in summary:
+        lines.append(
+            f"  Total CPU time: {summary['total_cpu_time_s']:.2f}s "
+            f"(avg {summary.get('avg_cpu_percent', 0.0):.1f}% | "
+            f"{summary.get('avg_cores_used', 0.0):.2f} cores)"
+        )
     lines.append(f"  Maximum peak memory: {max_peak_mb:.2f} MB ({max_peak_gb:.2f} GB)")
     if 'os_high_water_mark_mb' in summary:
         hwm_mb = summary['os_high_water_mark_mb']
@@ -221,6 +255,17 @@ def format_pretty_report() -> str:
     lines.append(
         f"  Hardware guidance: minimum {min_ram_gb} GB RAM | recommended {rec_ram_gb} GB RAM"
     )
+    subproc_seen = [
+        f"{fn} ({_SUBPROCESS_STEP_BINARIES[fn]})"
+        for fn in _SUBPROCESS_STEP_BINARIES
+        if any(p.function_name == fn for p in profiles)
+    ]
+    if subproc_seen:
+        lines.append(
+            "  Subprocess steps (CPU & RSS include child binaries): "
+            + ", ".join(subproc_seen)
+            + "; all other steps are in-process Python/Polars/NumPy."
+        )
     lines.append("")
 
     return "\n".join(lines)

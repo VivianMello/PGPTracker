@@ -9,7 +9,6 @@ Run with: pytest tests/unit/test_merge.py -v
 """
 
 import gzip
-from pathlib import Path
 from unittest.mock import patch
 
 import polars as pl
@@ -177,3 +176,141 @@ def test_merge_taxonomy_polars_failure_propagates(tmp_path):
     ):
         with pytest.raises(RuntimeError, match="Polars failed"):
             merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, output_dir)
+
+
+@pytest.mark.parametrize(
+    "header_line",
+    [
+        "Feature ID\ttaxonomy\tconfidence\n",
+        "Feature ID\tTaxon\tConfidence\n",
+    ],
+)
+def test_merge_taxonomy_accepts_feature_id_header(tmp_path, header_line):
+    """Verifies merge_taxonomy_to_table accepts 'Feature ID' (both QIIME2 and custom headers)."""
+    seqtab_norm_gz = tmp_path / "seqtab_norm.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy.tsv"
+    output_dir = tmp_path / "out"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    df_norm = pl.DataFrame({
+        "normalized": ["ASV_1", "ASV_2"],
+        "SampleA": [10.0, 5.0],
+        "SampleB": [20.0, 15.0],
+    })
+    with gzip.open(seqtab_norm_gz, "wb") as f:
+        df_norm.write_csv(f, separator="\t")
+
+    taxonomy_tsv.write_text(
+        header_line
+        + "ASV_1\tk__Bacteria; p__Proteobacteria; c__Gammaproteobacteria; o__Enterobacterales; f__Enterobacteriaceae; g__Escherichia; s__coli\t0.99\n"
+        + "ASV_2\tk__Bacteria; p__Firmicutes; c__Bacilli; o__Lactobacillales; f__Lactobacillaceae; g__Lactobacillus; s__\t0.95\n",
+        encoding="utf-8",
+    )
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, output_dir)
+    merged = pl.read_csv(result_path, separator="\t")
+
+    assert merged.height == 2
+    assert "OTU/ASV_ID" in merged.columns
+    assert merged.filter(pl.col("OTU/ASV_ID") == "ASV_1")["Genus"].item() == "Escherichia"
+    assert merged.filter(pl.col("OTU/ASV_ID") == "ASV_2")["Genus"].item() == "Lactobacillus"
+
+
+def test_merge_taxonomy_creates_missing_output_dir(tmp_path):
+    """Verifies merge_taxonomy_to_table creates nonexistent nested output directories."""
+    seqtab_norm_gz = tmp_path / "seqtab_norm.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy.tsv"
+    nested_out = tmp_path / "does_not_exist" / "nested_merge_out"
+
+    with gzip.open(seqtab_norm_gz, "wb") as f:
+        pl.DataFrame({"normalized": ["ASV_1"], "SampleA": [5.0]}).write_csv(f, separator="\t")
+    taxonomy_tsv.write_text(
+        "Feature ID\tTaxon\tConfidence\n"
+        "ASV_1\tk__Bacteria; p__Firmicutes; c__Bacilli; o__Bacillales; f__Bacillaceae; g__Bacillus; s__\t0.99\n",
+        encoding="utf-8",
+    )
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, nested_out)
+    assert nested_out.is_dir()
+    assert result_path == nested_out / "norm_wt_feature_table.tsv"
+    assert result_path.is_file()
+
+
+def test_merge_taxonomy_without_spaces_and_trailing_semicolon(tmp_path):
+    """Regression test for BUG-ST1-002: split ';' without spaces and strip trailing ';' cleanly."""
+    seqtab_norm_gz = tmp_path / "seqtab_norm.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy.tsv"
+    out_dir = tmp_path / "out_nospace"
+
+    with gzip.open(seqtab_norm_gz, "wb") as f:
+        pl.DataFrame({"normalized": ["ASV_1", "ASV_2"], "S1": [10.0, 20.0]}).write_csv(f, separator="\t")
+    taxonomy_tsv.write_text(
+        "Feature ID\tTaxon\tConfidence\n"
+        "ASV_1\td__Bacteria;p__Firmicutes;c__Bacilli;o__Bacillales;f__Bacillaceae;g__Bacillus;s__;\t0.98\n"
+        "ASV_2\td__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Burkholderiales;f__;\t0.95\n",
+        encoding="utf-8",
+    )
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, out_dir)
+    merged = pl.read_csv(result_path, separator="\t")
+
+    r1 = merged.filter(pl.col("OTU/ASV_ID") == "ASV_1")
+    assert r1["Kingdom"].item() == "Bacteria"
+    assert r1["Phylum"].item() == "Firmicutes"
+    assert r1["Family"].item() == "Bacillaceae"
+    assert r1["Genus"].item() == "Bacillus"
+    assert r1["Species"].item() is None
+
+    r2 = merged.filter(pl.col("OTU/ASV_ID") == "ASV_2")
+    assert r2["Order"].item() == "Burkholderiales"
+    assert r2["Family"].item() is None
+
+
+def test_merge_taxonomy_preserves_hash_comment_handling_on_seqtab(tmp_path):
+    """Regression test for BUG-ST1-004: leading '#' comment rows before header are skipped safely."""
+    seqtab_norm_gz = tmp_path / "seqtab_comment.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy.tsv"
+    out_dir = tmp_path / "out_comment"
+
+    with gzip.open(seqtab_norm_gz, "wt", encoding="utf-8") as f:
+        f.write("# Constructed from biom file\n")
+        f.write("normalized\tS1\n")
+        f.write("ASV_1\t42.0\n")
+    taxonomy_tsv.write_text(
+        "Feature ID\tTaxon\tConfidence\n"
+        "ASV_1\td__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;g__Bacillus;s__\t0.99\n",
+        encoding="utf-8",
+    )
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, out_dir)
+    merged = pl.read_csv(result_path, separator="\t")
+    assert merged.height == 1
+    assert merged["OTU/ASV_ID"].item() == "ASV_1"
+    assert merged["S1"].item() == pytest.approx(42.0)
+    assert merged["Family"].item() == "Bacillaceae"
+
+
+def test_merge_taxonomy_sparse_over_100_rows_and_leading_zero_ids(tmp_path):
+    """Regression test for BUG-ST1-014: >100 zero rows before float, leading-zero IDs, and '#' comment in taxonomy."""
+    n_rows = 106
+    seqtab_norm_gz = tmp_path / "seqtab_sparse.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy_comment.tsv"
+    out_dir = tmp_path / "out_sparse_merge"
+
+    with gzip.open(seqtab_norm_gz, "wt", encoding="utf-8") as f:
+        f.write("normalized\tS_sparse\n")
+        for i in range(1, n_rows + 1):
+            val = "12.5" if i == n_rows else "0"
+            f.write(f"{i:04d}\t{val}\n")
+
+    tax_lines = ["# QIIME2 taxonomy header comment", "Feature ID\tTaxon\tConfidence"]
+    for i in range(1, n_rows + 1):
+        tax_lines.append(f"{i:04d}\td__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;g__Bacillus;s__\t0.99")
+    taxonomy_tsv.write_text("\n".join(tax_lines) + "\n", encoding="utf-8")
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, out_dir)
+    merged = pl.read_csv(result_path, separator="\t", schema_overrides={"OTU/ASV_ID": pl.String})
+    assert merged.height == n_rows
+    assert merged["OTU/ASV_ID"][0] == "0001"
+    assert merged.filter(pl.col("OTU/ASV_ID") == "0106")["S_sparse"].item() == pytest.approx(12.5)
+

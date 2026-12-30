@@ -5,7 +5,6 @@ import polars as pl
 from polars.testing import assert_frame_equal
 import numpy as np
 from pathlib import Path
-import shutil
 
 # Import functions to be tested
 from pgptracker.stage2_analysis.clr_normalize import (
@@ -343,4 +342,204 @@ def test_apply_clr_invalid_wide_orientation_error(tmp_path, df_wide_D_N):
             base_name="test.tsv",
             wide_orientation="INVALID_ORIENTATION",
             wide_id_col="Lv3"
+        )
+
+
+def test_long_to_sparse_csr_duplicates_and_explicit_zeros():
+    """
+    Verifies _long_to_sparse_csr calls sum_duplicates() and eliminate_zeros()
+    so duplicate entries are summed and explicit zeros do not inflate prevalence.
+    """
+    from pgptracker.stage2_analysis.clr_normalize import (
+        _long_to_sparse_csr,
+        _sparse_feature_prevalence,
+    )
+
+    df_dup_zero = pl.DataFrame({
+        "FeatureID": [
+            "Fam1|N", "Fam1|N",  # Duplicate in S1: 4.0 + 6.0 = 10.0
+            "Fam1|N",            # Explicit zero in S2
+            "Fam2|P",            # Explicit NaN in S1 -> treated as 0.0
+            "Fam2|P",            # Positive in S2
+            "Fam3|FE", "Fam3|FE" # Canceling duplicates in S1: 5.0 + (-5.0) = 0.0
+        ],
+        "Sample": ["S1", "S1", "S2", "S1", "S2", "S1", "S1"],
+        "Total_PGPT_Abundance": [4.0, 6.0, 0.0, float("nan"), 12.0, 5.0, -5.0],
+    })
+
+    csr, samples, features = _long_to_sparse_csr(
+        df_dup_zero, sample_col="Sample", value_col="Total_PGPT_Abundance"
+    )
+
+    assert samples == ["S1", "S2"]
+    assert features == ["Fam1|N", "Fam2|P", "Fam3|FE"]
+    # Only (S1, Fam1|N)=10.0 and (S2, Fam2|P)=12.0 are non-zero (NaN and zeros eliminated)
+    assert csr.nnz == 2
+    assert not np.isnan(csr.data).any()
+    np.testing.assert_allclose(
+        csr.toarray(),
+        np.array([[10.0, 0.0, 0.0], [0.0, 12.0, 0.0]]),
+    )
+    # Prevalence must be [0.5, 0.5, 0.0] (explicit & canceling zeros eliminated)
+    prevalence = _sparse_feature_prevalence(csr)
+    np.testing.assert_allclose(prevalence, np.array([0.5, 0.5, 0.0]))
+
+
+def test_apply_clr_sparse_equivalence_with_dense_and_duplicates(tmp_path):
+    """
+    Verifies sparse streaming apply_clr matches dense reference outputs
+    when long input contains duplicates, explicit zeros, and an all-zero sample.
+    """
+    df_long = pl.DataFrame({
+        "Family": ["Fam1", "Fam1", "Fam2", "Fam1", "Fam2", "Fam1", "Fam2"],
+        "Lv3":    ["N",    "N",    "P",    "N",    "P",    "N",    "P"],
+        "Sample": ["S1",   "S1",   "S1",   "S2",   "S2",   "S3_zero", "S3_zero"],
+        "Total_PGPT_Abundance": [4.0, 6.0, 15.0, 0.0, 20.0, 0.0, 0.0],
+    })
+    input_file = _create_test_file(tmp_path, df_long, "dup_zeros.tsv")
+
+    paths = apply_clr(
+        input_path=input_file,
+        input_format="long",
+        output_dir=tmp_path / "out_sparse",
+        base_name="dup",
+        export_sparcc_format=True,
+        keep_feature_cols_separate=True,
+        long_sample_col="Sample",
+        long_value_col="Total_PGPT_Abundance",
+    )
+
+    # Dense reference pipeline
+    df_comb = _combine_feature_columns(df_long, "Sample", "Total_PGPT_Abundance")
+    ref_raw_N_D = _pivot_long_to_wide_N_D(df_comb, "Sample", "Total_PGPT_Abundance")
+    ref_clr_N_D = _clr_wide_N_D(ref_raw_N_D)
+    ref_raw_D_N = _transpose_N_D_to_D_N(ref_raw_N_D)
+    ref_clr_split = _create_D_N_split_table(ref_clr_N_D)
+
+    got_raw_N_D = pl.read_csv(paths["raw_wide_N_D"], separator="\t")
+    got_clr_N_D = pl.read_csv(paths["clr_wide_N_D"], separator="\t")
+    got_raw_D_N = pl.read_csv(paths["raw_wide_D_N"], separator="\t")
+    got_clr_split = pl.read_csv(paths["clr_wide_D_N_split"], separator="\t")
+
+    assert_frame_equal(got_raw_N_D, ref_raw_N_D, check_dtypes=False, abs_tol=1e-6)
+    assert_frame_equal(got_clr_N_D, ref_clr_N_D, check_dtypes=False, abs_tol=1e-6)
+    assert_frame_equal(got_raw_D_N, ref_raw_D_N, check_dtypes=False, abs_tol=1e-6)
+    assert_frame_equal(got_clr_split, ref_clr_split, check_dtypes=False, abs_tol=1e-6)
+
+
+def test_rclr_dense_and_sparse_preserve_zeros_and_center_positive_entries(tmp_path):
+    """Verifies rCLR computes log-ratio over strictly positive entries and leaves zeros as 0.0."""
+    # Dense N_D: S1 has a zero on Feat3; S2 is strictly positive; S3 is all zeros; S4 has 1 positive
+    df_nd = pl.DataFrame({
+        "Sample": ["S1", "S2", "S3_zero", "S4_one"],
+        "Feat1": [10.0, 5.0, 0.0, 42.0],
+        "Feat2": [40.0, 20.0, 0.0, 0.0],
+        "Feat3": [0.0, 80.0, 0.0, 0.0],
+    })
+    res_rclr = _clr_wide_N_D(df_nd, clr_method="rclr")
+
+    # S1: positive [10, 40] -> log=[ln10, ln40], mean=ln20 -> [-ln2, +ln2, 0.0]
+    s1 = res_rclr.filter(pl.col("Sample") == "S1")
+    assert s1["Feat1"].item() == pytest.approx(-np.log(2.0), abs=1e-12)
+    assert s1["Feat2"].item() == pytest.approx(np.log(2.0), abs=1e-12)
+    assert s1["Feat3"].item() == pytest.approx(0.0, abs=1e-12)
+
+    # S2: strictly positive -> matches standard multiplicative CLR identically
+    res_mult = _clr_wide_N_D(df_nd, clr_method="multiplicative")
+    for col in ("Feat1", "Feat2", "Feat3"):
+        assert res_rclr.filter(pl.col("Sample") == "S2")[col].item() == pytest.approx(
+            res_mult.filter(pl.col("Sample") == "S2")[col].item(), abs=1e-10
+        )
+
+    # S3_zero and S4_one -> all 0.0
+    for s_lbl in ("S3_zero", "S4_one"):
+        for col in ("Feat1", "Feat2", "Feat3"):
+            assert res_rclr.filter(pl.col("Sample") == s_lbl)[col].item() == pytest.approx(0.0)
+
+    # Sparse long path matches dense rCLR identically
+    df_long = pl.DataFrame({
+        "Family": ["Fam1", "Fam2", "Fam1", "Fam2", "Fam3"],
+        "Lv3":    ["A",    "B",    "A",    "B",    "C"],
+        "Sample": ["S1",   "S1",   "S2",   "S2",   "S2"],
+        "Total_PGPT_Abundance": [10.0, 40.0, 5.0, 20.0, 80.0],
+    })
+    long_file = _create_test_file(tmp_path, df_long, "long_rclr.tsv")
+    paths = apply_clr(
+        input_path=long_file,
+        input_format="long",
+        output_dir=tmp_path / "out_rclr_long",
+        base_name="rclr",
+        clr_method="rclr",
+    )
+    got_long = pl.read_csv(paths["clr_wide_N_D"], separator="\t")
+    assert got_long.filter(pl.col("Sample") == "S1")["Fam1|A"].item() == pytest.approx(-np.log(2.0), abs=1e-10)
+    assert got_long.filter(pl.col("Sample") == "S1")["Fam2|B"].item() == pytest.approx(np.log(2.0), abs=1e-10)
+    assert got_long.filter(pl.col("Sample") == "S1")["Fam3|C"].item() == pytest.approx(0.0, abs=1e-12)
+
+    with pytest.raises(ValueError, match="Invalid 'clr_method'"):
+        _clr_wide_N_D(df_nd, clr_method="invalid_method")
+
+
+def test_apply_clr_sparse_wide_over_100_rows_and_leading_zero_ids(tmp_path):
+    """Regression test for BUG-ST2-005/006: >100 leading integer zeros before float + leading-zero IDs."""
+    from pgptracker.stage2_analysis.clr_normalize import read_wide_numeric_tsv
+
+    n_rows = 106
+    sample_ids = [f"{i:03d}" for i in range(1, n_rows + 1)]
+    lines = ["Sample\tF_sparse\tF_dense"]
+    for i, sid in enumerate(sample_ids):
+        sparse_val = "33.76" if i == n_rows - 1 else "0"
+        lines.append(f"{sid}\t{sparse_val}\t{i + 1}")
+    wide_nd = tmp_path / "sparse_nd.tsv"
+    wide_nd.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    paths = apply_clr(
+        input_path=wide_nd,
+        input_format="wide",
+        output_dir=tmp_path / "out_sparse_nd",
+        base_name="sparse_nd",
+        wide_orientation="N_D",
+        wide_id_col="Sample",
+    )
+    df_raw = read_wide_numeric_tsv(paths["raw_wide_N_D"], id_col="Sample")
+    df_clr = read_wide_numeric_tsv(paths["clr_wide_N_D"], id_col="Sample")
+    assert df_raw.height == n_rows
+    assert df_raw["Sample"][0] == "001"
+    assert df_raw["Sample"][-1] == "106"
+    assert df_raw["F_sparse"].dtype == pl.Float64
+    assert df_raw["F_sparse"][-1] == pytest.approx(33.76)
+    assert df_clr["Sample"][0] == "001"
+    assert df_clr["F_sparse"].dtype == pl.Float64
+
+    # Wide D_N with 105 zero rows before float and leading-zero feature IDs
+    dn_lines = ["Lv3\tS1\tS2"]
+    for i in range(1, n_rows + 1):
+        val = "19.9" if i == n_rows else "0"
+        dn_lines.append(f"{i:04d}\t{val}\t1")
+    wide_dn = tmp_path / "sparse_dn.tsv"
+    wide_dn.write_text("\n".join(dn_lines) + "\n", encoding="utf-8")
+    paths_dn = apply_clr(
+        input_path=wide_dn,
+        input_format="wide",
+        output_dir=tmp_path / "out_sparse_dn",
+        base_name="sparse_dn",
+        wide_orientation="D_N",
+        wide_id_col="Lv3",
+    )
+    df_dn_raw = read_wide_numeric_tsv(paths_dn["raw_wide_N_D"], id_col="Sample")
+    assert "0001" in df_dn_raw.columns
+    assert "0106" in df_dn_raw.columns
+    assert df_dn_raw["0106"][0] == pytest.approx(19.9)
+
+    # Wide D_N with accidental non-numeric metadata column must still raise ValueError
+    bad_dn = tmp_path / "bad_dn.tsv"
+    bad_dn.write_text("Lv3\tS1\tNote\nF1\t10\tabc\nF2\t20\tdef\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-numeric metadata columns"):
+        apply_clr(
+            input_path=bad_dn,
+            input_format="wide",
+            output_dir=tmp_path / "out_bad_dn",
+            base_name="bad_dn",
+            wide_orientation="D_N",
+            wide_id_col="Lv3",
         )

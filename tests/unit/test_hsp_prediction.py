@@ -5,8 +5,7 @@ run by: pytest tests/unit/test_hsp_prediction.py -v
 """
 
 import pytest
-from pathlib import Path
-from unittest.mock import Mock, patch, call
+from unittest.mock import Mock, patch
 from subprocess import CalledProcessError
 from pgptracker.wrappers.picrust.hsp_prediction import predict_gene_content, _run_hsp_prediction
 

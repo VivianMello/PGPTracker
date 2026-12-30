@@ -1,7 +1,6 @@
 # src/pgptracker/stage2_analysis/ordination.py
 import polars as pl
 import numpy as np
-import skbio
 from skbio.stats.distance import DistanceMatrix
 from skbio.stats.ordination import OrdinationResults, pcoa
 from sklearn.decomposition import PCA as SklearnPCA
@@ -55,6 +54,13 @@ def run_pca(
         Tuple: (Polars DataFrame of PC scores, fitted SklearnPCA model)
     """
     matrix, sample_ids, feature_ids = _prepare_skbio_matrix(df_wide_N_D_clr, sample_id_col)
+    n_samples, n_features = matrix.shape
+    if min(n_samples, n_features) < n_components:
+        raise ValueError(
+            f"Cannot run PCA with n_components={n_components} on matrix of shape "
+            f"({n_samples}, {n_features}). At least {n_components} samples and "
+            f"{n_components} features are required."
+        )
     pca = SklearnPCA(n_components=n_components, random_state=42)
     scores = pca.fit_transform(matrix)
     
@@ -99,16 +105,19 @@ def run_tsne(
     Returns:
         Polars DataFrame of t-SNE scores.
     """
-    n_samples = matrix_N_D.shape[0]
+    n_samples, n_features = matrix_N_D.shape
+    if n_samples < 2:
+        raise ValueError(f"Cannot run t-SNE with fewer than 2 samples (got {n_samples}).")
     if perplexity >= n_samples:
         perplexity = max(1.0, n_samples - 1.0) # Adjust perplexity
         
+    tsne_init = 'pca' if n_features >= 2 else 'random'
     tsne = TSNE(
         n_components=2,
         perplexity=perplexity,
         metric=metric,
         random_state=random_state,
-        init='pca',
+        init=tsne_init,
         learning_rate='auto'
     )
     

@@ -2,10 +2,19 @@
 Utility functions for data loading and processing.
 """
 
+import logging
 import streamlit as st
 import polars as pl
 from pathlib import Path
 from typing import Optional, Tuple, List
+
+logger = logging.getLogger(__name__)
+
+_ID_STRING_COLS = (
+    "Sample", "SampleID", "sample", "sampleID", "sample_id", "SAMPLE",
+    "#SampleID", "sample_name", "OTU/ASV_ID", "#OTU ID", "Feature", "FeatureID", "Lv3",
+)
+_GUI_NULL_VALUES = ["NA", "nan", "NaN", "null", ""]
 
 
 @st.cache_data
@@ -20,11 +29,19 @@ def load_tsv_file(file_path: Path) -> pl.DataFrame:
     Returns:
         Polars DataFrame
     """
+    header_cols = pl.read_csv(
+        file_path,
+        separator="\t",
+        n_rows=0,
+    ).columns
+    overrides = {c: pl.String for c in _ID_STRING_COLS if c in header_cols}
     return pl.read_csv(
         file_path,
         separator="\t",
         infer_schema_length=None,  # Scan entire file for correct types
-        null_values=["NA", "nan", "null", ""]
+        null_values=_GUI_NULL_VALUES,
+        try_parse_dates=False,
+        schema_overrides=overrides or None,
     )
 
 
@@ -42,13 +59,23 @@ def load_uploaded_file(uploaded_file) -> pl.DataFrame:
     """
     # Determine separator based on file extension
     filename = uploaded_file.name.lower()
-    separator = "," if filename.endswith(".csv") else "\t"
+    separator = "," if (filename.endswith(".csv") or filename.endswith(".csv.gz")) else "\t"
 
+    header_cols = pl.read_csv(
+        uploaded_file,
+        separator=separator,
+        n_rows=0,
+    ).columns
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
+    overrides = {c: pl.String for c in _ID_STRING_COLS if c in header_cols}
     return pl.read_csv(
         uploaded_file,
         separator=separator,
         infer_schema_length=None,
-        null_values=["NA", "nan", "null", ""]
+        null_values=_GUI_NULL_VALUES,
+        try_parse_dates=False,
+        schema_overrides=overrides or None,
     )
 
 
@@ -139,10 +166,10 @@ def is_clr_transformed(df: pl.DataFrame, format_type: str, filename: Optional[st
     Detect if data is CLR-transformed or raw counts.
 
     Detection strategy:
-    1. Filename contains 'clr' -> CLR
-    2. Has negative values -> CLR (raw counts are never negative)
-    3. All values are small floats (< 100) and has negatives -> CLR
-    4. Otherwise -> Raw
+    1. Filename contains 'clr' -> CLR; filename contains 'raw' -> Raw.
+    2. Numeric values contain any negative entry -> CLR (raw counts are never negative).
+    3. Per-sample row mean is close to zero (``|mean(row)| < 1e-3``) -> CLR.
+    4. Otherwise -> Raw.
 
     Args:
         df: DataFrame to check
@@ -152,50 +179,65 @@ def is_clr_transformed(df: pl.DataFrame, format_type: str, filename: Optional[st
     Returns:
         True if CLR-transformed, False if raw counts
     """
+    import numpy as np
+
     # Check filename first (most reliable)
     if filename and 'clr' in filename.lower():
         return True
     if filename and 'raw' in filename.lower():
         return False
 
-    # Get numeric columns to check
     if format_type == "long":
-        # For long format, check the abundance column
-        abundance_cols = [col for col in df.columns
-                         if col.lower() in ['abundance', 'count', 'value', 'total_pgpt_abundance']]
+        abundance_cols = [
+            col for col in df.columns
+            if col.lower() in ['abundance', 'count', 'value', 'total_pgpt_abundance']
+        ]
         if not abundance_cols:
-            return False  # Can't determine, assume raw
+            return False
         check_col = abundance_cols[0]
-        values = df[check_col].drop_nulls()
-    else:
-        # For wide/wide-stratified, check feature columns (skip Sample column)
-        feature_cols = [col for col in df.columns if col.lower() != 'sample']
-        if not feature_cols:
+        values = df[check_col].cast(pl.Float64, strict=False).drop_nulls()
+        if len(values) == 0:
             return False
-        # Sample first numeric column
-        check_col = feature_cols[0]
-        values = df[check_col].drop_nulls()
-
-    # If we have values to check
-    if len(values) > 0:
-        # Check for negative values (CLR can be negative, raw counts cannot)
-        has_negative = (values < 0).any()
-        if has_negative:
+        if (values < 0).any():
             return True
 
-        # Check typical value range
-        max_val = values.max()
-        min_val = values.min()
+        sample_col = auto_detect_sample_column(df.columns)
+        if sample_col and sample_col in df.columns:
+            sample_means = (
+                df.group_by(sample_col)
+                .agg(pl.col(check_col).cast(pl.Float64, strict=False).mean().alias("_mean"))["_mean"]
+                .drop_nulls()
+                .to_numpy()
+            )
+            if sample_means.size > 0 and np.all(np.abs(sample_means) < 1e-3):
+                return True
+        return False
 
-        # CLR typically ranges from -10 to +10, raw counts can be thousands
-        if max_val < 100 and min_val >= -100:
-            # Likely CLR (small range)
+    # Wide / wide-stratified format: inspect all numeric feature columns
+    sample_col = auto_detect_sample_column(df.columns)
+    feature_cols = [
+        col for col in df.columns
+        if col != sample_col and col.lower() != 'sample' and df[col].dtype.is_numeric()
+    ]
+    if not feature_cols:
+        return False
+
+    mat = df.select(feature_cols).to_numpy().astype(float, copy=False)
+    finite = mat[np.isfinite(mat)]
+    if finite.size == 0:
+        return False
+
+    # 1. Negative values are impossible in raw counts
+    if bool(np.any(finite < 0)):
+        return True
+
+    # 2. CLR rows sum/average to 0 (|mean(row)| < 1e-3)
+    valid_rows = np.any(np.isfinite(mat), axis=1)
+    if np.any(valid_rows):
+        row_means = np.nanmean(mat[valid_rows], axis=1)
+        if np.all(np.abs(row_means) < 1e-3):
             return True
-        elif max_val > 1000:
-            # Likely raw counts (large values)
-            return False
 
-    # Default: assume raw if can't determine
     return False
 
 
@@ -229,12 +271,47 @@ def merge_data(
         # Fallback: use first column
         clr_sample_col = df_clr.columns[0]
 
-    # Harmonize column names to "Sample"
+    # Harmonize column names to "Sample" without colliding with existing columns (UX-10)
     if metadata_sample_col != "Sample":
+        if "Sample" in df_metadata.columns:
+            alt_name = "Sample_meta"
+            idx = 1
+            while alt_name in df_metadata.columns:
+                idx += 1
+                alt_name = f"Sample_meta_{idx}"
+            df_metadata = df_metadata.rename({"Sample": alt_name})
         df_metadata = df_metadata.rename({metadata_sample_col: "Sample"})
 
     if clr_sample_col != "Sample":
+        if "Sample" in df_clr.columns:
+            alt_name = "Sample_orig"
+            idx = 1
+            while alt_name in df_clr.columns:
+                idx += 1
+                alt_name = f"Sample_orig_{idx}"
+            df_clr = df_clr.rename({"Sample": alt_name})
         df_clr = df_clr.rename({clr_sample_col: "Sample"})
+
+    # Normalize join key dtype to String on both sides and deduplicate metadata
+    df_clr = df_clr.with_columns(pl.col("Sample").cast(pl.String))
+    df_metadata = df_metadata.with_columns(pl.col("Sample").cast(pl.String))
+    dup_meta = (
+        df_metadata.drop_nulls(subset=["Sample"])
+        .group_by("Sample")
+        .len()
+        .filter(pl.col("len") > 1)
+    )
+    if dup_meta.height > 0:
+        examples = dup_meta.sort("Sample").get_column("Sample").head(5).to_list()
+        logger.warning(
+            "Duplicate Sample ID(s) detected in GUI metadata (%d duplicated ID(s), examples: %s); "
+            "keeping first occurrence so merged table stays 1:1.",
+            dup_meta.height,
+            examples,
+        )
+        df_metadata = df_metadata.unique(
+            subset=["Sample"], keep="first", maintain_order=True
+        )
 
     # Merge on "Sample"
     df_merged = df_clr.join(df_metadata, on="Sample", how="inner")

@@ -11,6 +11,7 @@ from pathlib import Path
 import time
 import importlib.resources
 from pgptracker.utils.profiling_tools.profiler import profile_memory
+from pgptracker.utils.validator import count_leading_comment_rows
 
 
 @profile_memory
@@ -113,12 +114,30 @@ def generate_unstratified_pgpt(
     output_dir.mkdir(parents=True, exist_ok=True)
     start_time = time.time()
 
-    # 1. Load KOs (KO x Sample)
+    # 1. Load KOs (KO x Sample) without swallowing '#OTU ID' headers
+    skip_rows = count_leading_comment_rows(unstrat_ko_path)
+    ko_header = pl.read_csv(
+        unstrat_ko_path,
+        separator='\t',
+        has_header=True,
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        n_rows=0,
+    ).columns
+    ko_overrides = (
+        {ko_header[0]: pl.String, **{c: pl.Float64 for c in ko_header[1:]}}
+        if ko_header
+        else None
+    )
     df_ko = pl.read_csv(
         unstrat_ko_path,
         separator='\t',
         has_header=True,
-        comment_prefix='#'
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        null_values=["NA", "nan", "NaN"],
+        try_parse_dates=False,
+        schema_overrides=ko_overrides,
     )
     # Rename ID column (usually 'function' or '#OTU ID')
     df_ko = df_ko.rename({df_ko.columns[0]: 'KO'})
@@ -138,19 +157,35 @@ def generate_unstratified_pgpt(
     
     # 4. Join (KO x Sample) with (KO -> PGPT)
     joined = ko_long.join(df_pathways, on='KO', how='inner')
+    if joined.is_empty():
+        raise ValueError(
+            f"Zero matching KO entries with positive abundance found between "
+            f"'{unstrat_ko_path}' and pathways database at level '{pgpt_level}'. "
+            "Verify that KO IDs use the 'ko:' prefix (e.g., 'ko:K02584') and that "
+            "samples contain positive abundances."
+        )
     
     # 5. Aggregate (PGPT x Sample)
     pgpt_abun = joined.group_by([pgpt_level, 'Sample']).agg(
         pl.col('Abundance').sum().alias('Total_Abundance')
     )
+    if pgpt_abun.is_empty():
+        raise ValueError(
+            f"Zero PGPT rows produced from '{unstrat_ko_path}' at level '{pgpt_level}'."
+        )
     
-    # 6. Pivot (Long -> Wide) for final table
+    # 6. Pivot (Long -> Wide) for final table and preserve all-zero sample columns
     pgpt_wide = pgpt_abun.pivot(
         values='Total_Abundance',
         index=pgpt_level,
         on='Sample',
         aggregate_function='sum'
     ).fill_null(0.0)
+
+    missing_samples = [s for s in sample_cols if s not in pgpt_wide.columns]
+    if missing_samples:
+        pgpt_wide = pgpt_wide.with_columns([pl.lit(0.0).alias(s) for s in missing_samples])
+    pgpt_wide = pgpt_wide.select([pgpt_level] + sample_cols)
     
     # Sort by pgpt_level before saving
     pgpt_wide = pgpt_wide.sort(pgpt_level)

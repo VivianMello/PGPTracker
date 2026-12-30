@@ -26,11 +26,9 @@ import pytest
 
 from pgptracker.stage1_processing.gen_ko_abun import _unstrat_funcs_only_by_samples_polars
 from pgptracker.stage1_processing.strat_pgpt import (
-    TAXONOMY_COLS,
     collapse_ko_to_pgpt_by_asv,
     generate_stratified_analysis,
     identify_sample_columns,
-    join_and_calculate_batched,
     prepare_asv_abundances,
 )
 from pgptracker.stage1_processing.unstrat_pgpt import generate_unstratified_pgpt
@@ -210,6 +208,56 @@ class TestCollapseKoToPgptByAsv:
 
         pl_testing.assert_frame_equal(res_default, expected, check_dtypes=False)
         pl_testing.assert_frame_equal(res_small_chunks, expected, check_dtypes=False)
+
+    def test_collapse_ko_to_pgpt_by_asv_skips_hash_comments(self, tmp_path, ftable_mock, ko_mock, pathways_mock, tax_level):
+        """Verifies collapse_ko_to_pgpt_by_asv ignores '#' comment lines in KO_predicted files."""
+        _, tax_map, _ = prepare_asv_abundances(
+            ftable_mock, tax_level, ["Sample_1", "Sample_2"], keep_unclassified=True
+        )
+        ko_path = tmp_path / "KO_predicted_commented.tsv"
+        with open(ko_path, "w", encoding="utf-8") as fh:
+            fh.write("# PICRUSt2 KO predictions header comment\n")
+            ko_mock.write_csv(fh, separator="\t")
+
+        res_from_df = collapse_ko_to_pgpt_by_asv(
+            ko_mock, tax_map, pathways_mock, tax_level, "Lv3"
+        ).sort(["ASV_ID", "Lv3"])
+        res_from_file = collapse_ko_to_pgpt_by_asv(
+            ko_path, tax_map, pathways_mock, tax_level, "Lv3"
+        ).sort(["ASV_ID", "Lv3"])
+
+        pl_testing.assert_frame_equal(res_from_file, res_from_df, check_dtypes=False)
+
+    def test_preserve_hash_otu_id_header_with_leading_comment(self, tmp_path, ftable_mock, ko_mock, pathways_mock, tax_level):
+        """Verifies strat_pgpt skips leading '#' comments without swallowing '#OTU ID' header lines."""
+        ftable_path = tmp_path / "merged_hash_header.tsv"
+        ko_path = tmp_path / "ko_hash_header.tsv"
+
+        ftable_renamed = ftable_mock.rename({"ASV_ID": "#OTU ID"})
+        ko_renamed = ko_mock.rename({"sequence": "#OTU ID"})
+        with open(ftable_path, "w", encoding="utf-8") as fh:
+            fh.write("# Constructed from biom file\n")
+            ftable_renamed.write_csv(fh, separator="\t")
+        with open(ko_path, "w", encoding="utf-8") as fh:
+            fh.write("# PICRUSt2 KO comment\n")
+            ko_renamed.write_csv(fh, separator="\t")
+
+        with patch(
+            "pgptracker.stage1_processing.strat_pgpt.load_pathways_db",
+            return_value=pathways_mock,
+        ):
+            out_path = generate_stratified_analysis(
+                merged_table_path=ftable_path,
+                ko_predicted_path=ko_path,
+                output_dir=tmp_path / "out_hash",
+                taxonomic_level=tax_level,
+                pgpt_level="Lv3",
+                keep_unclassified=True,
+            )
+
+        res = pl.read_csv(out_path, separator="\t")
+        assert res.height > 0
+        assert "Total_PGPT_Abundance" in res.columns
 
 
 # --- Mandatory Mathematical Correctness & Invariant Tests ---
@@ -732,3 +780,80 @@ class TestStratificationMathematicalCorrectness:
                 assert comp["Diff"].max() <= 1e-6, (
                     f"Mismatch at {rank}/{pgpt_level}: max diff = {comp['Diff'].max()}"
                 )
+
+
+def test_stratify_cli_keep_unclassified_flag_default_and_forwarding(tmp_path, monkeypatch):
+    """Verify pgptracker stratify --keep-unclassified defaults to False and forwards True."""
+    from unittest.mock import MagicMock
+    from pgptracker.cli.cli import create_parser
+    from pgptracker.cli import subcommands
+
+    mock_gen = MagicMock(return_value=tmp_path / "genus_stratified_pgpt.tsv")
+    monkeypatch.setattr(subcommands, "generate_stratified_analysis", mock_gen)
+
+    parser = create_parser()
+    base_argv = [
+        "stratify",
+        "-i", str(tmp_path / "merged.tsv"),
+        "-k", str(tmp_path / "ko.tsv.gz"),
+        "-o", str(tmp_path / "out"),
+        "-l", "Family",
+        "--pgpt-level", "Lv3",
+    ]
+
+    # Default (flag omitted) -> keep_unclassified=False
+    args_default = parser.parse_args(base_argv)
+    assert args_default.keep_unclassified is False
+    assert args_default.func(args_default) == 0
+    assert mock_gen.call_args.kwargs["keep_unclassified"] is False
+
+    # Explicit --keep-unclassified -> keep_unclassified=True
+    args_keep = parser.parse_args(base_argv + ["--keep-unclassified"])
+    assert args_keep.keep_unclassified is True
+    assert args_keep.func(args_keep) == 0
+    assert mock_gen.call_args.kwargs["keep_unclassified"] is True
+
+
+def test_stratify_sparse_over_100_rows_and_leading_zero_asv_ids(tmp_path):
+    """Regression test for BUG-ST1-013: sparse >100-row tables and leading-zero ASV IDs."""
+    import gzip
+    from pgptracker.stage1_processing.strat_pgpt import collapse_ko_to_pgpt_by_asv, generate_stratified_analysis
+
+    n_rows = 106
+    ko_lines = ["sequence\tko:K00001\tmetadata_NSTI"]
+    ft_lines = ["OTU/ASV_ID\tKingdom\tPhylum\tClass\tOrder\tFamily\tGenus\tSpecies\tS_sparse"]
+    for i in range(1, n_rows + 1):
+        asv = f"{i:04d}"
+        ko_val = "0.5" if i == n_rows else "0"
+        ft_val = "12.5" if i == n_rows else "0"
+        ko_lines.append(f"{asv}\t{ko_val}\t0.1")
+        ft_lines.append(f"{asv}\tBacteria\tFirmicutes\tBacilli\tBacillales\tBacillaceae\tBacillus\tSubtilis\t{ft_val}")
+
+    ko_path = tmp_path / "sparse_ko.tsv.gz"
+    ft_path = tmp_path / "sparse_ft.tsv"
+    with gzip.open(ko_path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(ko_lines) + "\n")
+    ft_path.write_text("\n".join(ft_lines) + "\n", encoding="utf-8")
+
+    tax_map = pl.DataFrame({
+        "OTU/ASV_ID": [f"{i:04d}" for i in range(1, n_rows + 1)],
+        "Family": ["Bacillaceae"] * n_rows,
+    })
+    pathways = pl.DataFrame({"KO": ["ko:K00001"], "Lv3": ["NITROGEN_FIXATION"]})
+    collapsed = collapse_ko_to_pgpt_by_asv(ko_path, tax_map, pathways, "Family", "Lv3")
+    assert collapsed.height == 1
+    assert collapsed["OTU/ASV_ID"][0] == "0106"
+    assert collapsed["PGPT_Copies"][0] == pytest.approx(0.5)
+
+    with patch("pgptracker.stage1_processing.strat_pgpt.load_pathways_db", return_value=pathways):
+        out_path = generate_stratified_analysis(
+            merged_table_path=ft_path,
+            ko_predicted_path=ko_path,
+            output_dir=tmp_path / "out_sparse_strat",
+            taxonomic_level="Family",
+            pgpt_level="Lv3",
+        )
+    df_out = pl.read_csv(out_path, separator="\t")
+    assert df_out.height == 1
+    assert df_out["Sample"][0] == "S_sparse"
+    assert df_out["Total_PGPT_Abundance"][0] == pytest.approx(6.25)

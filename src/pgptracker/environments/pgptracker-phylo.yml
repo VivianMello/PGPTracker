@@ -1,0 +1,8 @@
+name: pgptracker-phylo
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - hmmer=3.1b2   # GPL-3.0 (HMMER >=3.2 switched to BSD-3-Clause; invoked as external subprocess via PATH)
+  - epa-ng=0.3.8  # AGPL-3.0 (invoked as external subprocess via PATH; never bundled)
+  - gappa=0.8.5   # GPL-3.0-only (invoked as external subprocess via PATH; never bundled)

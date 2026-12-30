@@ -23,7 +23,7 @@ if requirements_file.exists():
 setup(
     name="pgptracker",
 
-    use_scm_version=True, 
+    use_scm_version={"fallback_version": "1.6.0.dev0"}, 
     
     author="Vivian Mello",
     author_email="vmellomasc@gmail.com",
@@ -56,6 +56,15 @@ setup(
     python_requires=">=3.10",
     install_requires=requirements,
     extras_require={
+        "viz": [
+            "matplotlib>=3.10,<3.12",
+            "ultraplot[circos]",
+            "adjustText>=1.4.0",
+            "pyfonts",
+            "drawarrow",
+            "bumplot",
+            "pillow>=10.0",
+        ],
         "dev": [
             "pytest>=8.0",
             "pytest-cov>=4.0",
