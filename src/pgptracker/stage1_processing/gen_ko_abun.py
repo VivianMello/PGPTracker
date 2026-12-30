@@ -11,7 +11,7 @@ Implements the published metagenome prediction formulation (Douglas et al., 2020
 """
 
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import gc
 import gzip
 import io
@@ -20,6 +20,11 @@ import logging
 import numpy as np
 import polars as pl
 
+from pgptracker.stage1_processing.organelle_filter import (
+    filter_organelles_df,
+    load_organelle_map,
+    write_organelle_summary,
+)
 from pgptracker.utils.env_manager import run_tool_command
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 from pgptracker.utils.validator import (
@@ -470,9 +475,11 @@ def run_metagenome_pipeline(
     max_nsti: float = 1.7,
     *,
     strict_finite: bool = False,
+    taxonomy_tsv: Optional[Path] = None,
+    keep_organelles: bool = False,
     conda_env: Optional[str] = None,
     tmp_dir: Optional[Path] = None,
-) -> Dict[str, Path]:
+) -> Dict[str, Any]:
     """
     Normalize ASV abundances by marker copy numbers and compute unstratified
     functional (KO) abundances per sample in Polars (Douglas et al., 2020).
@@ -486,11 +493,16 @@ def run_metagenome_pipeline(
         strict_finite: If ``True``, raise ``ValueError`` when non-finite
             (``inf``/``NaN``) values caused by ``marker_copies == 0`` would
             propagate into the unstratified KO x Sample output matrix.
+        taxonomy_tsv: Optional QIIME 2 taxonomy TSV used to filter organellar
+            and non-prokaryotic ASVs before KO aggregation.
+        keep_organelles: If ``True``, retain Mitochondria/Chloroplast/Eukaryota
+            ASVs while still logging detected counts and normalized read share.
         conda_env: Optional explicit conda environment fallback for ``biom``.
         tmp_dir: Optional disk-backed temporary directory propagated to ``biom``.
 
     Returns:
-        Dictionary with paths ``'seqtab_norm'`` and ``'pred_metagenome_unstrat'``.
+        Dictionary with paths ``'seqtab_norm'``, ``'pred_metagenome_unstrat'``,
+        and optional ``'organelle_filter_summary'`` (when ``taxonomy_tsv`` is provided).
     """
     table_path = Path(table_path)
     marker_path = Path(marker_path)
@@ -616,6 +628,11 @@ def run_metagenome_pipeline(
 
     sample_cols = [c for c in table_schema.names() if c != id_col_table]
     ko_cols = [c for c in func_col_names if c.startswith("ko:")]
+    if not ko_cols:
+        raise ValueError(
+            f"Zero KO columns (prefix 'ko:') found in function prediction file "
+            f"'{ko_predicted_path}'. Found columns: {func_col_names[:10]}"
+        )
     has_func_nsti = "metadata_NSTI" in func_col_names
 
     # Marker copy-number normalization (collected once for table x marker overlap)
@@ -624,6 +641,19 @@ def run_metagenome_pipeline(
     )
     df_norm_tm = lf_norm_plan.collect(engine="streaming")
     del lf_table_tm, lf_marker_tm, lf_norm_plan, tm_asvs_lf, tm_asvs_df
+
+    organelle_summary: Optional[Dict[str, Any]] = None
+    if taxonomy_tsv is not None:
+        organelle_map = load_organelle_map(Path(taxonomy_tsv))
+        df_norm_tm, organelle_summary = filter_organelles_df(
+            df_norm_tm,
+            id_col=id_col,
+            sample_cols=sample_cols,
+            organelle_map=organelle_map,
+            keep_organelles=keep_organelles,
+            context="run_metagenome_pipeline",
+        )
+        write_organelle_summary(organelle_summary, output_dir)
 
     # Single streaming pass over KO_predicted.tsv(.gz): duplicate check + NSTI + chunked BLAS matmul
     print("     -> Generating unstratified KO predictions (chunked float64 accumulation)...")
@@ -701,7 +731,10 @@ def run_metagenome_pipeline(
     )
     print(f"     -> Unstratified predictions saved: {pred_unstrat_path.name}")
 
-    return {
+    result: Dict[str, Any] = {
         "seqtab_norm": seqtab_norm_path,
         "pred_metagenome_unstrat": pred_unstrat_path,
     }
+    if organelle_summary is not None:
+        result["organelle_filter_summary"] = organelle_summary
+    return result

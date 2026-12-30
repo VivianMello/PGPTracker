@@ -33,6 +33,11 @@ ENA_FIELDS: List[str] = [
     "fastq_bytes",
     "instrument_model",
     "scientific_name",
+    "experiment_title",
+    "library_name",
+    "sample_title",
+    "sample_alias",
+    "study_title",
 ]
 
 VALID_ACCESSION_RE = re.compile(r"^(PRJNA|PRJDB|PRJEB|ERP|SRP)\d+$", re.IGNORECASE)

@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 from tqdm import tqdm
 
-from pgptracker.fetch.auditor import ASSAY_16S, ASSAY_WGS
+from pgptracker.fetch.auditor import ASSAY_16S, ASSAY_OTHER_AMPLICON, ASSAY_WGS
 from pgptracker.utils.validator import compute_file_md5, compute_file_sha256
 
 logger = logging.getLogger(__name__)
@@ -73,8 +73,18 @@ def filter_runs(
     exc_re = re.compile(exclude_regex, re.IGNORECASE) if exclude_regex else None
 
     selected: List[Dict[str, Any]] = []
+    skipped_silent_amplicon: List[str] = []
     for run in runs:
         if assay == "16S" and run.get("assay_class") != ASSAY_16S:
+            if (
+                run.get("assay_class") == ASSAY_OTHER_AMPLICON
+                and not (run.get("region_hints") or [])
+                and (
+                    (run.get("library_strategy") or "").upper() == "AMPLICON"
+                    or (run.get("library_selection") or "").upper() == "PCR"
+                )
+            ):
+                skipped_silent_amplicon.append(str(run.get("run_accession") or ""))
             continue
         if assay == "WGS" and run.get("assay_class") != ASSAY_WGS:
             continue
@@ -101,6 +111,14 @@ def filter_runs(
         selected.append(run)
         if max_samples is not None and len(selected) >= max_samples:
             break
+
+    if skipped_silent_amplicon:
+        logger.warning(
+            "assay='16S' excluded %d AMPLICON/PCR run(s) lacking marker metadata "
+            "(examples: %s). Use --assay all with --include-regex if these are 16S runs.",
+            len(skipped_silent_amplicon),
+            ", ".join(skipped_silent_amplicon[:10]),
+        )
 
     return selected
 
@@ -194,6 +212,7 @@ def download_fastq_file(
     md5_verified = False
 
     attempt_idx = 0
+    retried_416 = False
     while attempt_idx < total_attempts:
         attempts_used += 1
         existing_part_size = part_path.stat().st_size if part_path.exists() else 0
@@ -201,6 +220,19 @@ def download_fastq_file(
 
         try:
             with client.get(current_url, stream=True, headers=headers, timeout=timeout) as resp:
+                if resp.status_code == 416 and existing_part_size > 0:
+                    logger.warning(
+                        "HTTP 416 Range Not Satisfiable for %s (stale .part size=%d bytes); "
+                        "removing .part and restarting from byte 0.",
+                        dest_path.name,
+                        existing_part_size,
+                    )
+                    part_path.unlink(missing_ok=True)
+                    if not retried_416:
+                        retried_416 = True
+                        continue
+                    attempt_idx += 1
+                    continue
                 resp.raise_for_status()
                 is_resume = resp.status_code == 206 and existing_part_size > 0
                 mode = "ab" if is_resume else "wb"

@@ -21,7 +21,7 @@ seaborn
 plotly
 
 # GUI
-streamlit
+streamlit>=1.49.0
 
 # Utilities
 pyyaml

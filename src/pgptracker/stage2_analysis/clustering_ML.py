@@ -16,7 +16,14 @@ from sklearn.metrics import (
     r2_score,
     roc_auc_score,
 )
-from sklearn.model_selection import GridSearchCV, KFold, StratifiedKFold, cross_val_score
+from sklearn.model_selection import (
+    GridSearchCV,
+    KFold,
+    RepeatedKFold,
+    RepeatedStratifiedKFold,
+    StratifiedKFold,
+    cross_val_score,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import label_binarize
 from boruta import BorutaPy
@@ -239,11 +246,25 @@ def _prepare_ml_data(
     if target_col not in metadata.columns:
         raise KeyError(f"Target column '{target_col}' not in metadata.")
 
-    # Select only the necessary columns from metadata
-    md_subset = metadata.select([sample_id_col, target_col])
-    
+    # Select only the necessary columns from metadata and normalize ID dtype
+    df_wide_cast = df_wide_N_D_clr.with_columns(pl.col(sample_id_col).cast(pl.String))
+    md_subset = metadata.select([pl.col(sample_id_col).cast(pl.String), pl.col(target_col)])
+
+    dup_meta = (
+        md_subset.drop_nulls(subset=[sample_id_col])
+        .group_by(sample_id_col)
+        .len()
+        .filter(pl.col("len") > 1)
+    )
+    if dup_meta.height > 0:
+        examples = dup_meta.sort(sample_id_col).get_column(sample_id_col).head(5).to_list()
+        raise ValueError(
+            f"Duplicate sample IDs detected in metadata column '{sample_id_col}' "
+            f"({dup_meta.height} duplicated ID(s), examples: {examples})."
+        )
+
     # Join wide data with metadata
-    df_joined = df_wide_N_D_clr.join(md_subset, on=sample_id_col, how="inner")
+    df_joined = df_wide_cast.join(md_subset, on=sample_id_col, how="inner")
     
     if df_joined.height == 0:
         raise ValueError(
@@ -259,6 +280,9 @@ def _prepare_ml_data(
         raise ValueError(
             f"No samples with valid (non-null) values in target column '{target_col}'."
         )
+
+    # Deterministic sample ordering guarantees permutation-invariant CV splits
+    df_joined = df_joined.sort(sample_id_col)
 
     # Prepare X
     feature_names = [
@@ -385,21 +409,39 @@ def evaluate_cv_metrics(
     analysis_type: Literal['classification', 'regression'],
     *,
     n_splits: int = 5,
+    n_repeats: int = 5,
     random_state: int = 42,
     n_jobs: int = -1,
+    n_estimators: int = 500,
     ml_screen: Literal['unsupervised', 'supervised'] = 'unsupervised',
     max_features: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    Compute leak-free out-of-fold cross-validation generalization metrics.
+    Compute leak-free out-of-fold repeated cross-validation generalization metrics.
 
-    - Classification: ``balanced_accuracy``, ``f1_macro``, ``roc_auc`` (when computable),
-      and ``auprc`` (when computable). Drops singleton classes (``n < 2``) from CV with
-      explicit warnings and adjusts ``n_splits`` to the minority class count.
-    - Regression: ``r2``, ``rmse``, and ``mae``.
+    - Classification: ``RepeatedStratifiedKFold`` (default 5x5) reporting mean and
+      std across repeats for ``balanced_accuracy``, ``f1_macro``, ``roc_auc``
+      (when computable), and ``auprc`` (when computable). Drops singleton classes
+      (``n < 2``) from CV with explicit warnings and adjusts ``n_splits`` to the
+      minority class count.
+    - Regression: ``RepeatedKFold`` (default 5x5) reporting mean and std across
+      repeats for ``r2``, ``rmse``, and ``mae``.
     - When ``ml_screen == "supervised"`` and ``max_features`` is specified, fits
       ``SelectKBest`` strictly inside each training fold via a scikit-learn Pipeline.
     """
+    if int(n_repeats) < 1:
+        raise ValueError(f"n_repeats must be >= 1, got {n_repeats}.")
+    actual_repeats = int(n_repeats)
+    actual_estimators = max(1, int(n_estimators))
+
+    def _summarize_metric(values: List[Optional[float]]) -> Tuple[Optional[float], Optional[float]]:
+        valid = [float(v) for v in values if v is not None and np.isfinite(v)]
+        if not valid:
+            return None, None
+        mean_val = float(np.mean(valid))
+        std_val = float(np.std(valid, ddof=1)) if len(valid) > 1 else 0.0
+        return mean_val, std_val
+
     X, y, _, target_map = _prepare_ml_data(
         df_wide_N_D_clr, metadata, sample_id_col, target_col, analysis_type
     )
@@ -409,12 +451,12 @@ def evaluate_cv_metrics(
     def _build_estimator():
         if analysis_type == 'classification':
             base_model = RandomForestClassifier(
-                random_state=random_state, n_estimators=500, n_jobs=n_jobs
+                random_state=random_state, n_estimators=actual_estimators, n_jobs=n_jobs
             )
             score_fn = f_classif
         else:
             base_model = RandomForestRegressor(
-                random_state=random_state, n_estimators=500, n_jobs=n_jobs
+                random_state=random_state, n_estimators=actual_estimators, n_jobs=n_jobs
             )
             score_fn = f_regression
 
@@ -438,6 +480,7 @@ def evaluate_cv_metrics(
                 "status": "skipped",
                 "reason": "fewer than 2 classes with >= 2 samples",
                 "analysis_type": analysis_type,
+                "cv_strategy": "RepeatedStratifiedKFold",
                 "ml_screen": ml_screen,
                 "n_samples_total": int(n_samples_total),
                 "n_samples_evaluated": int(y_cv.size),
@@ -447,11 +490,24 @@ def evaluate_cv_metrics(
                 "dropped_singleton_classes": dropped_singletons,
                 "n_splits_requested": int(n_splits),
                 "n_splits_used": 0,
+                "n_repeats": actual_repeats,
                 "metrics": {
                     "balanced_accuracy": None,
                     "f1_macro": None,
                     "roc_auc": None,
                     "auprc": None,
+                },
+                "metrics_std": {
+                    "balanced_accuracy": None,
+                    "f1_macro": None,
+                    "roc_auc": None,
+                    "auprc": None,
+                },
+                "repeat_metrics": {
+                    "balanced_accuracy": [],
+                    "f1_macro": [],
+                    "roc_auc": [],
+                    "auprc": [],
                 },
                 "warnings": warn_msgs,
             }
@@ -467,14 +523,23 @@ def evaluate_cv_metrics(
             logger.warning(msg)
             warn_msgs.append(msg)
 
-        cv = StratifiedKFold(n_splits=actual_splits, shuffle=True, random_state=random_state)
+        cv = RepeatedStratifiedKFold(
+            n_splits=actual_splits,
+            n_repeats=actual_repeats,
+            random_state=random_state,
+        )
         n_classes = len(cv_target_map)
-        y_pred_oof = np.empty(y_cv.shape[0], dtype=np.int64)
-        y_proba_oof = np.zeros((y_cv.shape[0], n_classes), dtype=np.float64)
+        rep_bacc: List[float] = []
+        rep_f1: List[float] = []
+        rep_roc: List[Optional[float]] = []
+        rep_auprc: List[Optional[float]] = []
         fold_bacc: List[float] = []
         fold_f1: List[float] = []
 
         est_proto = _build_estimator()
+        y_pred_oof = np.empty(y_cv.shape[0], dtype=np.int64)
+        y_proba_oof = np.zeros((y_cv.shape[0], n_classes), dtype=np.float64)
+
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",
@@ -488,7 +553,11 @@ def evaluate_cv_metrics(
                 category=RuntimeWarning,
                 module=r"sklearn\.feature_selection\._univariate_selection",
             )
-            for tr_idx, va_idx in cv.split(X_cv, y_cv):
+            for fold_idx, (tr_idx, va_idx) in enumerate(cv.split(X_cv, y_cv)):
+                if fold_idx % actual_splits == 0:
+                    y_pred_oof.fill(0)
+                    y_proba_oof.fill(0.0)
+
                 model = clone(est_proto)
                 model.fit(X_cv[tr_idx], y_cv[tr_idx])
                 preds = model.predict(X_cv[va_idx])
@@ -505,27 +574,34 @@ def evaluate_cv_metrics(
                 fold_bacc.append(float(balanced_accuracy_score(y_cv[va_idx], preds)))
                 fold_f1.append(float(f1_score(y_cv[va_idx], preds, average="macro", zero_division=0)))
 
-        bacc = float(balanced_accuracy_score(y_cv, y_pred_oof))
-        f1_mac = float(f1_score(y_cv, y_pred_oof, average="macro", zero_division=0))
+                if (fold_idx + 1) % actual_splits == 0:
+                    rep_bacc.append(float(balanced_accuracy_score(y_cv, y_pred_oof)))
+                    rep_f1.append(float(f1_score(y_cv, y_pred_oof, average="macro", zero_division=0)))
+                    roc_r: Optional[float] = None
+                    auprc_r: Optional[float] = None
+                    try:
+                        if n_classes == 2:
+                            roc_r = float(roc_auc_score(y_cv, y_proba_oof[:, 1]))
+                            auprc_r = float(average_precision_score(y_cv, y_proba_oof[:, 1]))
+                        else:
+                            roc_r = float(
+                                roc_auc_score(y_cv, y_proba_oof, multi_class="ovr", average="macro")
+                            )
+                            y_bin = label_binarize(y_cv, classes=list(range(n_classes)))
+                            ap_scores = [
+                                float(average_precision_score(y_bin[:, c], y_proba_oof[:, c]))
+                                for c in range(n_classes)
+                            ]
+                            auprc_r = float(np.mean(ap_scores))
+                    except Exception as exc:
+                        logger.debug("Could not compute ROC-AUC/AUPRC for %s: %s", target_col, exc)
+                    rep_roc.append(roc_r)
+                    rep_auprc.append(auprc_r)
 
-        roc_auc: Optional[float] = None
-        auprc: Optional[float] = None
-        try:
-            if n_classes == 2:
-                roc_auc = float(roc_auc_score(y_cv, y_proba_oof[:, 1]))
-                auprc = float(average_precision_score(y_cv, y_proba_oof[:, 1]))
-            else:
-                roc_auc = float(
-                    roc_auc_score(y_cv, y_proba_oof, multi_class="ovr", average="macro")
-                )
-                y_bin = label_binarize(y_cv, classes=list(range(n_classes)))
-                ap_scores = [
-                    float(average_precision_score(y_bin[:, c], y_proba_oof[:, c]))
-                    for c in range(n_classes)
-                ]
-                auprc = float(np.mean(ap_scores))
-        except Exception as exc:
-            logger.debug("Could not compute ROC-AUC/AUPRC for %s: %s", target_col, exc)
+        bacc_mean, bacc_std = _summarize_metric(rep_bacc)
+        f1_mean, f1_std = _summarize_metric(rep_f1)
+        roc_mean, roc_std = _summarize_metric(rep_roc)
+        auprc_mean, auprc_std = _summarize_metric(rep_auprc)
 
         eval_counts = {
             cv_target_map[int(c)]: int(cnt)
@@ -534,6 +610,7 @@ def evaluate_cv_metrics(
         return {
             "status": "ok",
             "analysis_type": analysis_type,
+            "cv_strategy": "RepeatedStratifiedKFold",
             "ml_screen": ml_screen,
             "n_samples_total": int(n_samples_total),
             "n_samples_evaluated": int(y_cv.size),
@@ -544,11 +621,24 @@ def evaluate_cv_metrics(
             "dropped_singleton_classes": dropped_singletons,
             "n_splits_requested": int(n_splits),
             "n_splits_used": int(actual_splits),
+            "n_repeats": actual_repeats,
             "metrics": {
-                "balanced_accuracy": bacc,
-                "f1_macro": f1_mac,
-                "roc_auc": roc_auc,
-                "auprc": auprc,
+                "balanced_accuracy": bacc_mean,
+                "f1_macro": f1_mean,
+                "roc_auc": roc_mean,
+                "auprc": auprc_mean,
+            },
+            "metrics_std": {
+                "balanced_accuracy": bacc_std,
+                "f1_macro": f1_std,
+                "roc_auc": roc_std,
+                "auprc": auprc_std,
+            },
+            "repeat_metrics": {
+                "balanced_accuracy": rep_bacc,
+                "f1_macro": rep_f1,
+                "roc_auc": rep_roc,
+                "auprc": rep_auprc,
             },
             "fold_metrics": {
                 "balanced_accuracy": fold_bacc,
@@ -566,12 +656,16 @@ def evaluate_cv_metrics(
             "status": "skipped",
             "reason": "fewer than 2 samples",
             "analysis_type": analysis_type,
+            "cv_strategy": "RepeatedKFold",
             "ml_screen": ml_screen,
             "n_samples_total": int(n_samples_total),
             "n_samples_evaluated": int(n_samples_total),
             "n_splits_requested": int(n_splits),
             "n_splits_used": 0,
+            "n_repeats": actual_repeats,
             "metrics": {"r2": None, "rmse": None, "mae": None},
+            "metrics_std": {"r2": None, "rmse": None, "mae": None},
+            "repeat_metrics": {"r2": [], "rmse": [], "mae": []},
             "warnings": warn_msgs,
         }
 
@@ -584,8 +678,15 @@ def evaluate_cv_metrics(
         logger.warning(msg)
         warn_msgs.append(msg)
 
-    cv = KFold(n_splits=actual_splits, shuffle=True, random_state=random_state)
+    cv = RepeatedKFold(
+        n_splits=actual_splits,
+        n_repeats=actual_repeats,
+        random_state=random_state,
+    )
     y_pred_oof = np.empty(n_samples_total, dtype=np.float64)
+    rep_r2: List[float] = []
+    rep_rmse: List[float] = []
+    rep_mae: List[float] = []
     est_proto = _build_estimator()
 
     with warnings.catch_warnings():
@@ -601,23 +702,45 @@ def evaluate_cv_metrics(
             category=RuntimeWarning,
             module=r"sklearn\.feature_selection\._univariate_selection",
         )
-        for tr_idx, va_idx in cv.split(X, y):
+        for fold_idx, (tr_idx, va_idx) in enumerate(cv.split(X, y)):
+            if fold_idx % actual_splits == 0:
+                y_pred_oof.fill(0.0)
             model = clone(est_proto)
             model.fit(X[tr_idx], y[tr_idx])
             y_pred_oof[va_idx] = model.predict(X[va_idx])
+            if (fold_idx + 1) % actual_splits == 0:
+                rep_r2.append(float(r2_score(y, y_pred_oof)))
+                rep_rmse.append(float(np.sqrt(mean_squared_error(y, y_pred_oof))))
+                rep_mae.append(float(mean_absolute_error(y, y_pred_oof)))
+
+    r2_mean, r2_std = _summarize_metric(rep_r2)
+    rmse_mean, rmse_std = _summarize_metric(rep_rmse)
+    mae_mean, mae_std = _summarize_metric(rep_mae)
 
     return {
         "status": "ok",
         "analysis_type": analysis_type,
+        "cv_strategy": "RepeatedKFold",
         "ml_screen": ml_screen,
         "n_samples_total": int(n_samples_total),
         "n_samples_evaluated": int(n_samples_total),
         "n_splits_requested": int(n_splits),
         "n_splits_used": int(actual_splits),
+        "n_repeats": actual_repeats,
         "metrics": {
-            "r2": float(r2_score(y, y_pred_oof)),
-            "rmse": float(np.sqrt(mean_squared_error(y, y_pred_oof))),
-            "mae": float(mean_absolute_error(y, y_pred_oof)),
+            "r2": r2_mean,
+            "rmse": rmse_mean,
+            "mae": mae_mean,
+        },
+        "metrics_std": {
+            "r2": r2_std,
+            "rmse": rmse_std,
+            "mae": mae_std,
+        },
+        "repeat_metrics": {
+            "r2": rep_r2,
+            "rmse": rep_rmse,
+            "mae": rep_mae,
         },
         "warnings": warn_msgs,
     }

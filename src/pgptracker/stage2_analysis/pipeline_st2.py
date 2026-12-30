@@ -75,21 +75,28 @@ def run_stage2_pipeline(args: argparse.Namespace):
             clr_method=clr_method,
         )
         raw_path = clr_outputs['raw_wide_N_D']
-        df_raw = pl.read_csv(raw_path, separator="\t")
+        df_raw = pl.read_csv(raw_path, separator="\t", schema_overrides={"Sample": pl.String})
         clr_path = clr_outputs['clr_wide_N_D']
-        df_clr = pl.read_csv(clr_path, separator="\t")
+        df_clr = pl.read_csv(clr_path, separator="\t", schema_overrides={"Sample": pl.String})
         
         # --- FIX: Robust Metadata Reading ---
-        # Increase schema inference length and handle common NA values
+        # Force String dtype for sample ID columns so leading-zero numeric IDs survive joins.
+        meta_id_col = getattr(args, 'metadata_id_col', '#SampleID')
+        meta_header = pl.read_csv(input_metadata, separator="\t", n_rows=0).columns
+        meta_overrides = {
+            col: pl.String
+            for col in (meta_id_col, "Sample", "#SampleID")
+            if col in meta_header
+        }
         df_meta = pl.read_csv(
-            input_metadata, 
-            separator="\t", 
-            infer_schema_length=10000, 
-            null_values=["NA", "nan", "NaN", "null", ""]
+            input_metadata,
+            separator="\t",
+            infer_schema_length=10000,
+            null_values=["NA", "nan", "NaN", "null", ""],
+            schema_overrides=meta_overrides or None,
         )
         
         # Ensure Sample column exists (respect metadata_id_col or fallback to #SampleID)
-        meta_id_col = getattr(args, 'metadata_id_col', '#SampleID')
         if 'Sample' not in df_meta.columns:
             if meta_id_col in df_meta.columns:
                 logger.info(f"Renaming metadata column '{meta_id_col}' to 'Sample' for compatibility.")
@@ -97,6 +104,8 @@ def run_stage2_pipeline(args: argparse.Namespace):
             elif '#SampleID' in df_meta.columns:
                 logger.info("Renaming metadata column '#SampleID' to 'Sample' for compatibility.")
                 df_meta = df_meta.rename({'#SampleID': 'Sample'})
+        if 'Sample' in df_meta.columns:
+            df_meta = df_meta.with_columns(pl.col('Sample').cast(pl.String))
             
         logger.info("Normalization complete.")
     except Exception as e:

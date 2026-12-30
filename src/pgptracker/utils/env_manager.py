@@ -19,6 +19,7 @@ import psutil
 # Legacy conda environment mapping (used only when conda fallback is invoked)
 ENV_MAP = {
     "qiime": "qiime2-amplicon-2025.10",
+    "phylo": "pgptracker-phylo",
     "Picrust2": "picrust2",
     "PGPTracker": "pgptracker",
 }

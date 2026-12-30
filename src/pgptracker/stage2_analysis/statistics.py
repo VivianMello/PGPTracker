@@ -26,8 +26,23 @@ def _prepare_stats_matrix(
     if group_col not in metadata.columns:
         raise KeyError(f"Group column '{group_col}' not in metadata.")
 
-    md_subset = metadata.select([sample_id_col, group_col])
-    df_joined = df_wide_N_D.join(md_subset, on=sample_id_col, how="inner")
+    df_wide_cast = df_wide_N_D.with_columns(pl.col(sample_id_col).cast(pl.String))
+    md_subset = metadata.select([pl.col(sample_id_col).cast(pl.String), pl.col(group_col)])
+
+    dup_meta = (
+        md_subset.drop_nulls(subset=[sample_id_col])
+        .group_by(sample_id_col)
+        .len()
+        .filter(pl.col("len") > 1)
+    )
+    if dup_meta.height > 0:
+        examples = dup_meta.sort(sample_id_col).get_column(sample_id_col).head(5).to_list()
+        raise ValueError(
+            f"Duplicate sample IDs detected in metadata column '{sample_id_col}' "
+            f"({dup_meta.height} duplicated ID(s), examples: {examples})."
+        )
+
+    df_joined = df_wide_cast.join(md_subset, on=sample_id_col, how="inner")
 
     if df_joined.height == 0:
         raise ValueError(

@@ -494,6 +494,21 @@ def export_multiqc_tables(
 
     df_alpha = _safe_read_tsv(output_dir / "diversity" / "alpha_diversity.tsv", "alpha diversity table")
     if df_alpha is not None:
+        if {"Sample", "Metric", "Value"}.issubset(df_alpha.columns):
+            df_alpha_wide = df_alpha.with_columns(pl.col("Sample").cast(pl.String)).pivot(
+                on="Metric",
+                index="Sample",
+                values="Value",
+                aggregate_function="first",
+            )
+            preferred_metrics = ["observed_features", "shannon", "pielou_e", "simpson"]
+            ordered_cols = ["Sample"] + [
+                m for m in preferred_metrics if m in df_alpha_wide.columns
+            ] + [
+                c for c in df_alpha_wide.columns
+                if c != "Sample" and c not in preferred_metrics
+            ]
+            df_alpha = df_alpha_wide.select(ordered_cols).sort("Sample")
         exported.append(
             _write_mqc_tsv(
                 df_alpha,

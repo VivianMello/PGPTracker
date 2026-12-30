@@ -6,11 +6,21 @@ import polars as pl
 import numpy as np
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
+import logging
 import shutil
 import gc
 from pgptracker.utils.profiling_tools.profiler import profile_memory
 
+logger = logging.getLogger(__name__)
+
 VALID_CLR_METHODS = ("multiplicative", "rclr")
+
+
+def _read_csv_with_string_cols(path: Path, string_cols: List[str]) -> pl.DataFrame:
+    """Read a TSV while forcing ``pl.String`` dtype on matching ID columns."""
+    header_cols = pl.read_csv(path, separator="\t", n_rows=0).columns
+    overrides = {c: pl.String for c in string_cols if c in header_cols}
+    return pl.read_csv(path, separator="\t", schema_overrides=overrides or None)
 
 
 def _validate_clr_method(clr_method: str) -> str:
@@ -98,7 +108,7 @@ def apply_clr(
         shutil.copyfile(input_path, raw_long_path)
         output_paths['raw_long'] = raw_long_path
         
-        df_long = pl.read_csv(input_path, separator="\t")
+        df_long = _read_csv_with_string_cols(input_path, [long_sample_col, "Sample"])
         
         # Combine feature columns (e.g., Family, Lv3) into 'FeatureID'
         df_long_combined = _combine_feature_columns(
@@ -134,17 +144,18 @@ def apply_clr(
 
     elif input_format in ('wide', 'unstratified'):
         # --- Case 2: Wide Input (Deterministico) ---
-        df_wide = pl.read_csv(input_path, separator="\t")
+        df_wide = _read_csv_with_string_cols(input_path, [wide_id_col, "Sample", "#SampleID"])
 
         # Identify ID col for sanitization
         target_id_col = wide_id_col
         
         # If the ID columns exists, we remove '|' to avoid errors in Tensor split
-        if target_id_col in df_wide.columns:
-             df_wide = df_wide.with_columns(
+        if target_id_col in df_wide.columns and wide_orientation == "D_N":
+            df_wide = df_wide.with_columns(
                 pl.col(target_id_col)
                 .cast(pl.String)
-                .str.replace_all(r"\|", "_")) # Substitute '|' with '_'
+                .str.replace_all("|", "_", literal=True)
+            )
         
         if wide_orientation == "D_N":
             # Input is D×N (e.g., 'Lv3' | S1 | S2)
@@ -158,6 +169,20 @@ def apply_clr(
                 df_wide_N_D = df_wide.rename({wide_id_col: "Sample"})
             else:
                 df_wide_N_D = df_wide
+            if "Sample" in df_wide_N_D.columns:
+                df_wide_N_D = df_wide_N_D.with_columns(pl.col("Sample").cast(pl.String))
+            if keep_feature_cols_separate:
+                rename_feats = {
+                    c: c.replace("|", "_")
+                    for c in df_wide_N_D.columns
+                    if c != "Sample" and "|" in c
+                }
+                if rename_feats:
+                    logger.warning(
+                        "Replaced literal '|' in %d wide N_D feature header(s) before split export.",
+                        len(rename_feats),
+                    )
+                    df_wide_N_D = df_wide_N_D.rename(rename_feats)
             
         else:
             raise ValueError(
@@ -285,8 +310,9 @@ def _combine_feature_columns(
     
     # Remove any '|' characters in feature columns to avoid confusion and replace with '_'
     df = df.with_columns([
-        pl.col(c).cast(pl.String).str.replace_all(r"\|", "_") 
-        for c in feature_cols])
+        pl.col(c).cast(pl.String).fill_null("Unclassified").str.replace_all("|", "_", literal=True)
+        for c in feature_cols
+    ])
     
     # Multiple feature columns - combine with '|' separator
     df = df.with_columns(
@@ -415,18 +441,33 @@ def _stream_csc_D_N_tsv(
 
 
 def _validate_split_features(feature_names: List[str]) -> Tuple[bool, List[List[str]]]:
-    """Validate that all pipe-delimited FeatureIDs share the same number of levels."""
+    """Validate and normalize pipe-delimited FeatureIDs to a uniform level count."""
     has_pipe = any("|" in f for f in feature_names)
     if not has_pipe or not feature_names:
         return False, []
     split_parts = [f.split("|") for f in feature_names]
     split_lengths = sorted({len(p) for p in split_parts})
     if len(split_lengths) > 1:
-        raise ValueError(
-            f"Inconsistent FeatureID levels detected. "
-            f"Found features with {split_lengths} parts. "
-            f"All features must have the same number of '|' separators."
+        min_levels = split_lengths[0]
+        if min_levels == 1:
+            logger.warning(
+                "Detected mixed single-level and pipe-containing FeatureIDs (part counts=%s); "
+                "keeping FeatureID unsplit in D_N split output.",
+                split_lengths,
+            )
+            return False, []
+        logger.warning(
+            "Detected inconsistent '|' counts in FeatureIDs (part counts=%s); "
+            "normalizing to %d levels by replacing extra internal '|' in the leftmost field with '_'.",
+            split_lengths,
+            min_levels,
         )
+        normalized_parts: List[List[str]] = []
+        for feat in feature_names:
+            parts = feat.rsplit("|", min_levels - 1)
+            parts[0] = parts[0].replace("|", "_")
+            normalized_parts.append(parts)
+        return True, normalized_parts
     return True, split_parts
 
 

@@ -234,12 +234,15 @@ def metagenome_command(args: argparse.Namespace) -> int:
             _validate_output(p, "metagenome", name)
 
         tmp_dir_arg = getattr(args, "tmp_dir", None)
+        tax_arg = getattr(args, "taxonomy_tsv", None)
         run_metagenome_pipeline(
             table_path=paths['table'],
             marker_path=paths['marker'],
             ko_predicted_path=paths['ko'],
             output_dir=output_dir,
             max_nsti=args.max_nsti,
+            taxonomy_tsv=Path(tax_arg) if tax_arg else None,
+            keep_organelles=bool(getattr(args, "keep_organelles", False)),
             conda_env=getattr(args, "conda_env", None),
             tmp_dir=Path(tmp_dir_arg) if tmp_dir_arg else None,
         )
@@ -276,7 +279,8 @@ def merge_command(args: argparse.Namespace) -> int:
         merge_taxonomy_to_table(
             seqtab_norm_gz=Path(args.seqtab_norm_gz),
             taxonomy_tsv=Path(args.taxonomy_tsv),
-            output_dir=get_output_dir(args.output)
+            output_dir=get_output_dir(args.output),
+            keep_organelles=bool(getattr(args, "keep_organelles", False)),
         )
         return 0
     except Exception as e:
@@ -672,6 +676,13 @@ def register_metagenome_command(subparsers):
     p.add_argument("--ko-gz", required=True)
     p.add_argument("-o", "--output")
     p.add_argument("--max-nsti", type=float, default=1.7)
+    p.add_argument("--taxonomy-tsv", default=None, help="Optional taxonomy TSV for organellar/non-prokaryotic ASV filtering")
+    p.add_argument(
+        "--keep-organelles",
+        action="store_true",
+        default=False,
+        help="Retain organellar and non-prokaryotic ASVs (Mitochondria, Chloroplast, Eukaryota)",
+    )
     p.add_argument("--tmp-dir", default=None)
     p.add_argument("--conda-env", default=None)
     p.set_defaults(func=metagenome_command)
@@ -694,6 +705,12 @@ def register_merge_command(subparsers):
     p = subparsers.add_parser("merge", parents=[parent_parser], help="Merge taxonomy")
     p.add_argument("--seqtab-norm-gz", required=True)
     p.add_argument("--taxonomy-tsv", required=True)
+    p.add_argument(
+        "--keep-organelles",
+        action="store_true",
+        default=False,
+        help="Retain organellar and non-prokaryotic ASVs (Mitochondria, Chloroplast, Eukaryota)",
+    )
     p.add_argument("-o", "--output")
     p.set_defaults(func=merge_command)
 
@@ -710,7 +727,7 @@ def register_stratify_pgpt_command(subparsers):
     p.add_argument("-k", "--ko-predictions", required=True)
     p.add_argument("-o", "--output")
     p.add_argument("-l", "--tax-level", default="Genus", choices=['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species'])
-    p.add_argument("--pgpt-level", default="Lv3")
+    p.add_argument("--pgpt-level", default="Lv3", choices=['Lv1', 'Lv2', 'Lv3', 'Lv4', 'Lv5'])
     p.add_argument(
         "--keep-unclassified",
         action="store_true",
@@ -746,7 +763,7 @@ def register_analysis_command(subparsers):
     p.add_argument("--target-col", default=None)
     p.add_argument("--orientation", default="D_N", choices=["D_N", "N_D"])
     p.add_argument("--feature-col-name", default="Lv3")
-    p.add_argument("--input-format", default="wide")
+    p.add_argument("--input-format", default="wide", choices=["wide", "long", "unstratified", "stratified"])
     p.add_argument("--metadata-id-col", default="#SampleID")
     p.add_argument(
         "--clr-method",

@@ -130,24 +130,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
             print(f"\n[INFERENCE ERROR] Backend '{inference_backend_name}' failed: {e}", file=sys.stderr)
             return 1
 
-    # 6. Metagenome Pipeline (Normalization)
-    print("\nStep 5/9: Normalizing abundances...")
-    try:
-        pipeline_outputs = run_metagenome_pipeline(
-            table_path=exported['table'],
-            marker_path=predicted_paths['marker'],
-            ko_predicted_path=predicted_paths['ko'],
-            output_dir=inference_dir,
-            max_nsti=args.max_nsti,
-            conda_env=conda_env,
-            tmp_dir=Path(tmp_dir) if tmp_dir else None,
-        )
-    except (FileNotFoundError, ValueError, RuntimeError, subprocess.CalledProcessError) as e:
-        print(f"\n[PIPELINE ERROR] Normalization failed: {e}", file=sys.stderr)
-        return 1
-
-    # 7. Taxonomy Classification
-    print("\nStep 6/9: Classifying taxonomy...")
+    # 6. Taxonomy Classification (runs before normalization so organelle filtering applies to both unstratified and stratified outputs)
+    keep_organelles = bool(getattr(args, "keep_organelles", False))
+    keep_unclassified = bool(getattr(args, "keep_unclassified", False))
+    print("\nStep 5/9: Classifying taxonomy...")
     try:
         taxonomy_path = classify_taxonomy(
             rep_seqs_path=inputs['sequences'],
@@ -161,6 +147,29 @@ def run_pipeline(args: argparse.Namespace) -> int:
         print(f"\n[TAXONOMY ERROR] Classification failed: {e}", file=sys.stderr)
         return 1
 
+    # 7. Metagenome Pipeline (Normalization + default-ON organelle filtering)
+    print("\nStep 6/9: Normalizing abundances...")
+    try:
+        pipeline_outputs = run_metagenome_pipeline(
+            table_path=exported['table'],
+            marker_path=predicted_paths['marker'],
+            ko_predicted_path=predicted_paths['ko'],
+            output_dir=inference_dir,
+            max_nsti=args.max_nsti,
+            taxonomy_tsv=taxonomy_path,
+            keep_organelles=keep_organelles,
+            conda_env=conda_env,
+            tmp_dir=Path(tmp_dir) if tmp_dir else None,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, subprocess.CalledProcessError) as e:
+        print(f"\n[PIPELINE ERROR] Normalization failed: {e}", file=sys.stderr)
+        return 1
+
+    organelle_summary = pipeline_outputs.get("organelle_filter_summary")
+    if organelle_summary is not None:
+        from pgptracker.stage1_processing.organelle_filter import write_organelle_summary
+        write_organelle_summary(organelle_summary, inputs['output'])
+
     # 8. Merge Taxonomy
     print("\nStep 7/9: Merging taxonomy into feature table...")
     try:
@@ -168,6 +177,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             seqtab_norm_gz=pipeline_outputs['seqtab_norm'],
             taxonomy_tsv=taxonomy_path,
             output_dir=inputs['output'],
+            keep_organelles=keep_organelles,
+            write_organelle_summary=False,
         )
     except (FileNotFoundError, RuntimeError, subprocess.CalledProcessError) as e:
         print(f"\n[MERGE ERROR] Table merging failed: {e}", file=sys.stderr)
@@ -196,6 +207,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 output_dir=inputs['output'],
                 taxonomic_level=args.tax_level,
                 pgpt_level=args.pgpt_level,
+                keep_unclassified=keep_unclassified,
             )
             stratified_output_name = stratified_output.name
         except (FileNotFoundError, ValueError, RuntimeError) as e:

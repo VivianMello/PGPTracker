@@ -1,4 +1,5 @@
 # src/pgptracker/stage2_analysis/diversity.py
+import logging
 import polars as pl
 import numpy as np
 import skbio
@@ -8,6 +9,8 @@ import skbio.stats.distance
 from scipy.spatial.distance import pdist, squareform
 from typing import List, Literal, Dict, Any, Optional
 from pgptracker.utils.profiling_tools.profiler import profile_memory
+
+logger = logging.getLogger(__name__)
 
 # Define the literal type for Pylance/MyPy
 AlphaMetric = Literal['observed_features', 'shannon', 'simpson', 'pielou_e']
@@ -68,6 +71,17 @@ def calculate_alpha_diversity(
     counts_matrix, sample_ids = _prepare_skbio_counts(
         df_wide_N_D_raw, sample_id_col
     )
+    row_totals = np.sum(counts_matrix, axis=1) if counts_matrix.size else np.array([], dtype=np.float64)
+    zero_mask = row_totals <= 0
+    if np.any(zero_mask):
+        zero_samples = [str(sid) for sid, is_zero in zip(sample_ids, zero_mask) if is_zero]
+        preview = zero_samples[:5]
+        logger.warning(
+            "Detected %d all-zero sample(s) in alpha diversity (examples: %s); "
+            "simpson and pielou_e will be recorded as None.",
+            len(zero_samples),
+            preview,
+        )
     
     results_list = []
     for metric in metrics:
@@ -93,16 +107,26 @@ def calculate_alpha_diversity(
                 non_zero_freqs = freqs[freqs > 0]
                 H = -np.sum(non_zero_freqs * np.log2(non_zero_freqs))
                 H_max = np.log2(S)
-                return H / H_max
+                return float(H / H_max)
                 
-            values = [pielou(row) if np.sum(row) > 0 else None for row in counts_matrix]
+            values = [
+                None if (is_zero or (val := pielou(row)) is None or not np.isfinite(val)) else float(val)
+                for row, is_zero in zip(counts_matrix, zero_mask)
+            ]
         
         else:
             # Use skbio's built-in functions for 'observed_features' and 'simpson'
             # Note: skbio.shannon uses base e, so we implemented it manually.
-            values = skbio.diversity.alpha_diversity(
+            raw_values = skbio.diversity.alpha_diversity(
                 metric, counts_matrix, ids=sample_ids
             ).to_list()
+            if metric == 'simpson':
+                values = [
+                    None if (is_zero or v is None or (isinstance(v, float) and np.isnan(v))) else float(v)
+                    for v, is_zero in zip(raw_values, zero_mask)
+                ]
+            else:
+                values = raw_values
         
         for sample, value in zip(sample_ids, values):
             results_list.append({

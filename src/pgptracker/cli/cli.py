@@ -32,8 +32,10 @@ def setup_command(args: argparse.Namespace) -> int:
 
     env_map = {
         ENV_MAP["qiime"]: "qiime2-amplicon-2025.10.yml",
-        ENV_MAP["Picrust2"]: "picrust2.yml",
+        ENV_MAP["phylo"]: "pgptracker-phylo.yml",
     }
+    if getattr(args, "legacy_picrust2", False):
+        env_map[ENV_MAP["Picrust2"]] = "picrust2.yml"
 
     for env_name, yml_filename in env_map.items():
         yml_path = env_files_path / yml_filename
@@ -93,6 +95,12 @@ def create_parser() -> argparse.ArgumentParser:
     # Setup
     setup_parser = subparsers.add_parser("setup", help="Setup environments")
     setup_parser.add_argument("-f", "--force", action="store_true")
+    setup_parser.add_argument(
+        "--legacy-picrust2",
+        action="store_true",
+        default=False,
+        help="Also create the legacy picrust2 conda environment from picrust2.yml",
+    )
     setup_parser.set_defaults(func=setup_command)
 
     # GUI
@@ -192,6 +200,18 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
         help="Deterministic seed recorded in provenance (default: 100)",
     )
     params_group.add_argument("--stratified", action="store_true")
+    params_group.add_argument(
+        "--keep-organelles",
+        action="store_true",
+        default=False,
+        help="Retain organellar and non-prokaryotic ASVs (Mitochondria, Chloroplast, Eukaryota); filtered by default",
+    )
+    params_group.add_argument(
+        "--keep-unclassified",
+        action="store_true",
+        default=False,
+        help="Retain ASVs with null taxonomy as 'Unclassified_<tax_level>' during --stratified output",
+    )
     params_group.add_argument("-l", "--tax-level", default="Genus", choices=['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species'])
     params_group.add_argument("--pgpt-level", default="Lv3", choices=['Lv1', 'Lv2', 'Lv3', 'Lv4', 'Lv5'])
 

@@ -70,3 +70,34 @@ jobs:
 
       - name: Run Stage 3 visualization test suite
         run: pytest tests/unit/test_stage3_viz.py -v
+
+  wheel-smoke:
+    name: Non-Editable Wheel Build & CLI Smoke Test (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and verify isolated install from /tmp
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist/
+          python -m venv /tmp/pgptracker_wheel_venv
+          /tmp/pgptracker_wheel_venv/bin/pip install --upgrade pip
+          /tmp/pgptracker_wheel_venv/bin/pip install dist/pgptracker-*.whl
+          cd /tmp
+          /tmp/pgptracker_wheel_venv/bin/pgptracker --version
+          /tmp/pgptracker_wheel_venv/bin/pgptracker --help > /dev/null
+          for sub in process setup db denoise export infer metagenome classify merge stratify unstratify_pgpt clr analysis validate fetch; do
+            /tmp/pgptracker_wheel_venv/bin/pgptracker "$sub" --help > /dev/null
+          done
+          /tmp/pgptracker_wheel_venv/bin/python -c "import importlib.resources as r; p = r.files('pgptracker') / 'environments' / 'pgptracker-phylo.yml'; assert p.is_file(), f'Missing {p}'"
+

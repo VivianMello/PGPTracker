@@ -22,10 +22,21 @@ import requests
 
 NCBI_EUTILS_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
+ENA_BROWSER_XML_URL = "https://www.ebi.ac.uk/ena/browser/api/xml"
+
+REGION_16S_LABELS = frozenset({"16S", "V4", "V3-V4", "V1-V3", "V4-V5", "V5-V6", "V5-V7"})
+
 # Patterns for region / marker / primer hints in BioProject, SRA, and BioSample text
 REGION_HINT_PATTERNS: Dict[str, re.Pattern[str]] = {
-    "16S": re.compile(r"(?<![A-Za-z0-9])16s(?:\s*r(?:rna|dna))?(?![A-Za-z0-9])", re.IGNORECASE),
-    "ITS": re.compile(r"(?<![A-Za-z0-9])(?:its[12]?|internal\s+transcribed\s+spacer)(?![A-Za-z0-9])", re.IGNORECASE),
+    "16S": re.compile(
+        r"16S(?:\s*r(?:RNA|DNA))?"
+        r"|(?i:(?<![a-z0-9])16s(?:\s*r(?:rna|dna))?(?![0-9])|(?<![0-9])(?:799f|1175r|1193r|338f|907r|1492r)(?![0-9]))"
+    ),
+    "ITS": re.compile(
+        r"(?<![A-Za-z])ITS(?![A-Za-z])"
+        r"|(?:[fg]ITS7|ITS(?:[1-5]F?|1[\-_ ]?F|86F))(?![0-9])"
+        r"|(?i:(?<![a-z])(?:its[1-5]f?|its1[\-_ ]?f|its86f|[fg]its7|internal\s+transcribed\s+spacer)(?![0-9]))"
+    ),
     "18S": re.compile(r"(?<![A-Za-z0-9])18s(?:\s*r(?:rna|dna))?(?![A-Za-z0-9])", re.IGNORECASE),
     "V3-V4": re.compile(
         r"(?<![A-Za-z0-9])(?:v3[\s_\-–/]*v?4|341f|805r|785r)(?![A-Za-z0-9])",
@@ -33,6 +44,18 @@ REGION_HINT_PATTERNS: Dict[str, re.Pattern[str]] = {
     ),
     "V4": re.compile(
         r"(?<!v3-)(?<!v3_)(?<![A-Za-z0-9])v4(?![A-Za-z0-9])(?!-v5)|(?<![A-Za-z0-9])(?:515f|806r)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    "V4-V5": re.compile(
+        r"(?<![A-Za-z0-9])(?:v4[\s_\-–/]*v?5|515f[\s_\-–/]*926r|926r)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    "V5-V7": re.compile(
+        r"(?<![A-Za-z0-9])(?:v5[\s_\-–/]*v?7|799f|1193r)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    "V5-V6": re.compile(
+        r"(?<![A-Za-z0-9])(?:v5[\s_\-–/]*v?6|1175r)(?![A-Za-z0-9])",
         re.IGNORECASE,
     ),
     "V1-V3": re.compile(
@@ -49,7 +72,7 @@ _V4_WITHOUT_806R_RE = re.compile(
 
 
 def extract_region_hints(text: str) -> List[str]:
-    """Extract standardized marker/region hints (16S, ITS, 18S, V3-V4, V4, V1-V3) from text."""
+    """Extract standardized marker/region hints (16S, ITS, 18S, V3-V4, V4, V4-V5, V5-V6, V5-V7, V1-V3)."""
     if not text:
         return []
     found: List[str] = []
@@ -59,6 +82,11 @@ def extract_region_hints(text: str) -> List[str]:
     # When V3-V4 is detected (including 341F/806R), keep V4 only if 515F or a standalone V4 token remains
     if "V3-V4" in found and "V4" in found:
         cleaned = REGION_HINT_PATTERNS["V3-V4"].sub(" ", text)
+        if not _V4_WITHOUT_806R_RE.search(cleaned):
+            found.remove("V4")
+    # Also ensure 16S is excluded from V4 if V4-V5 is explicit without standalone V4
+    if "V4-V5" in found and "V4" in found:
+        cleaned = REGION_HINT_PATTERNS["V4-V5"].sub(" ", text)
         if not _V4_WITHOUT_806R_RE.search(cleaned):
             found.remove("V4")
     return found
@@ -255,17 +283,32 @@ class NCBIClient:
 
         # 3. BioSample XML for all sample attributes
         bs_ids = self.esearch("biosample", f"{acc}[BioProject]", retmax=500)
-        if not bs_ids and sample_accessions:
-            unique_samples = sorted({s.strip() for s in sample_accessions if s and s.strip()})
-            for i in range(0, len(unique_samples), 50):
-                term = " OR ".join(f"{s}[Accession]" for s in unique_samples[i : i + 50])
-                bs_ids.extend(self.esearch("biosample", term, retmax=100))
-
         for i in range(0, len(bs_ids), 100):
             batch = bs_ids[i : i + 100]
             bs_xml = self.efetch_xml("biosample", batch)
             if bs_xml:
                 biosamples.update(parse_biosample_xml(bs_xml))
+
+        # Query any sample_accessions missing from partial BioProject BioSample results
+        if sample_accessions:
+            unique_samples = sorted({s.strip() for s in sample_accessions if s and s.strip()})
+            missing_samples = [s for s in unique_samples if s not in biosamples]
+            if missing_samples:
+                missing_bs_ids: List[str] = []
+                for i in range(0, len(missing_samples), 50):
+                    term = " OR ".join(f"{s}[Accession]" for s in missing_samples[i : i + 50])
+                    missing_bs_ids.extend(self.esearch("biosample", term, retmax=100))
+                new_bs_ids = [bid for bid in dict.fromkeys(missing_bs_ids) if bid not in bs_ids]
+                for i in range(0, len(new_bs_ids), 100):
+                    batch = new_bs_ids[i : i + 100]
+                    bs_xml = self.efetch_xml("biosample", batch)
+                    if bs_xml:
+                        biosamples.update(parse_biosample_xml(bs_xml))
+
+            # ENA Browser Sample XML fallback for remaining missing accessions (e.g. SAMEA*, ERS*)
+            still_missing = [s for s in unique_samples if s not in biosamples]
+            if still_missing:
+                biosamples.update(self.fetch_ena_sample_xml(still_missing))
 
         project_text = " ".join(
             [bioproject_info.get("title", ""), bioproject_info.get("description", "")]
@@ -284,6 +327,44 @@ class NCBIClient:
             cache_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
         return result
+
+    def fetch_ena_sample_xml(self, sample_accessions: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """
+        Fetch sample metadata XML from ENA Browser API in batches of 50.
+
+        Non-fatal on request failures so BioSample gaps never abort the audit.
+        """
+        samples: Dict[str, Dict[str, Any]] = {}
+        unique_accs = sorted({s.strip() for s in sample_accessions if s and s.strip()})
+        for i in range(0, len(unique_accs), 50):
+            batch = unique_accs[i : i + 50]
+            url = f"{ENA_BROWSER_XML_URL}/{','.join(batch)}"
+            xml_text = ""
+            for attempt in range(self.max_retries + 1):
+                self._throttle()
+                try:
+                    resp = self.session.get(url, timeout=self.timeout)
+                    if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                        if attempt < self.max_retries:
+                            self._sleep(self.base_backoff * (2 ** attempt))
+                            continue
+                    if resp.status_code == 404:
+                        break
+                    resp.raise_for_status()
+                    xml_text = resp.text
+                    break
+                except requests.RequestException as exc:
+                    if attempt < self.max_retries:
+                        self._sleep(self.base_backoff * (2 ** attempt))
+                        continue
+                    warnings.warn(
+                        f"ENA Browser Sample XML fallback failed for batch starting with {batch[0]}: {exc}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            if xml_text:
+                samples.update(parse_ena_sample_xml(xml_text))
+        return samples
 
 
 def parse_bioproject_xml(xml_text: str) -> Dict[str, str]:
@@ -400,6 +481,52 @@ def parse_biosample_xml(xml_text: str) -> Dict[str, Dict[str, Any]]:
                 attrs[name] = val
 
         # Extract region/primer hints from all BioSample attribute values
+        attr_text = " ".join(str(v) for v in attrs.values() if v)
+        attrs["_region_hints"] = extract_region_hints(attr_text)
+
+        for sample_id in ids:
+            samples[sample_id] = dict(attrs)
+
+    return samples
+
+
+def parse_ena_sample_xml(xml_text: str) -> Dict[str, Dict[str, Any]]:
+    """
+    Parse ENA Browser Sample XML (``/ena/browser/api/xml/<acc>``) into a mapping
+    of sample accession -> raw attributes (matching ``parse_biosample_xml``).
+    """
+    samples: Dict[str, Dict[str, Any]] = {}
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return samples
+
+    for sample_el in root.findall(".//SAMPLE"):
+        primary_acc = (sample_el.attrib.get("accession") or "").strip()
+        ids: List[str] = [primary_acc] if primary_acc else []
+        for id_el in sample_el.findall("./IDENTIFIERS/PRIMARY_ID") + sample_el.findall("./IDENTIFIERS/EXTERNAL_ID"):
+            val = (id_el.text or "").strip()
+            if val and val not in ids:
+                ids.append(val)
+
+        attrs: Dict[str, Any] = {}
+        if primary_acc:
+            attrs["biosample_accession"] = primary_acc
+
+        title = (sample_el.findtext("./TITLE") or "").strip()
+        if title:
+            attrs["sample_title"] = title
+
+        sci_name = (sample_el.findtext("./SAMPLE_NAME/SCIENTIFIC_NAME") or "").strip()
+        if sci_name:
+            attrs["organism"] = sci_name
+
+        for attr_el in sample_el.findall("./SAMPLE_ATTRIBUTES/SAMPLE_ATTRIBUTE"):
+            tag = (attr_el.findtext("./TAG") or "").strip()
+            val = (attr_el.findtext("./VALUE") or "").strip()
+            if tag:
+                attrs[tag] = val
+
         attr_text = " ".join(str(v) for v in attrs.values() if v)
         attrs["_region_hints"] = extract_region_hints(attr_text)
 

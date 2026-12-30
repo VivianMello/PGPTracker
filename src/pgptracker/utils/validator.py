@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import gzip
 import hashlib
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Set, Union
+from typing import Dict, List, Any, Optional, Sequence, Set, Union
 import numpy as np
 import polars as pl
 from pgptracker.utils.profiling_tools.profiler import profile_memory
@@ -83,10 +83,25 @@ def _detect_separator(path: Path) -> str:
     return ","
 
 
-def _read_tabular_file(path: Path) -> pl.DataFrame:
+def _read_tabular_file(
+    path: Path,
+    string_cols: Optional[Sequence[str]] = None,
+) -> pl.DataFrame:
     """Read a TSV/CSV (optionally .gz) while safely skipping leading '#' comment lines."""
     sep = _detect_separator(path)
     skip_rows = count_leading_comment_rows(path, separator=sep)
+    schema_overrides: Optional[Dict[str, pl.DataType]] = None
+    if string_cols:
+        header_cols = pl.read_csv(
+            path,
+            separator=sep,
+            skip_rows=skip_rows,
+            comment_prefix=None,
+            n_rows=0,
+        ).columns
+        matched = {col: pl.String for col in string_cols if col in header_cols}
+        if matched:
+            schema_overrides = matched
     return pl.read_csv(
         path,
         separator=sep,
@@ -94,6 +109,7 @@ def _read_tabular_file(path: Path) -> pl.DataFrame:
         comment_prefix=None,
         infer_schema_length=10000,
         null_values=["NA", "nan", "NaN", "null", ""],
+        schema_overrides=schema_overrides,
     )
 
 
@@ -480,7 +496,11 @@ def validate_dataset(
         if _check_file_exists_nonempty(t_path, "Input table", report):
             _check_md5_if_expected(t_path, md5_map, report)
             try:
-                df_tbl = _read_tabular_file(t_path)
+                table_id_candidates = [
+                    c for c in (sample_col, feature_col_name, "Sample", "#SampleID", "FeatureID", "OTU/ASV_ID", "ASV_ID")
+                    if c
+                ]
+                df_tbl = _read_tabular_file(t_path, string_cols=table_id_candidates)
             except Exception as exc:
                 report.errors.append(f"Failed to parse input table {t_path.name}: {exc}")
                 df_tbl = None
@@ -564,7 +584,8 @@ def validate_dataset(
         if _check_file_exists_nonempty(m_path, "Metadata", report):
             _check_md5_if_expected(m_path, md5_map, report)
             try:
-                df_meta = _read_tabular_file(m_path)
+                meta_id_candidates = [c for c in (metadata_id_col, "Sample", "#SampleID") if c]
+                df_meta = _read_tabular_file(m_path, string_cols=meta_id_candidates)
             except Exception as exc:
                 report.errors.append(f"Failed to parse metadata {m_path.name}: {exc}")
                 df_meta = None
@@ -585,7 +606,20 @@ def validate_dataset(
                         f"(available: {', '.join(df_meta.columns)})"
                     )
                 else:
-                    meta_samples = set(df_meta[resolved_meta_id].drop_nulls().cast(pl.Utf8).to_list())
+                    meta_id_series = df_meta[resolved_meta_id].drop_nulls().cast(pl.String)
+                    dup_meta = (
+                        pl.DataFrame({"_id": meta_id_series})
+                        .group_by("_id")
+                        .len()
+                        .filter(pl.col("len") > 1)
+                    )
+                    if dup_meta.height > 0:
+                        examples = dup_meta.sort("_id").get_column("_id").head(5).to_list()
+                        report.errors.append(
+                            f"Metadata contains {dup_meta.height} duplicate sample ID(s) in column "
+                            f"'{resolved_meta_id}' (examples: {', '.join(str(x) for x in examples)})."
+                        )
+                    meta_samples = set(meta_id_series.to_list())
                     report.info.append(f"Metadata: {len(meta_samples)} unique samples")
 
                 for col_req, col_label in ((group_col, "group_col"), (target_col, "target_col")):

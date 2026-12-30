@@ -7,6 +7,11 @@ Uses Polars for memory-efficient, streaming processing of large tables.
 import polars as pl
 from pathlib import Path
 from typing import List
+from pgptracker.stage1_processing.organelle_filter import (
+    filter_organelles_df,
+    load_organelle_map,
+    write_organelle_summary as _write_organelle_summary,
+)
 from pgptracker.utils.validator import (
     ASV_ID_CANDIDATES,
     count_leading_comment_rows,
@@ -114,6 +119,9 @@ def merge_taxonomy_to_table(
     seqtab_norm_gz: Path,
     taxonomy_tsv: Path,
     output_dir: Path,
+    *,
+    keep_organelles: bool = False,
+    write_organelle_summary: bool = True,
 ) -> Path:
     """
     Merges PICRUSt2 abundances with QIIME2 taxonomy using Polars.
@@ -121,19 +129,8 @@ def merge_taxonomy_to_table(
     It joins the two tables on their respective ID columns and then uses the 
     `_process_taxonomy_polars` helper to parse the semi-colon-delimited taxonomy 
     string into distinct columns (e.g., 'Kingdom', 'Phylum', 'Genus', etc.). 
-    The entire operation is streamed, and the final, large, merged table is 
-    written directly to disk, avoiding high memory consumption.
-
-    Args:
-        seqtab_norm_gz (Path): Path to the PICRUSt2 normalized abundance table 
-            (e.g., 'seqtab_norm.tsv.gz').
-        taxonomy_tsv (Path): Path to the QIIME2 exported taxonomy file 
-            (e.g., 'taxonomy.tsv').
-        output_dir (Path): The directory to save the final merged file.
-
-    Returns:
-        Path: The path to the final merged and processed TSV file 
-            (e.g., 'norm_wt_feature_table.tsv').
+    Organellar and non-prokaryotic ASVs (Mitochondria, Chloroplast, Eukaryota)
+    are removed by default unless ``keep_organelles=True``.
     """
     
     output_dir = Path(output_dir)
@@ -142,12 +139,16 @@ def merge_taxonomy_to_table(
 
     # Step 1: Scan the normalized feature table (from PICRUSt2)
     seqtab_skip_rows = count_leading_comment_rows(seqtab_norm_gz)
-    df_norm = pl.scan_csv(
-        seqtab_norm_gz,
-        separator='\t',
-        skip_rows=seqtab_skip_rows,
-        comment_prefix=None,
-    ).rename({"normalized": "OTU/ASV_ID"}) # Rename the ID column
+    df_norm = (
+        pl.scan_csv(
+            seqtab_norm_gz,
+            separator='\t',
+            skip_rows=seqtab_skip_rows,
+            comment_prefix=None,
+        )
+        .rename({"normalized": "OTU/ASV_ID"})
+        .with_columns(pl.col("OTU/ASV_ID").cast(pl.String))
+    )
     
     # Step 2: Scan the taxonomy table (from QIIME2)
     # FIX: Removed comment_prefix="#". The header starts with #, so we must read it as a header, not a comment.
@@ -173,6 +174,7 @@ def merge_taxonomy_to_table(
         rename_map["Confidence"] = "confidence"
     if rename_map:
         df_tax = df_tax.rename(rename_map)
+    df_tax = df_tax.with_columns(pl.col("OTU/ASV_ID").cast(pl.String))
     
     # Step 3: Join the two lazyframes
     print(" \n -> Merging taxonomy and normalized table using Polars...")
@@ -181,21 +183,29 @@ def merge_taxonomy_to_table(
     # Step 4: Process taxonomy strings into columns (includes fallback logic)
     processed_lazy = _process_taxonomy_polars(df_joined)
 
-    # Step 5: Collect (stream) and write final TSV
-    # Sorting by taxonomy ensures consistency and easier downstream analysis/viewing
-    processed_lazy.sort(TAXONOMY_COLS, nulls_last=True).collect(engine="streaming").write_csv(
-        final_processed_tsv, separator='\t')
+    # Step 5: Collect (stream), apply organelle filtering (idempotent if already filtered upstream), and write final TSV
+    df_merged = processed_lazy.sort(TAXONOMY_COLS, nulls_last=True).collect(engine="streaming")
+    tax_and_id_cols = set(TAXONOMY_COLS) | {"OTU/ASV_ID"}
+    sample_cols = [c for c in df_merged.columns if c not in tax_and_id_cols]
+    organelle_map = load_organelle_map(taxonomy_tsv)
+    df_merged, organelle_summary = filter_organelles_df(
+        df_merged,
+        id_col="OTU/ASV_ID",
+        sample_cols=sample_cols,
+        organelle_map=organelle_map,
+        keep_organelles=keep_organelles,
+        context="merge_taxonomy_to_table",
+    )
+    if write_organelle_summary:
+        _write_organelle_summary(organelle_summary, output_dir)
+
+    df_merged.write_csv(final_processed_tsv, separator='\t')
     
     _validate_output(final_processed_tsv, "Polars Merge", "final processed table")
 
     # Step 6: Print Snippets
-    cols = processed_lazy.collect_schema().names()[:9]
-    snippet_df = pl.read_csv(
-        final_processed_tsv,
-        separator='\t',
-        columns=cols, # Read only first 9 columns
-        n_rows=3, # Read only 3 rows
-    )
+    cols = df_merged.columns[:9]
+    snippet_df = df_merged.select(cols).head(3)
     print("\n--- Data head, first 9 columns and first 3 rows---")
     with pl.Config(set_fmt_str_lengths=20, tbl_width_chars=160,tbl_rows=3,
                     tbl_cols=9,tbl_hide_dataframe_shape=True,

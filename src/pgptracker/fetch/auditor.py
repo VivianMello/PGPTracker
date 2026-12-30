@@ -17,7 +17,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from pgptracker.fetch.ncbi_client import extract_region_hints
+from pgptracker.fetch.ncbi_client import REGION_16S_LABELS, extract_region_hints
 
 ASSAY_16S = "16S_AMPLICON"
 ASSAY_ITS = "ITS_OR_FUNGI"
@@ -31,17 +31,28 @@ _TRANSCRIPTOME_SOURCES = {"TRANSCRIPTOMIC", "METATRANSCRIPTOMIC", "TRANSCRIPTOMI
 _WGS_STRATEGIES = {"WGS", "WGA", "WXS", "WCS", "CLONE", "POOLCLONE", "FINISHING"}
 _BRAZIL_RE = re.compile(r"(?<![A-Za-z0-9])bra[sz]il(?![A-Za-z0-9])", re.IGNORECASE)
 _FUNGI_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:its[12]?|fungi|fungal|mycobiome|mycota|yeast|ascomycota|basidiomycota)(?![A-Za-z0-9])",
-    re.IGNORECASE,
+    r"(?<![A-Za-z])ITS(?![A-Za-z])"
+    r"|(?:[fg]ITS7|ITS(?:[1-5]F?|1[\-_ ]?F|86F))(?![0-9])"
+    r"|(?i:(?<![a-z])(?:its[1-5]f?|its1[\-_ ]?f|its86f|[fg]its7|internal\s+transcribed\s+spacer)(?![0-9]))"
+    r"|(?i:(?<![A-Za-z0-9])(?:fungi|fungal|mycobiome|mycota|yeast|ascomycota|basidiomycota)(?![A-Za-z0-9]))"
 )
 _16S_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:16s|v1[\-_ ]?v?3|v3[\-_ ]?v?4|v4|v4[\-_ ]?v?5|515f|806r|341f|805r|27f)(?![A-Za-z0-9])",
-    re.IGNORECASE,
+    r"16S(?:\s*r(?:RNA|DNA))?"
+    r"|(?i:(?<![a-z0-9])16s(?:\s*r(?:rna|dna))?(?![0-9])"
+    r"|(?<![A-Za-z0-9])(?:v1[\-_ ]?v?3|v3[\-_ ]?v?4|v4|v4[\-_ ]?v?5|v5[\-_ ]?v?6|v5[\-_ ]?v?7"
+    r"|515f|806r|341f|805r|27f|338f|799f|907r|1175r|1193r|1492r)(?![A-Za-z0-9]))"
 )
 _OTHER_MARKER_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:18s|coi|cox1|rbcl|matk|28s|trnl|nifh|amoa|gyrb)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+
+
+def _detect_marker_flags(text: str, hints: Sequence[str]) -> Tuple[bool, bool, bool]:
+    has_its = "ITS" in hints or bool(_FUNGI_RE.search(text))
+    has_16s = any(h in REGION_16S_LABELS for h in hints) or bool(_16S_RE.search(text))
+    has_other = "18S" in hints or bool(_OTHER_MARKER_RE.search(text))
+    return has_its, has_16s, has_other
 
 
 def classify_run(
@@ -62,19 +73,30 @@ def classify_run(
     selection = (run.get("library_selection") or sra_meta.get("library_selection") or "").upper()
     sci_name = str(run.get("scientific_name") or "")
 
-    run_text_parts = [
-        sci_name,
-        str(sra_meta.get("experiment_title") or ""),
-        str(sra_meta.get("design_description") or ""),
-        str(sra_meta.get("library_name") or ""),
-        str(sra_meta.get("sample_title") or ""),
-        str(biosample_meta.get("sample_title") or ""),
+    # Primary run-specific fields (prioritized when conflicting 16S + ITS mentions exist)
+    primary_parts = [
         str(biosample_meta.get("target_gene") or ""),
         str(biosample_meta.get("target_subfragment") or ""),
         str(biosample_meta.get("pcr_primers") or ""),
+        str(sra_meta.get("library_name") or run.get("library_name") or ""),
+        str(run.get("sample_alias") or ""),
+        str(sra_meta.get("sample_title") or run.get("sample_title") or ""),
+        str(biosample_meta.get("sample_title") or ""),
     ]
-    run_text = " ".join(p for p in run_text_parts if p)
+    secondary_parts = [
+        sci_name,
+        str(sra_meta.get("experiment_title") or run.get("experiment_title") or ""),
+        str(sra_meta.get("design_description") or ""),
+    ]
+    primary_text = " ".join(p for p in primary_parts if p)
+    run_text = " ".join(p for p in (primary_parts + secondary_parts) if p)
 
+    primary_hints = list(
+        dict.fromkeys(
+            extract_region_hints(primary_text)
+            + list(biosample_meta.get("_region_hints") or [])
+        )
+    )
     run_hints = list(
         dict.fromkeys(
             extract_region_hints(run_text)
@@ -89,7 +111,9 @@ def classify_run(
 
     # 2. WGS / Shotgun metagenomics
     if strategy in _WGS_STRATEGIES or (
-        strategy not in ("AMPLICON", "") and selection in ("RANDOM", "RANDOM PCR") and "16S" not in run_hints
+        strategy not in ("AMPLICON", "")
+        and selection in ("RANDOM", "RANDOM PCR")
+        and not any(h in REGION_16S_LABELS for h in run_hints)
     ):
         return ASSAY_WGS, run_hints
     if strategy == "" and source == "METAGENOMIC" and selection == "RANDOM":
@@ -98,9 +122,15 @@ def classify_run(
     # 3. Amplicon runs (explicit strategy, PCR selection, or clear marker hints)
     is_amplicon = strategy == "AMPLICON" or selection == "PCR" or bool(run_hints)
     if is_amplicon:
-        has_its = "ITS" in run_hints or bool(_FUNGI_RE.search(run_text))
-        has_16s = any(h in ("16S", "V4", "V3-V4", "V1-V3") for h in run_hints) or bool(_16S_RE.search(run_text))
-        has_other = "18S" in run_hints or bool(_OTHER_MARKER_RE.search(run_text))
+        has_its, has_16s, has_other = _detect_marker_flags(run_text, run_hints)
+
+        # Resolve conflicts using primary run-specific marker fields first
+        if has_its and has_16s:
+            p_its, p_16s, _ = _detect_marker_flags(primary_text, primary_hints)
+            if p_its and not p_16s:
+                return ASSAY_ITS, run_hints
+            if p_16s and not p_its:
+                return ASSAY_16S, run_hints
 
         if has_its and not has_16s:
             return ASSAY_ITS, run_hints
@@ -109,11 +139,16 @@ def classify_run(
         if has_other:
             return ASSAY_OTHER_AMPLICON, run_hints
 
-        # Fall back to project-level hints only when run-level markers are silent
-        if "ITS" in project_hints and "16S" not in project_hints:
-            return ASSAY_ITS, list(dict.fromkeys(run_hints + project_hints))
-        if any(h in ("16S", "V4", "V3-V4", "V1-V3") for h in project_hints):
-            return ASSAY_16S, list(dict.fromkeys(run_hints + project_hints))
+        # Fall back to project-level hints (including ENA study_title) only when run-level markers are silent
+        fallback_hints = list(
+            dict.fromkeys(project_hints + extract_region_hints(str(run.get("study_title") or "")))
+        )
+        proj_has_its = "ITS" in fallback_hints
+        proj_has_16s = any(h in REGION_16S_LABELS for h in fallback_hints)
+        if proj_has_its and not proj_has_16s:
+            return ASSAY_ITS, list(dict.fromkeys(run_hints + fallback_hints))
+        if proj_has_16s and not proj_has_its:
+            return ASSAY_16S, list(dict.fromkeys(run_hints + fallback_hints))
         return ASSAY_OTHER_AMPLICON, run_hints
 
     return ASSAY_UNKNOWN, run_hints
@@ -186,6 +221,7 @@ def audit_bioproject(
     total_bytes = 0
     sra_fallback_runs: List[str] = []
     anomalous_paired_runs: List[str] = []
+    silent_amplicon_runs: List[str] = []
 
     raw_meta_rows: List[Dict[str, Any]] = []
     raw_attr_keys: List[str] = []
@@ -200,6 +236,10 @@ def audit_bioproject(
             run, sra_meta=sra_meta, biosample_meta=bs_meta, project_hints=project_hints
         )
         assay_counts[assay_class] += 1
+        strategy_u = (run.get("library_strategy") or sra_meta.get("library_strategy") or "").upper()
+        selection_u = (run.get("library_selection") or sra_meta.get("library_selection") or "").upper()
+        if assay_class == ASSAY_OTHER_AMPLICON and not region_hints and (strategy_u == "AMPLICON" or selection_u == "PCR"):
+            silent_amplicon_runs.append(run_acc)
         layout = (run.get("library_layout") or "UNKNOWN").upper()
         layout_counts[layout] += 1
 
@@ -222,7 +262,7 @@ def audit_bioproject(
             "assay_class": assay_class,
             "region_hints": region_hints,
             "biosample_attrs": {k: v for k, v in bs_meta.items() if not k.startswith("_")},
-            "experiment_title": sra_meta.get("experiment_title", ""),
+            "experiment_title": sra_meta.get("experiment_title") or run.get("experiment_title") or "",
         }
         enriched_runs.append(enriched)
 
@@ -284,6 +324,11 @@ def audit_bioproject(
     if needs_sra_tools_fallback:
         warnings_list.append(
             f"{len(sra_fallback_runs)} run(s) lack direct ENA fastq_ftp URLs (needs_sra_tools_fallback=true)."
+        )
+    if silent_amplicon_runs:
+        warnings_list.append(
+            f"{len(silent_amplicon_runs)} AMPLICON/PCR run(s) lack marker/region metadata "
+            f"(classified as OTHER_AMPLICON): {', '.join(silent_amplicon_runs[:10])}"
         )
     if len(raw_attr_keys) == 0:
         warnings_list.append("No BioSample attributes were retrieved from NCBI for these runs.")
@@ -369,6 +414,7 @@ def audit_bioproject(
         "is_mixed_bioproject": is_mixed_bioproject,
         "has_layout_mismatch": has_layout_mismatch,
         "anomalous_paired_runs": anomalous_paired_runs,
+        "silent_amplicon_runs": silent_amplicon_runs,
         "needs_sra_tools_fallback": needs_sra_tools_fallback,
         "sra_fallback_runs": sra_fallback_runs,
         "estimated_bytes": total_bytes,
