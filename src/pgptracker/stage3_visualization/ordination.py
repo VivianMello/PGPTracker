@@ -184,6 +184,8 @@ def build_pca_biplot(
     top_load["display"] = top_load.index.map(format_pgpt_name)
 
     plot_df = scores[["PC1", "PC2"]].join(meta_df[[group_col]], how="inner")
+    if plot_df.empty:
+        return []
     groups = sorted(plot_df[group_col].dropna().astype(str).unique().tolist())
     emp_pref = ["dry lake", "agricultural soil", "plant-associated habitat", "biofilter", "extreme high temperature habitat"]
     if all(g in groups for g in emp_pref):

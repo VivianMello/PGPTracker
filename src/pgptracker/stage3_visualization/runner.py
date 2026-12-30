@@ -5,11 +5,14 @@ optional CVD QA sheets, and standalone offline HTML report.
 
 from __future__ import annotations
 
+import logging
 import pathlib
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 from pgptracker.stage3_visualization.circular import (
     build_chord_family_pgpt,
@@ -55,29 +58,92 @@ class Stage3Result:
     font_path: str = ""
 
 
+def _read_tsv_preserve_ids(
+    path: pathlib.Path,
+    *,
+    index_col: Optional[int] = None,
+    id_cols: Sequence[str] = ("Sample", "#SampleID", "Feature", "FeatureID", "OTU/ASV_ID"),
+    na_values: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
+    """Read a TSV while keeping sample/feature ID columns and headers as strings."""
+    kwargs: dict = {"sep": "\t", "low_memory": False}
+    if na_values is not None:
+        kwargs["na_values"] = list(na_values)
+    header_cols = list(pd.read_csv(path, sep="\t", nrows=0).columns)
+    dtype_map: dict = {c: str for c in header_cols if c in id_cols}
+    if index_col is not None and 0 <= index_col < len(header_cols):
+        dtype_map[header_cols[index_col]] = str
+    if dtype_map:
+        kwargs["dtype"] = dtype_map
+    df = pd.read_csv(path, **kwargs)
+    df.columns = [str(c) for c in df.columns]
+    if index_col is not None and 0 <= index_col < len(df.columns):
+        idx_name = df.columns[index_col]
+        df[idx_name] = df[idx_name].astype(str)
+        df = df.set_index(idx_name)
+    return df
+
+
 def _load_clr_table(stage2_dir: pathlib.Path) -> Optional[pd.DataFrame]:
     """Load CLR table oriented as features x samples from Stage 2 exports or normalization dir."""
     phylo_clr = stage2_dir / "exports" / "r_phyloseq" / "clr_table.tsv"
     if phylo_clr.exists():
-        return pd.read_csv(phylo_clr, sep="\t", index_col=0)
-    dn_clr = stage2_dir / "normalization" / "clr_wide_D_N_split_data.tsv"
-    if dn_clr.exists():
-        df = pd.read_csv(dn_clr, sep="\t")
-        id_col = df.columns[0]
-        return df.set_index(id_col)
+        return _read_tsv_preserve_ids(phylo_clr, index_col=0)
     nd_clr = stage2_dir / "normalization" / "clr_wide_N_D_data.tsv"
     if nd_clr.exists():
-        df = pd.read_csv(nd_clr, sep="\t")
+        df = _read_tsv_preserve_ids(nd_clr)
         id_col = "Sample" if "Sample" in df.columns else df.columns[0]
-        return df.set_index(id_col).T
+        df[id_col] = df[id_col].astype(str)
+        out = df.set_index(id_col).T
+        out.columns = [str(c) for c in out.columns]
+        return out
     norm_dir = stage2_dir / "normalization"
     if norm_dir.exists():
         cands = sorted(norm_dir.glob("clr_wide_N_D*.tsv"))
         if cands:
-            df = pd.read_csv(cands[0], sep="\t")
+            df = _read_tsv_preserve_ids(cands[0])
             id_col = "Sample" if "Sample" in df.columns else df.columns[0]
-            return df.set_index(id_col).T
+            df[id_col] = df[id_col].astype(str)
+            out = df.set_index(id_col).T
+            out.columns = [str(c) for c in out.columns]
+            return out
+    dn_clr = stage2_dir / "normalization" / "clr_wide_D_N_split_data.tsv"
+    if dn_clr.exists():
+        df = _read_tsv_preserve_ids(dn_clr)
+        level_cols = [c for c in df.columns if c.startswith("Feature_Level_")]
+        if level_cols:
+            feat_idx = df[level_cols].fillna("Unclassified").astype(str).agg("|".join, axis=1)
+            df = df.drop(columns=level_cols)
+            df.index = feat_idx
+            return df
+        id_col = df.columns[0]
+        return df.set_index(id_col)
     return None
+
+
+def _load_stratified_from_raw_wide(
+    stratified_dir: pathlib.Path,
+) -> tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+    """Fallback loader for stratified Stage 2 runs executed without --export-r."""
+    raw_nd = stratified_dir / "normalization" / "raw_wide_N_D_data.tsv"
+    if not raw_nd.exists():
+        return None, None
+    df = _read_tsv_preserve_ids(raw_nd)
+    id_col = "Sample" if "Sample" in df.columns else df.columns[0]
+    df[id_col] = df[id_col].astype(str)
+    otu = df.set_index(id_col).T
+    otu.columns = [str(c) for c in otu.columns]
+    taxons: List[str] = []
+    pgpts: List[str] = []
+    for feat in otu.index.astype(str):
+        if "|" in feat:
+            t_part, p_part = feat.rsplit("|", 1)
+        else:
+            t_part, p_part = "Unassigned", feat
+        taxons.append(t_part)
+        pgpts.append(p_part)
+    tax = pd.DataFrame({"Taxon": taxons, "PGPT": pgpts}, index=otu.index)
+    return otu, tax
 
 
 def _load_metadata(stage2_dir: pathlib.Path, metadata_path: Optional[pathlib.Path]) -> Optional[pd.DataFrame]:
@@ -87,12 +153,23 @@ def _load_metadata(stage2_dir: pathlib.Path, metadata_path: Optional[pathlib.Pat
         path = cand if cand.exists() else None
     if path is None or not path.exists():
         return None
-    df = pd.read_csv(path, sep="\t", na_values=["NA", "nan", "NaN", "null", ""])
+    df = _read_tsv_preserve_ids(path, na_values=["NA", "nan", "NaN", "null", ""])
     if "Sample" in df.columns:
-        return df.set_index("Sample")
-    if "#SampleID" in df.columns:
-        return df.set_index("#SampleID")
-    return df.set_index(df.columns[0])
+        id_col = "Sample"
+    elif "#SampleID" in df.columns:
+        id_col = "#SampleID"
+    else:
+        id_col = df.columns[0]
+    df[id_col] = df[id_col].astype(str)
+    df = df.set_index(id_col)
+    if df.index.has_duplicates:
+        dup_ids = sorted(set(df.index[df.index.duplicated()].tolist()))
+        logger.warning(
+            "Duplicate Sample ID(s) detected in metadata (%s); keeping first occurrence.",
+            dup_ids[:10],
+        )
+        df = df[~df.index.duplicated(keep="first")]
+    return df
 
 
 def run_stage3_visualization(
@@ -147,7 +224,18 @@ def run_stage3_visualization(
     da_df = pd.read_csv(da_path, sep="\t") if da_path.exists() else None
 
     raw_otu_p = stage2_dir / "exports" / "r_phyloseq" / "otu_table.tsv"
-    raw_otu_df = pd.read_csv(raw_otu_p, sep="\t", index_col=0) if raw_otu_p.exists() else None
+    if raw_otu_p.exists():
+        raw_otu_df = _read_tsv_preserve_ids(raw_otu_p, index_col=0)
+    else:
+        raw_nd_p = stage2_dir / "normalization" / "raw_wide_N_D_data.tsv"
+        if raw_nd_p.exists():
+            _raw_nd = _read_tsv_preserve_ids(raw_nd_p)
+            _id_c = "Sample" if "Sample" in _raw_nd.columns else _raw_nd.columns[0]
+            _raw_nd[_id_c] = _raw_nd[_id_c].astype(str)
+            raw_otu_df = _raw_nd.set_index(_id_c).T
+            raw_otu_df.columns = [str(c) for c in raw_otu_df.columns]
+        else:
+            raw_otu_df = None
 
     boruta_p = stage2_dir / "machine_learning" / "boruta_selection.tsv"
     if not boruta_p.exists():
@@ -155,10 +243,10 @@ def run_stage3_visualization(
     boruta_df = pd.read_csv(boruta_p, sep="\t") if boruta_p.exists() else None
 
     alpha_p = stage2_dir / "diversity" / "alpha_diversity.tsv"
-    alpha_df = pd.read_csv(alpha_p, sep="\t") if alpha_p.exists() else None
+    alpha_df = _read_tsv_preserve_ids(alpha_p) if alpha_p.exists() else None
 
     pca_scores_p = stage2_dir / "diversity" / "pca_scores.tsv"
-    pca_scores_df = pd.read_csv(pca_scores_p, sep="\t") if pca_scores_p.exists() else None
+    pca_scores_df = _read_tsv_preserve_ids(pca_scores_p) if pca_scores_p.exists() else None
     var_p = stage2_dir / "diversity" / "pca_variance.tsv"
     pca_variance_df = pd.read_csv(var_p, sep="\t") if var_p.exists() else None
 
@@ -171,8 +259,11 @@ def run_stage3_visualization(
         otu_p = sdir / "exports" / "r_phyloseq" / "otu_table.tsv"
         tax_p = sdir / "exports" / "r_phyloseq" / "tax_table.tsv"
         if otu_p.exists() and tax_p.exists():
-            strat_otu = pd.read_csv(otu_p, sep="\t", index_col=0)
-            strat_tax = pd.read_csv(tax_p, sep="\t", index_col=0)
+            strat_otu = _read_tsv_preserve_ids(otu_p, index_col=0)
+            strat_tax = _read_tsv_preserve_ids(tax_p, index_col=0)
+        else:
+            strat_otu, strat_tax = _load_stratified_from_raw_wide(sdir)
+        if strat_otu is not None and strat_tax is not None:
             if include_redundancy:
                 redundancy_df, red_files = build_functional_redundancy(
                     strat_otu, strat_tax, out_dir,
@@ -214,15 +305,21 @@ def run_stage3_visualization(
     # PCA biplot (prefers diversity/pca_loadings.tsv + pca_variance.tsv)
     if pca_scores_df is not None and meta_df is not None and group_col in meta_df.columns:
         load_p = stage2_dir / "diversity" / "pca_loadings.tsv"
-        perm_res = parse_permanova_txt(stage2_dir / "diversity" / "permanova_results.txt")
-        result.written_files += build_pca_biplot(
-            pca_scores_df, meta_df, group_col, out_dir,
-            clr_df=clr_df,
-            pca_loadings_df=pd.read_csv(load_p, sep="\t") if load_p.exists() else None,
-            pca_variance_df=pca_variance_df,
-            permanova_res=perm_res,
-            journal=journal, formats=formats, dpi=dpi,
-        )
+        has_precomputed_pca = load_p.exists() and pca_variance_df is not None
+        if not has_precomputed_pca and clr_df is None:
+            logger.warning(
+                "Skipping PCA biplot: missing pca_loadings.tsv/pca_variance.tsv and CLR table."
+            )
+        else:
+            perm_res = parse_permanova_txt(stage2_dir / "diversity" / "permanova_results.txt")
+            result.written_files += build_pca_biplot(
+                pca_scores_df, meta_df, group_col, out_dir,
+                clr_df=clr_df,
+                pca_loadings_df=pd.read_csv(load_p, sep="\t") if load_p.exists() else None,
+                pca_variance_df=pca_variance_df,
+                permanova_res=perm_res,
+                journal=journal, formats=formats, dpi=dpi,
+            )
 
     # Alpha diversity & ML importance
     if alpha_df is not None and meta_df is not None and group_col in meta_df.columns:

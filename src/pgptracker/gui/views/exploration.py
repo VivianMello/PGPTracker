@@ -95,9 +95,7 @@ def render():
     if is_stratified:
         for col in feature_cols:
             if '|' in col:
-                parts = col.split('|')
-                taxon = parts[0]
-                pgpt = '|'.join(parts[1:])  # In case there are multiple pipes
+                taxon, pgpt = col.rsplit('|', 1)
                 if taxon not in taxon_list:
                     taxon_list.append(taxon)
                 if pgpt not in pgpt_list:
@@ -237,11 +235,17 @@ def render():
 
                 # Find all columns that match the selected entity
                 if view_by == "Taxon":
-                    # Get all columns starting with "taxon|"
-                    matching_cols = [col for col in feature_cols if col.startswith(feature_col + '|')]
+                    # Get all columns whose taxon prefix (before last '|') equals feature_col
+                    matching_cols = [
+                        col for col in feature_cols
+                        if '|' in col and col.rsplit('|', 1)[0] == feature_col
+                    ]
                 else:  # PGPT
-                    # Get all columns ending with "|pgpt"
-                    matching_cols = [col for col in feature_cols if col.endswith('|' + feature_col)]
+                    # Get all columns whose PGPT suffix (after last '|') equals feature_col
+                    matching_cols = [
+                        col for col in feature_cols
+                        if '|' in col and col.rsplit('|', 1)[1] == feature_col
+                    ]
 
                 if matching_cols:
                     # Aggregate abundances across matching columns for each sample
@@ -472,7 +476,7 @@ def render():
                     col_x_source = all_entities[entity_x]
                     df_x = (
                         df_merged
-                        .filter(pl.col(col_x_source) == entity_x)
+                        .filter(pl.col(col_x_source).cast(pl.String) == entity_x)
                         .group_by("Sample")
                         .agg(agg_func_fallback.alias("Value_X"))
                     )
@@ -480,7 +484,7 @@ def render():
                     col_y_source = all_entities[entity_y]
                     df_y = (
                         df_merged
-                        .filter(pl.col(col_y_source) == entity_y)
+                        .filter(pl.col(col_y_source).cast(pl.String) == entity_y)
                         .group_by("Sample")
                         .agg(agg_func_fallback.alias("Value_Y"))
                     )
@@ -536,10 +540,16 @@ def render():
                 )
 
             # Aggregate columns for selected taxon and PGPT
-            # Find all columns for the taxon (all PGPTs for this taxon)
-            taxon_cols = [col for col in feature_cols if col.startswith(selected_taxon + '|')]
-            # Find all columns for the PGPT (all taxons with this PGPT)
-            pgpt_cols = [col for col in feature_cols if col.endswith('|' + selected_pgpt)]
+            # Find all columns for the taxon (prefix before last '|')
+            taxon_cols = [
+                col for col in feature_cols
+                if '|' in col and col.rsplit('|', 1)[0] == selected_taxon
+            ]
+            # Find all columns for the PGPT (suffix after last '|')
+            pgpt_cols = [
+                col for col in feature_cols
+                if '|' in col and col.rsplit('|', 1)[1] == selected_pgpt
+            ]
 
             if taxon_cols and pgpt_cols:
                 # Create aggregated dataframe

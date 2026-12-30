@@ -132,24 +132,40 @@ def build_circular_pgpt(
     df = da_df.copy()
     df["Lv2"] = df["Feature"].map(lambda f: get_lv2_category(f, lv3_map))
     df["display"] = df["Feature"].map(format_pgpt_name)
-    df["neglog10_q"] = -np.log10(np.clip(df["q_value"].astype(float), 1e-300, 1.0))
-    df["eff_abs"] = df[eff_col].astype(float).abs() if has_eff else np.nan
-    df["sort_key"] = df["eff_abs"].fillna(df["neglog10_q"])
+    df["neglog10_q"] = -np.log10(np.clip(pd.to_numeric(df["q_value"], errors="coerce").astype(float), 1e-300, 1.0))
+    df["eff_abs"] = pd.to_numeric(df[eff_col], errors="coerce").astype(float).abs() if has_eff else np.nan
+    df["sort_key"] = df["eff_abs"].fillna(df["neglog10_q"]).fillna(0.0)
 
     if top_n is not None and len(df) > top_n:
         df = df.sort_values(["sort_key", "neglog10_q"], ascending=[False, False]).head(top_n).copy()
 
-    n_sig = int((df["q_value"].astype(float) < 0.05).sum())
-    nlq_min, nlq_max = float(df["neglog10_q"].min()), float(df["neglog10_q"].max())
+    n_sig = int((pd.to_numeric(df["q_value"], errors="coerce").astype(float) < 0.05).sum())
+    nlq_finite = df["neglog10_q"].to_numpy(dtype=float)
+    nlq_finite = nlq_finite[np.isfinite(nlq_finite)]
+    if nlq_finite.size > 0:
+        nlq_min, nlq_max = float(nlq_finite.min()), float(nlq_finite.max())
+        nlq_axis_max = max(2.0, float(math.ceil(nlq_max)))
+    else:
+        nlq_min, nlq_max = 0.0, 0.0
+        nlq_axis_max = 2.0
+    df["neglog10_q"] = df["neglog10_q"].fillna(0.0)
+
     if has_eff:
-        eff_min, eff_max = float(df["eff_abs"].min()), float(df["eff_abs"].max())
-        eff_axis_max = max(0.1, math.ceil(eff_max * 10.0) / 10.0) if eff_col == "epsilon_sq" else max(0.5, math.ceil(eff_max * 10.0) / 10.0)
-        if eff_col == "epsilon_sq" and eff_axis_max < 0.70 and eff_max <= 0.70:
-            eff_axis_max = 0.70
+        eff_finite = df["eff_abs"].to_numpy(dtype=float)
+        eff_finite = eff_finite[np.isfinite(eff_finite)]
+        if eff_finite.size > 0:
+            eff_min, eff_max = float(eff_finite.min()), float(eff_finite.max())
+            eff_axis_max = max(0.1, math.ceil(eff_max * 10.0) / 10.0) if eff_col == "epsilon_sq" else max(0.5, math.ceil(eff_max * 10.0) / 10.0)
+            if eff_col == "epsilon_sq" and eff_axis_max < 0.70 and eff_max <= 0.70:
+                eff_axis_max = 0.70
+            df["eff_abs"] = df["eff_abs"].fillna(0.0)
+        else:
+            has_eff = False
+            eff_min = eff_max = 0.0
+            eff_axis_max = 1.0
     else:
         eff_min = eff_max = 0.0
         eff_axis_max = 1.0
-    nlq_axis_max = max(2.0, float(math.ceil(nlq_max)))
 
     ordered_lv2 = [k for k in LV2_META if k in set(df["Lv2"])]
     sectors = {lv2: int((df["Lv2"] == lv2).sum()) for lv2 in ordered_lv2}
@@ -461,6 +477,8 @@ def build_chord_family_pgpt(
     all_lv2 = [k for k in LV2_META if k in mat.columns]
     omitted_lv2 = [LV2_META[k]["label"] for k in all_lv2 if k not in active_lv2]
     kept_lv2 = [k for k in all_lv2 if k in active_lv2]
+    if not kept_lv2:
+        return []
 
     lv2_labels = [LV2_META[k]["label"] for k in kept_lv2]
     label_to_lv2 = {LV2_META[k]["label"]: k for k in kept_lv2}
@@ -472,6 +490,8 @@ def build_chord_family_pgpt(
             val = float(mat.loc[fam, lv2])
             sq.loc[fam, lbl] = val
             sq.loc[lbl, fam] = val
+    if float(sq.to_numpy(dtype=float).sum()) <= 0.0:
+        return []
 
     cmap: Dict[str, str] = {fam: "#CFD8DC" for fam in top_fams}
     for lv2 in kept_lv2:

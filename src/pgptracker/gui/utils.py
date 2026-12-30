@@ -2,13 +2,18 @@
 Utility functions for data loading and processing.
 """
 
+import logging
 import streamlit as st
 import polars as pl
 from pathlib import Path
 from typing import Optional, Tuple, List
 
+logger = logging.getLogger(__name__)
 
-_ID_STRING_COLS = ("Sample", "#SampleID", "OTU/ASV_ID", "#OTU ID", "Feature", "FeatureID", "Lv3")
+_ID_STRING_COLS = (
+    "Sample", "SampleID", "sample", "sampleID", "sample_id", "SAMPLE",
+    "#SampleID", "sample_name", "OTU/ASV_ID", "#OTU ID", "Feature", "FeatureID", "Lv3",
+)
 _GUI_NULL_VALUES = ["NA", "nan", "NaN", "null", ""]
 
 
@@ -54,7 +59,7 @@ def load_uploaded_file(uploaded_file) -> pl.DataFrame:
     """
     # Determine separator based on file extension
     filename = uploaded_file.name.lower()
-    separator = "," if filename.endswith(".csv") else "\t"
+    separator = "," if (filename.endswith(".csv") or filename.endswith(".csv.gz")) else "\t"
 
     header_cols = pl.read_csv(
         uploaded_file,
@@ -286,6 +291,27 @@ def merge_data(
                 alt_name = f"Sample_orig_{idx}"
             df_clr = df_clr.rename({"Sample": alt_name})
         df_clr = df_clr.rename({clr_sample_col: "Sample"})
+
+    # Normalize join key dtype to String on both sides and deduplicate metadata
+    df_clr = df_clr.with_columns(pl.col("Sample").cast(pl.String))
+    df_metadata = df_metadata.with_columns(pl.col("Sample").cast(pl.String))
+    dup_meta = (
+        df_metadata.drop_nulls(subset=["Sample"])
+        .group_by("Sample")
+        .len()
+        .filter(pl.col("len") > 1)
+    )
+    if dup_meta.height > 0:
+        examples = dup_meta.sort("Sample").get_column("Sample").head(5).to_list()
+        logger.warning(
+            "Duplicate Sample ID(s) detected in GUI metadata (%d duplicated ID(s), examples: %s); "
+            "keeping first occurrence so merged table stays 1:1.",
+            dup_meta.height,
+            examples,
+        )
+        df_metadata = df_metadata.unique(
+            subset=["Sample"], keep="first", maintain_order=True
+        )
 
     # Merge on "Sample"
     df_merged = df_clr.join(df_metadata, on="Sample", how="inner")

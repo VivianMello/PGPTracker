@@ -188,9 +188,9 @@ def build_circular_multitrack_heatmap(
     df["Feature"] = df["Feature"].astype(str)
     df["Lv2"] = df["Feature"].map(lambda f: get_lv2_category(f, lv3_map))
     df["display"] = df["Feature"].map(format_pgpt_name)
-    df["neglog10_q"] = -np.log10(np.clip(df["q_value"].astype(float), 1e-300, 1.0))
-    df["eff_abs"] = df[eff_col].astype(float).abs() if has_eff else np.nan
-    df["sort_key"] = df["eff_abs"].fillna(df["neglog10_q"])
+    df["neglog10_q"] = -np.log10(np.clip(pd.to_numeric(df["q_value"], errors="coerce").astype(float), 1e-300, 1.0))
+    df["eff_abs"] = pd.to_numeric(df[eff_col], errors="coerce").astype(float).abs() if has_eff else np.nan
+    df["sort_key"] = df["eff_abs"].fillna(df["neglog10_q"]).fillna(0.0)
     df = df[df["Feature"].isin(clr_df.index)].copy()
     if df.empty:
         return []
@@ -224,10 +224,30 @@ def build_circular_multitrack_heatmap(
             has_red = any(f in red_map for f in df["Feature"])
     red_max = max(1.0, max((red_map.get(f, 0.0) for f in df["Feature"]), default=1.0)) if has_red else 1.0
 
-    eff_max = float(df["eff_abs"].max()) if has_eff else 0.0
-    eff_axis_max = max(0.1, math.ceil(eff_max * 10.0) / 10.0) if has_eff else 1.0
-    nlq_max = float(df["neglog10_q"].max())
-    nlq_axis_max = max(2.0, float(math.ceil(nlq_max)))
+    if has_eff:
+        eff_finite = df["eff_abs"].to_numpy(dtype=float)
+        eff_finite = eff_finite[np.isfinite(eff_finite)]
+        if eff_finite.size > 0:
+            eff_max = float(eff_finite.max())
+            eff_axis_max = max(0.1, math.ceil(eff_max * 10.0) / 10.0)
+            df["eff_abs"] = df["eff_abs"].fillna(0.0)
+        else:
+            has_eff = False
+            eff_max = 0.0
+            eff_axis_max = 1.0
+    else:
+        eff_max = 0.0
+        eff_axis_max = 1.0
+
+    nlq_finite = df["neglog10_q"].to_numpy(dtype=float)
+    nlq_finite = nlq_finite[np.isfinite(nlq_finite)]
+    if nlq_finite.size > 0:
+        nlq_max = float(nlq_finite.max())
+        nlq_axis_max = max(2.0, float(math.ceil(nlq_max)))
+    else:
+        nlq_max = 0.0
+        nlq_axis_max = 2.0
+    df["neglog10_q"] = df["neglog10_q"].fillna(0.0)
     q05 = -math.log10(0.05)
 
     ordered_lv2 = [k for k in LV2_META if k in set(df["Lv2"])]
