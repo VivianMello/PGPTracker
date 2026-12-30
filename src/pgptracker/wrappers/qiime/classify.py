@@ -209,6 +209,8 @@ def _classify_taxonomy_qiime2(
     classifier_to_use: Path,
     classify_dir: Path,
     threads: int,
+    confidence: Union[float, str] = 0.7,
+    read_orientation: str = "auto",
     tmp_dir: Optional[Path] = None,
 ) -> Path:
     """Legacy QIIME 2 classify-sklearn fallback (requires qiime2 conda env)."""
@@ -236,7 +238,9 @@ def _classify_taxonomy_qiime2(
         "--i-reads", str(rep_seqs_qza_to_use),
         "--i-classifier", str(classifier_to_use),
         "--o-classification", str(classified_qza),
-        "--p-n-jobs", str(threads)
+        "--p-n-jobs", str(threads),
+        "--p-confidence", str(confidence),
+        "--p-read-orientation", str(read_orientation),
     ]
     run_command("qiime", cmd_classify, check=True, capture_output=True, tmp_dir=tmp_dir)
 
@@ -320,6 +324,8 @@ def classify_taxonomy(
             classifier_to_use=classifier_to_use,
             classify_dir=classify_dir,
             threads=threads,
+            confidence=confidence,
+            read_orientation=read_orientation,
             tmp_dir=tmp_dir,
         )
 

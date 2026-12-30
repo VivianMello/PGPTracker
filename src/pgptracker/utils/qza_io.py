@@ -191,6 +191,10 @@ def extract_qza_member(
                 f"Expected member '{member_name}' not found in '{qza_path}'."
             ) from exc
 
+        # Reject Unix symlink entries encoded in external_attr
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            raise QzaError(f"Refusing to extract symlink from archive: {info.filename}")
         if info.is_dir():
             raise QzaError(f"Requested archive member is a directory, not a file: {member_name}")
 

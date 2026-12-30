@@ -23,7 +23,6 @@ from sklearn.pipeline import Pipeline
 
 from pgptracker.inference.manifest import ManifestVerificationError
 from pgptracker.taxonomy.native_nb import (
-    CLASSIFIER_MANIFEST_FILENAME,
     NativeNBClassifier,
     UnsupportedClassifierError,
     _TaxonNode,
@@ -401,3 +400,84 @@ def test_resolve_preset_truncated_download_raises_ioerror(tmp_path):
             classify_mod._resolve_preset_classifier("v4")
     # Ensure no leftover .part or target file remains
     assert list(tmp_path.iterdir()) == []
+
+
+def test_restricted_unpickler_rejects_builtins_getattr(tmp_path):
+    class GetattrGadget:
+        def __reduce__(self):
+            return (getattr, ("abc", "upper"))
+
+    pkl_path = tmp_path / "getattr.pkl"
+    pkl_path.write_bytes(pickle.dumps(GetattrGadget()))
+    with pytest.raises(RuntimeError, match="Disallowed global.*builtins\\.getattr"):
+        _load_restricted_pipeline(pkl_path)
+
+
+def test_extract_qza_member_rejects_symlink(tmp_path):
+    uuid = "11111111-2222-3333-4444-555555555555"
+    qza_path = tmp_path / "symlink.qza"
+    meta = f"uuid: {uuid}\ntype: FeatureData[Sequence]\nformat: DNASequencesDirectoryFormat\n".encode("utf-8")
+    with zipfile.ZipFile(qza_path, "w") as zf:
+        zf.writestr(f"{uuid}/metadata.yaml", meta)
+        zi = zipfile.ZipInfo(f"{uuid}/data/dna-sequences.fasta")
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, "/etc/passwd")
+    with pytest.raises(QzaError, match="symlink"):
+        extract_qza_member(
+            qza_path,
+            "dna-sequences.fasta",
+            tmp_path / "out.fna",
+            expected_type_prefix="FeatureData[Sequence]",
+        )
+
+
+def test_native_classifier_context_manager_closes_mmaps(tmp_path):
+    pipe, _, _ = _fit_synthetic_pipeline()
+    qza = _save_classifier_qza(tmp_path, pipe)
+    manifest = convert_qza_classifier_to_native(qza, tmp_dir=tmp_path)
+    with NativeNBClassifier(manifest.cache_dir) as clf:
+        assert clf._mmaps
+        mmaps = [arr._mmap for arr in clf._mmaps if getattr(arr, "_mmap", None) is not None]
+        assert mmaps
+    assert clf._mmaps == []
+    assert all(mm.closed for mm in mmaps)
+
+
+def test_classify_taxonomy_qiime2_forwards_confidence_and_orientation(tmp_path):
+    rep_seqs = tmp_path / "rep_seqs.qza"
+    rep_seqs.write_bytes(b"qza")
+    clf_qza = tmp_path / "clf.qza"
+    clf_qza.write_bytes(b"qza")
+    calls = []
+
+    def fake_run_command(env_name, cmd, **kwargs):
+        calls.append((env_name, cmd))
+        if "classify-sklearn" in cmd:
+            return Mock(returncode=0)
+        if "export" in cmd:
+            export_dir = Path(cmd[cmd.index("--output-path") + 1])
+            export_dir.mkdir(parents=True, exist_ok=True)
+            (export_dir / "taxonomy.tsv").write_text(
+                "Feature ID\tTaxon\tConfidence\na1\tk__Bacteria\t0.9\n",
+                encoding="utf-8",
+            )
+            return Mock(returncode=0)
+        return Mock(returncode=0)
+
+    with patch.object(classify_mod, "run_command", side_effect=fake_run_command):
+        classify_mod._classify_taxonomy_qiime2(
+            rep_seqs_path=rep_seqs,
+            seq_format="qza",
+            classifier_to_use=clf_qza,
+            classify_dir=tmp_path / "taxonomy",
+            threads=3,
+            confidence=0.85,
+            read_orientation="both",
+        )
+
+    classify_cmds = [cmd for _, cmd in calls if "classify-sklearn" in cmd]
+    assert len(classify_cmds) == 1
+    cmd = classify_cmds[0]
+    assert "--p-confidence" in cmd and cmd[cmd.index("--p-confidence") + 1] == "0.85"
+    assert "--p-read-orientation" in cmd and cmd[cmd.index("--p-read-orientation") + 1] == "both"
+    assert "--p-n-jobs" in cmd and cmd[cmd.index("--p-n-jobs") + 1] == "3"

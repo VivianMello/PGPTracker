@@ -10,6 +10,7 @@ low peak RAM and fast streaming inference.
 from __future__ import annotations
 
 import ctypes
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import json
 import os
@@ -119,7 +120,6 @@ def _reconstruct_array_stub(
         ("builtins", "bool"): bool,
         ("builtins", "complex"): complex,
         ("builtins", "object"): object,
-        ("builtins", "getattr"): getattr,
         ("collections", "OrderedDict"): __import__("collections").OrderedDict,
         ("copyreg", "_reconstructor"): __import__("copyreg")._reconstructor,
         ("numpy", "ndarray"): np.ndarray,
@@ -480,37 +480,41 @@ def _write_native_cache_from_arrays(
                 dtype=np.float64,
                 shape=(total_nnz,),
             )
-            cursor = indptr[:-1].copy()
+            try:
+                cursor = indptr[:-1].copy()
 
-            # Pass 2: populate transposed CSR rows (strictly sorted class indices per feature).
-            for c0 in range(0, n_classes, class_chunk_size):
-                c1 = min(c0 + class_chunk_size, n_classes)
-                block = np.asarray(feature_log_prob[c0:c1], dtype=np.float64)
-                delta = block - row_base[c0:c1, None]
-                r_idx, f_idx = np.nonzero(delta)
-                if r_idx.size == 0:
-                    continue
-                vals = delta[r_idx, f_idx]
-                c_idx = (r_idx + c0).astype(np.int32)
-                # Sort by (feature_idx, class_idx) so writes are contiguous and ordered.
-                order = np.lexsort((c_idx, f_idx))
-                f_sorted = f_idx[order]
-                c_sorted = c_idx[order]
-                v_sorted = vals[order]
+                # Pass 2: populate transposed CSR rows (strictly sorted class indices per feature).
+                for c0 in range(0, n_classes, class_chunk_size):
+                    c1 = min(c0 + class_chunk_size, n_classes)
+                    block = np.asarray(feature_log_prob[c0:c1], dtype=np.float64)
+                    delta = block - row_base[c0:c1, None]
+                    r_idx, f_idx = np.nonzero(delta)
+                    if r_idx.size == 0:
+                        continue
+                    vals = delta[r_idx, f_idx]
+                    c_idx = (r_idx + c0).astype(np.int32)
+                    # Sort by (feature_idx, class_idx) so writes are contiguous and ordered.
+                    order = np.lexsort((c_idx, f_idx))
+                    f_sorted = f_idx[order]
+                    c_sorted = c_idx[order]
+                    v_sorted = vals[order]
 
-                unique_f, start_pos, counts = np.unique(
-                    f_sorted, return_index=True, return_counts=True
-                )
-                for feat, s_pos, cnt in zip(unique_f, start_pos, counts):
-                    dst_start = int(cursor[feat])
-                    dst_end = dst_start + int(cnt)
-                    indices_mm[dst_start:dst_end] = c_sorted[s_pos : s_pos + cnt]
-                    data_mm[dst_start:dst_end] = v_sorted[s_pos : s_pos + cnt]
-                    cursor[feat] = dst_end
+                    unique_f, start_pos, counts = np.unique(
+                        f_sorted, return_index=True, return_counts=True
+                    )
+                    for feat, s_pos, cnt in zip(unique_f, start_pos, counts):
+                        dst_start = int(cursor[feat])
+                        dst_end = dst_start + int(cnt)
+                        indices_mm[dst_start:dst_end] = c_sorted[s_pos : s_pos + cnt]
+                        data_mm[dst_start:dst_end] = v_sorted[s_pos : s_pos + cnt]
+                        cursor[feat] = dst_end
 
-            indices_mm.flush()
-            data_mm.flush()
-            del indices_mm, data_mm
+                indices_mm.flush()
+                data_mm.flush()
+            finally:
+                _close_memmap(indices_mm)
+                _close_memmap(data_mm)
+                del indices_mm, data_mm
             file_keys.extend(["delta_t_indices", "delta_t_data"])
         else:
             storage_mode = "dense_memmap"
@@ -520,12 +524,15 @@ def _write_native_cache_from_arrays(
                 dtype=np.float64,
                 shape=(n_features, n_classes),
             )
-            for c0 in range(0, n_classes, class_chunk_size):
-                c1 = min(c0 + class_chunk_size, n_classes)
-                block = np.asarray(feature_log_prob[c0:c1], dtype=np.float64)
-                wt_mm[:, c0:c1] = block.T
-            wt_mm.flush()
-            del wt_mm
+            try:
+                for c0 in range(0, n_classes, class_chunk_size):
+                    c1 = min(c0 + class_chunk_size, n_classes)
+                    block = np.asarray(feature_log_prob[c0:c1], dtype=np.float64)
+                    wt_mm[:, c0:c1] = block.T
+                wt_mm.flush()
+            finally:
+                _close_memmap(wt_mm)
+                del wt_mm
             file_keys.append("feature_log_prob_t")
 
         filename_map = {
@@ -728,6 +735,16 @@ def _iter_fasta(fasta_path: Path) -> Iterator[Tuple[str, str]]:
 _LIBC: Optional[Any] = None
 
 
+def _close_memmap(arr: Any) -> None:
+    """Safely close the underlying mmap handle of a numpy memmap array."""
+    mm = getattr(arr, "_mmap", None)
+    if mm is not None:
+        try:
+            mm.close()
+        except Exception:
+            pass
+
+
 def _madvise_dontneed(arr: np.ndarray) -> None:
     """Hint Linux kernel to reclaim pages of a finished memmap slice."""
     global _LIBC
@@ -837,32 +854,63 @@ class NativeNBClassifier:
         self.tree = _TaxonNode.create_tree(self.classes, separator=self.separator)
         self.vectorizer = _build_vectorizer_from_params(self.manifest.vectorizer_params)
 
+        self._mmaps: List[Any] = []
         prior_mm = np.load(self.cache_dir / "class_log_prior.npy", mmap_mode="r")
-        self.class_log_prior = np.asarray(prior_mm, dtype=self.compute_dtype)
+        try:
+            self.class_log_prior = np.array(prior_mm, dtype=self.compute_dtype, copy=True)
+        finally:
+            _close_memmap(prior_mm)
 
         self.storage_mode = self.manifest.storage_mode
         if self.storage_mode == "sparse_delta_csr":
-            self.row_base = np.asarray(
-                np.load(self.cache_dir / "row_base.npy", mmap_mode="r"),
-                dtype=self.compute_dtype,
-            )
+            row_base_mm = np.load(self.cache_dir / "row_base.npy", mmap_mode="r")
+            try:
+                self.row_base = np.array(row_base_mm, dtype=self.compute_dtype, copy=True)
+            finally:
+                _close_memmap(row_base_mm)
             indptr = np.load(self.cache_dir / "delta_t_indptr.npy", mmap_mode="r")
             indices = np.load(self.cache_dir / "delta_t_indices.npy", mmap_mode="r")
-            data = np.load(self.cache_dir / "delta_t_data.npy", mmap_mode="r")
+            data_mm = np.load(self.cache_dir / "delta_t_data.npy", mmap_mode="r")
             if self.compute_dtype == np.float32:
-                data = np.asarray(data, dtype=np.float32)
+                try:
+                    data = np.array(data_mm, dtype=np.float32, copy=True)
+                finally:
+                    _close_memmap(data_mm)
+            else:
+                data = data_mm
+                self._mmaps.append(data_mm)
+            self._mmaps.append(indices)
             self.delta_t = sparse.csr_matrix(
                 (data, indices, indptr),
                 shape=(self.manifest.n_features, self.manifest.n_classes),
                 copy=False,
             )
+            if np.shares_memory(self.delta_t.indptr, indptr):
+                self._mmaps.append(indptr)
+            else:
+                _close_memmap(indptr)
             self.weight_t_mm = None
         elif self.storage_mode == "dense_memmap":
             self.weight_t_mm = np.load(self.cache_dir / "feature_log_prob_t.npy", mmap_mode="r")
+            self._mmaps.append(self.weight_t_mm)
             self.row_base = None
             self.delta_t = None
         else:
             raise UnsupportedClassifierError(f"Unknown native storage_mode '{self.storage_mode}'.")
+
+    def close(self) -> None:
+        """Close all open mmap file descriptors held by this classifier."""
+        for arr in self._mmaps:
+            _close_memmap(arr)
+        self._mmaps.clear()
+        self.delta_t = None
+        self.weight_t_mm = None
+
+    def __enter__(self) -> "NativeNBClassifier":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def _predict_batch_sparse(
         self,
@@ -1097,7 +1145,6 @@ def classify_fasta_native(
     Classify a FASTA file using either a pre-converted native cache directory
     or a QIIME 2 ``.qza`` classifier (converted once on demand and verified via SHA-256).
     """
-    del threads  # Single-process BLAS-threaded execution avoids pickle duplication.
     fasta_path = Path(fasta_path)
     classifier_path = Path(classifier_path)
     output_tsv = Path(output_tsv)
@@ -1120,13 +1167,21 @@ def classify_fasta_native(
     if not seq_ids:
         raise ValueError("empty reads input")
 
-    clf = NativeNBClassifier(native_cache_dir, compute_dtype=compute_dtype)
-    rows = clf.classify_records(
-        seq_ids,
-        seqs,
-        confidence=confidence,
-        read_orientation=read_orientation,
-    )
+    if threads is not None and threads > 0:
+        from threadpoolctl import threadpool_limits
+
+        limit_ctx = threadpool_limits(limits=int(threads))
+    else:
+        limit_ctx = nullcontext()
+
+    with NativeNBClassifier(native_cache_dir, compute_dtype=compute_dtype) as clf:
+        with limit_ctx:
+            rows = clf.classify_records(
+                seq_ids,
+                seqs,
+                confidence=confidence,
+                read_orientation=read_orientation,
+            )
 
     output_tsv.parent.mkdir(parents=True, exist_ok=True)
     part_tsv = output_tsv.with_name(f".{output_tsv.name}.{os.getpid()}.part")

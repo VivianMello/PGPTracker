@@ -16,15 +16,18 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
 import psutil
 
 from pgptracker.stage1_processing.organelle_filter import load_organelle_map
+from pgptracker.utils.qza_io import extract_qza_member
+from pgptracker.utils.validator import compute_file_sha256
 
 
 def _load_taxonomy_tsv(path: Path) -> Dict[str, Tuple[str, float]]:
@@ -88,12 +91,22 @@ def _run_benchmarked_cli(cmd: list[str], tmp_dir: Path) -> Dict[str, Any]:
         try:
             rss = ps_proc.memory_info().rss
             ct = ps_proc.cpu_times()
-            total_cpu = float(ct.user + ct.system)
+            total_cpu = float(
+                ct.user
+                + ct.system
+                + getattr(ct, "children_user", 0.0)
+                + getattr(ct, "children_system", 0.0)
+            )
             for child in ps_proc.children(recursive=True):
                 try:
                     rss += child.memory_info().rss
                     cct = child.cpu_times()
-                    total_cpu += float(cct.user + cct.system)
+                    total_cpu += float(
+                        cct.user
+                        + cct.system
+                        + getattr(cct, "children_user", 0.0)
+                        + getattr(cct, "children_system", 0.0)
+                    )
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
             peak_rss_mb = max(peak_rss_mb, rss / (1024 ** 2))
@@ -119,6 +132,40 @@ def _run_benchmarked_cli(cmd: list[str], tmp_dir: Path) -> Dict[str, Any]:
     }
 
 
+def _write_shuffled_fasta(rep_seqs: Path, out_fasta: Path, seed: int = 42) -> Path:
+    src_fasta = rep_seqs
+    if rep_seqs.suffix.lower() == ".qza":
+        src_fasta = extract_qza_member(
+            qza_path=rep_seqs,
+            member_relpath="dna-sequences.fasta",
+            dest_path=out_fasta.with_name("source_rep_seqs.fna"),
+            expected_type_prefix="FeatureData[Sequence]",
+        )
+    records: List[Tuple[str, str]] = []
+    header: str | None = None
+    chunks: List[str] = []
+    with open(src_fasta, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if header is not None:
+                    records.append((header, "".join(chunks)))
+                header = line
+                chunks = []
+            else:
+                chunks.append(line)
+        if header is not None:
+            records.append((header, "".join(chunks)))
+    rng = random.Random(seed)
+    rng.shuffle(records)
+    with open(out_fasta, "w", encoding="utf-8", newline="\n") as fh:
+        for h, s in records:
+            fh.write(f"{h}\n{s}\n")
+    return out_fasta
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Taxonomy native vs legacy QIIME 2 parity benchmark")
     parser.add_argument("--rep-seqs", required=True, help="Representative sequences (.fna or .qza)")
@@ -137,9 +184,10 @@ def main() -> int:
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     clf_qza = Path(args.classifier_qza).resolve()
-    native_cache_root = clf_qza.parent / "native_cache"
-    if native_cache_root.exists():
-        shutil.rmtree(native_cache_root)
+    clf_sha = compute_file_sha256(clf_qza)
+    native_cache_dir = clf_qza.parent / "native_cache" / clf_sha[:16]
+    if native_cache_dir.exists():
+        shutil.rmtree(native_cache_dir)
 
     pgpt_bin = shutil.which("pgptracker") or sys.executable
 
@@ -148,6 +196,8 @@ def main() -> int:
         "rep_seqs": str(args.rep_seqs),
         "classifier_qza": str(clf_qza),
         "threads": args.threads,
+        "confidence": str(args.confidence),
+        "read_orientation": str(args.read_orientation),
         "benchmarks": {},
         "parity": {},
     }
@@ -159,6 +209,8 @@ def main() -> int:
             "--rep-seqs", str(args.rep_seqs),
             "--classifier-qza", str(clf_qza),
             "--classifier-backend", "qiime2",
+            "--confidence", str(args.confidence),
+            "--read-orientation", str(args.read_orientation),
             "--threads", str(args.threads),
             "--tmp-dir", str(tmp_dir),
             "-o", str(q2_out),
@@ -193,16 +245,44 @@ def main() -> int:
     ]
     summary["benchmarks"]["native_warm"] = _run_benchmarked_cli(warm_cmd, tmp_dir)
 
+    # Permutation invariance check on warm native run.
+    perm_dir = out_dir / "native_perm"
+    perm_dir.mkdir(parents=True, exist_ok=True)
+    perm_fasta = _write_shuffled_fasta(Path(args.rep_seqs), perm_dir / "shuffled_rep_seqs.fna")
+    perm_cmd = base_cmd + [
+        "classify", "--profile", "production",
+        "--rep-seqs", str(perm_fasta),
+        "--classifier-qza", str(clf_qza),
+        "--classifier-backend", "native",
+        "--confidence", str(args.confidence),
+        "--read-orientation", str(args.read_orientation),
+        "--threads", str(args.threads),
+        "--tmp-dir", str(tmp_dir),
+        "-o", str(perm_dir),
+    ]
+    summary["benchmarks"]["native_perm"] = _run_benchmarked_cli(perm_cmd, tmp_dir)
+
+    total_wall = sum(b["wall_time_s"] for b in summary["benchmarks"].values())
+    for b in summary["benchmarks"].values():
+        b["pct_time"] = round(100.0 * b["wall_time_s"] / total_wall, 1) if total_wall > 0 else 0.0
+
+    warm_tsv = warm_out / "taxonomy" / "taxonomy.tsv"
+    perm_tsv = perm_dir / "taxonomy" / "taxonomy.tsv"
+    perm_cmp = _compare_outputs(warm_tsv, perm_tsv)
+    summary["parity"]["permutation_invariance"] = perm_cmp
+
     if not args.skip_qiime2:
         q2_tsv = out_dir / "qiime2_legacy" / "taxonomy" / "taxonomy.tsv"
-        native_tsv = warm_out / "taxonomy" / "taxonomy.tsv"
-        parity = _compare_outputs(q2_tsv, native_tsv)
+        parity = _compare_outputs(q2_tsv, warm_tsv)
         summary["parity"]["native_float64_vs_qiime2"] = parity
         gate_ok = (
             parity["exact_id_set_match"]
             and parity["exact_taxon_match_pct"] == 100.0
             and parity["confidence_max_abs_diff"] <= 1e-12
             and parity["organelle_map_exact_match"]
+            and perm_cmp["exact_id_set_match"]
+            and perm_cmp["exact_taxon_match_pct"] == 100.0
+            and perm_cmp["confidence_max_abs_diff"] <= 1e-12
         )
         summary["parity"]["gate_passed"] = gate_ok
 
