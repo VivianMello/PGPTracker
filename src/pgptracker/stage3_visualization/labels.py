@@ -342,6 +342,9 @@ def format_group_col_label(group_col: Optional[str], default: str = "Group") -> 
     return " ".join(out_words)
 
 
+_DANGLING_CONNECTORS = {"and", "or", "of", "on", "in", "at", "by", "to", "for", "with", "the", "a", "an", "&"}
+
+
 def shorten_group_label(raw: str, max_chars: int = 24) -> str:
     """Return a concise group value label truncated cleanly to max_chars without ellipses."""
     label = clean_habitat_label(raw)
@@ -349,15 +352,19 @@ def shorten_group_label(raw: str, max_chars: int = 24) -> str:
         return label
     words = label.split()
     if len(words) >= 2:
-        acc = ""
+        acc_words: List[str] = []
+        cur_len = 0
         for w in words:
-            cand = f"{acc} {w}".strip() if acc else w
-            if len(cand) <= max_chars:
-                acc = cand
+            add_len = len(w) if not acc_words else len(w) + 1
+            if cur_len + add_len <= max_chars:
+                acc_words.append(w)
+                cur_len += add_len
             else:
                 break
-        if acc:
-            return acc
+        while len(acc_words) > 1 and acc_words[-1].lower() in _DANGLING_CONNECTORS:
+            acc_words.pop()
+        if acc_words:
+            return " ".join(acc_words)
     return label[:max_chars].rstrip()
 
 
@@ -380,10 +387,10 @@ def wrap_group_label(raw: str, width: int = 18, max_lines: int = 2) -> str:
 def format_unique_group_labels(groups: Sequence[str], max_chars: int = 24) -> Dict[str, str]:
     """
     Shorten a sequence of group names to <= max_chars while preserving uniqueness
-    when distinct groups share leading words (e.g., 'Spray on root ...' vs
-    'Spray on leaves ...', even when one string fits in max_chars and the other does not).
+    and distinguishing tokens when distinct groups share words (e.g., 'Spray on root ...'
+    vs 'Spray on leaves ...', or 'Root application Serenade and Inoculation FocTR4').
     """
-    from collections import defaultdict
+    from collections import Counter, defaultdict
 
     raw_list = [str(g) for g in groups]
     out: Dict[str, str] = {g: shorten_group_label(g, max_chars=max_chars) for g in raw_list}
@@ -448,6 +455,43 @@ def format_unique_group_labels(groups: Sequence[str], max_chars: int = 24) -> Di
                 cand = cand[: max(1, max_chars - len(suffix))].rstrip() + suffix
             used.add(cand)
             out[orig] = cand
+
+    # For truncated labels not in a collision cluster, preserve a unique non-connector token
+    # dropped during shortening (e.g., 'Root application Serenade and Inoculation FocTR4' -> 'Root app. Serenade' / 'Root (Serenade)').
+    if len(raw_list) >= 2:
+        token_doc_freq: Counter[str] = Counter()
+        parsed_by_group: Dict[str, List[str]] = {}
+        for g in raw_list:
+            toks = clean_habitat_label(g).split()
+            parsed_by_group[g] = toks
+            for t in set(toks):
+                token_doc_freq[t.lower()] += 1
+        used_all = set(out.values())
+        for g in raw_list:
+            if g in seen:
+                continue
+            full_clean = clean_habitat_label(g)
+            if len(full_clean) <= max_chars:
+                continue
+            cur = out[g]
+            cur_low = cur.lower()
+            dropped_unique = [
+                t for t in parsed_by_group[g]
+                if t.lower() not in _DANGLING_CONNECTORS
+                and token_doc_freq[t.lower()] == 1
+                and t.lower() not in cur_low.split()
+            ]
+            if dropped_unique:
+                key_tok = dropped_unique[0]
+                prefix_raw = parsed_by_group[g][0]
+                if len(prefix_raw) + len(key_tok) + 3 <= max_chars:
+                    cand = f"{prefix_raw} ({key_tok})"
+                else:
+                    cand = shorten_group_label(key_tok, max_chars=max_chars)
+                if cand not in used_all:
+                    used_all.discard(cur)
+                    used_all.add(cand)
+                    out[g] = cand
 
     return out
 

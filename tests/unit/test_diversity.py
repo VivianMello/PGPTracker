@@ -313,3 +313,38 @@ class TestDiversity:
         assert len(r2s) == 1
         assert next(iter(stats)) == pytest.approx(0.375, abs=1e-12)
 
+
+class TestAlphaDiversitySchemaRegression:
+    """Regression test for BUG-C01: n >= 100 integer observed_features must not truncate floats."""
+
+    def test_n150_preserves_float64_values(self):
+        rng = np.random.default_rng(123)
+        n_samples = 150
+        n_features = 43
+        counts = rng.integers(10, 500, size=(n_samples, n_features)).astype(np.float64)
+        sample_ids = [f"S{i:03d}" for i in range(n_samples)]
+        data = {"Sample": sample_ids}
+        for j in range(n_features):
+            data[f"F{j:02d}"] = counts[:, j]
+        df_raw = pl.DataFrame(data)
+
+        res = calculate_alpha_diversity(
+            df_raw,
+            sample_id_col="Sample",
+            metrics=["observed_features", "shannon", "pielou_e", "simpson"],
+        )
+
+        assert res.schema["Value"] == pl.Float64
+        for metric in ("shannon", "pielou_e", "simpson"):
+            vals = res.filter(pl.col("Metric") == metric).get_column("Value").to_numpy()
+            assert vals.size == n_samples
+            assert np.all(np.isfinite(vals))
+            assert np.any(np.abs(vals - np.round(vals)) > 1e-4), (
+                f"Metric '{metric}' appears truncated to integers for n={n_samples}"
+            )
+        sh_vals = res.filter(pl.col("Metric") == "shannon").get_column("Value").to_numpy()
+        assert sh_vals.min() > 4.0 and len(np.unique(np.round(sh_vals, 6))) > 10
+        pe_vals = res.filter(pl.col("Metric") == "pielou_e").get_column("Value").to_numpy()
+        assert 0.5 < pe_vals.mean() < 1.0
+        si_vals = res.filter(pl.col("Metric") == "simpson").get_column("Value").to_numpy()
+        assert 0.5 < si_vals.mean() < 1.0

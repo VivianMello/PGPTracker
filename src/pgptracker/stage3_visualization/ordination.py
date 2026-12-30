@@ -188,7 +188,8 @@ def build_pca_biplot(
         return []
     groups = sorted(plot_df[group_col].dropna().astype(str).unique().tolist())
     emp_pref = ["dry lake", "agricultural soil", "plant-associated habitat", "biofilter", "extreme high temperature habitat"]
-    if all(g in groups for g in emp_pref):
+    is_emp = all(g in groups for g in emp_pref)
+    if is_emp:
         groups = emp_pref + [g for g in groups if g not in emp_pref]
     styles = assign_group_style(groups)
 
@@ -266,12 +267,13 @@ def build_pca_biplot(
                 color=styles[grp]["color"], weight="medium",
             )
 
-    # Loading arrows + tip-cleared labels (minimum offset clear of arrowheads)
+    # Loading arrows + tip-cleared labels (scaled per axis so PC1 arrows stay legible when xspan >> yspan)
     target_ax = ax_b if use_zoom else ax_a
-    xspan = (zx1 - zx0) if use_zoom else float(plot_df["PC1"].max() - plot_df["PC1"].min())
-    yspan = (zy1 - zy0) if use_zoom else float(plot_df["PC2"].max() - plot_df["PC2"].min())
+    xspan = (zx1 - zx0) if use_zoom else max(1e-6, float(plot_df["PC1"].max() - plot_df["PC1"].min()))
+    yspan = (zy1 - zy0) if use_zoom else max(1e-6, float(plot_df["PC2"].max() - plot_df["PC2"].min()))
     max_mag = max(1e-6, float(top_load["mag"].max()))
-    arrow_scale = 0.34 * min(xspan, yspan) / max_mag
+    arrow_scale_x = 0.34 * xspan / max_mag
+    arrow_scale_y = 0.34 * yspan / max_mag
 
     known_anchors: Dict[str, Tuple[float, float, str]] = {
         "INDUCTION_OF_SYSTEMIC_AQUIRED_RESISTANCE_SAR": (1.16, 1.56, "left"),
@@ -287,14 +289,14 @@ def build_pca_biplot(
     left_items: List[Tuple[str, float, float, str]] = []
     right_items: List[Tuple[str, float, float, str]] = []
     for feat, row in top_load.iterrows():
-        vx = float(row["PC1"]) * arrow_scale
-        vy = float(row["PC2"]) * arrow_scale
+        vx = float(row["PC1"]) * arrow_scale_x
+        vy = float(row["PC2"]) * arrow_scale_y
         target_ax.annotate(
             "", xy=(vx, vy), xytext=(0.0, 0.0),
             arrowprops=dict(arrowstyle="-|>,head_length=0.38,head_width=0.19", color=INK_PRIMARY, lw=0.88, shrinkA=0, shrinkB=0),
             zorder=5,
         )
-        if use_zoom and feat in known_anchors:
+        if use_zoom and is_emp and feat in known_anchors:
             tx, ty, ha = known_anchors[feat]
             target_ax.annotate(
                 row["display"],
@@ -357,8 +359,9 @@ def build_pca_biplot(
             title=f"a   Full ordination space (n = {len(plot_df)})",
             titleloc="left", titleweight="bold", titlesize=fonts["label_pt"] + 0.8,
         )
+        zoom_xlim = (min(zx0 - 0.45, -1.78), max(zx1 + 0.65, 2.75)) if is_emp else (zx0 - 0.15 * xspan, zx1 + 0.15 * xspan)
         ax_b.format(
-            xlim=(min(zx0 - 0.45, -1.78), max(zx1 + 0.65, 2.75)),
+            xlim=zoom_xlim,
             ylim=(zy0 - 0.12, zy1 + 0.12),
             xlabel=f"PC1 ({var1:.1f}% variance)",
             ylabel="",

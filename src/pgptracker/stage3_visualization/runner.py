@@ -5,6 +5,7 @@ optional CVD QA sheets, and standalone offline HTML report.
 
 from __future__ import annotations
 
+import json
 import logging
 import pathlib
 from dataclasses import dataclass, field
@@ -242,6 +243,25 @@ def run_stage3_visualization(
         boruta_p = stage2_dir / "machine_learning" / "boruta_results.tsv"
     boruta_df = pd.read_csv(boruta_p, sep="\t") if boruta_p.exists() else None
 
+    cv_metrics: Optional[dict] = None
+    cv_p = stage2_dir / "machine_learning" / "cv_metrics.json"
+    if cv_p.exists():
+        try:
+            cv_metrics = json.loads(cv_p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed to parse cv_metrics.json (%s): %s", cv_p, exc)
+
+    ml_target_col: Optional[str] = None
+    ml_meta_p = stage2_dir / "machine_learning" / "ml_run_metadata.json"
+    if ml_meta_p.exists():
+        try:
+            ml_meta = json.loads(ml_meta_p.read_text(encoding="utf-8"))
+            raw_target = ml_meta.get("target_col")
+            if raw_target:
+                ml_target_col = str(raw_target)
+        except Exception as exc:
+            logger.warning("Failed to parse ml_run_metadata.json (%s): %s", ml_meta_p, exc)
+
     alpha_p = stage2_dir / "diversity" / "alpha_diversity.tsv"
     alpha_df = _read_tsv_preserve_ids(alpha_p) if alpha_p.exists() else None
 
@@ -300,7 +320,16 @@ def run_stage3_visualization(
                 da_df, clr_df, meta_df, group_col, out_dir,
                 journal=journal, formats=formats, dpi=dpi,
             )
-        result.written_files += plot_volcano(da_df, out_dir, journal=journal, formats=formats, dpi=dpi)
+        volcano_group_names = None
+        if meta_df is not None and group_col in meta_df.columns:
+            _uniq_grps = sorted(meta_df[group_col].dropna().astype(str).unique().tolist())
+            if len(_uniq_grps) == 2:
+                volcano_group_names = (_uniq_grps[0], _uniq_grps[1])
+        result.written_files += plot_volcano(
+            da_df, out_dir,
+            group_names=volcano_group_names,
+            journal=journal, formats=formats, dpi=dpi,
+        )
 
     # PCA biplot (prefers diversity/pca_loadings.tsv + pca_variance.tsv)
     if pca_scores_df is not None and meta_df is not None and group_col in meta_df.columns:
@@ -330,7 +359,12 @@ def run_stage3_visualization(
     rf_p = stage2_dir / "machine_learning" / "random_forest_importance.tsv"
     if rf_p.exists():
         result.written_files += plot_ml_lollipop(
-            pd.read_csv(rf_p, sep="\t"), out_dir, journal=journal, formats=formats, dpi=dpi,
+            pd.read_csv(rf_p, sep="\t"), out_dir,
+            boruta_df=boruta_df,
+            cv_metrics=cv_metrics,
+            ml_target_col=ml_target_col,
+            group_col=group_col,
+            journal=journal, formats=formats, dpi=dpi,
         )
 
     # Stratified family chord + functional turnover
@@ -349,9 +383,16 @@ def run_stage3_visualization(
 
     # Chart 09: Circular multi-track heatmap
     if include_multitrack and da_df is not None and not da_df.empty and clr_df is not None and meta_df is not None and group_col in meta_df.columns:
+        mt_boruta = boruta_df
+        if ml_target_col is not None and str(ml_target_col).strip() != str(group_col).strip():
+            logger.warning(
+                "Omitting Boruta markers on chart 09: ML target_col '%s' differs from plot group_col '%s'.",
+                ml_target_col, group_col,
+            )
+            mt_boruta = None
         result.written_files += build_circular_multitrack_heatmap(
             da_df, clr_df, meta_df, group_col, out_dir,
-            boruta_df=boruta_df,
+            boruta_df=mt_boruta,
             redundancy_df=redundancy_df,
             journal=journal, formats=formats, dpi=dpi, n_samples=n_samples,
         )

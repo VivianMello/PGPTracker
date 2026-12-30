@@ -772,3 +772,212 @@ def test_five_long_group_names_width_within_210mm_and_clean_warnings(tmp_path, c
     assert bad_warnings == [], f"Unexpected layout/font warnings: {bad_warnings}"
 
 
+@_SKIP_VIZ
+def test_bug_c02_c06_redundancy_cliffs_delta_and_abundance_labels(tmp_path):
+    feats = [
+        "NITROGEN_ACQUISITION",
+        "PHOSPHATE_SOLUBILIZATION",
+        "CE-SPORE_PRODUCTION",
+        "ROOT_COLONIZATION",
+        "PHYTOHORMONE-ETHYLENE_DEGRADATION",
+        "INDUCTION_OF_SYSTEMIC_RESISTANCE_ISR",
+    ]
+    strat_rows = []
+    idx = []
+    for i, feat in enumerate(feats):
+        for j in range(1, i + 2):
+            idx.append(f"Fam{j}|{feat}")
+            strat_rows.append({"S1": 100.0 * (i + 1), "S2": 80.0 * (i + 1)})
+    strat_otu = pd.DataFrame(strat_rows, index=idx)
+    strat_tax = pd.DataFrame(
+        {"Taxon": [k.split("|")[0] for k in idx], "PGPT": [k.split("|")[1] for k in idx]},
+        index=idx,
+    )
+
+    # 2-group cliffs_delta path
+    da_cd = pd.DataFrame({
+        "Feature": feats,
+        "cliffs_delta": [-0.8, -0.3, 0.1, 0.4, 0.7, 0.9],
+        "p_value": [0.001, 0.02, 0.5, 0.01, 0.002, 0.0001],
+        "q_value": [0.005, 0.04, 0.6, 0.02, 0.006, 0.0006],
+    })
+    out_cd = tmp_path / "red_cd"
+    _, files_cd = redundancy.build_functional_redundancy(
+        strat_otu, strat_tax, out_cd, da_df=da_cd, group_col="Treatment", formats=("svg",), dpi=100,
+    )
+    assert files_cd
+    svg_cd = (out_cd / "13_functional_redundancy.svg").read_text(encoding="utf-8")
+    assert "Cliff's delta" in svg_cd
+    assert "Treatment-driven specialists" in svg_cd
+
+    # Abundance fallback path (no epsilon_sq or cliffs_delta)
+    out_ab = tmp_path / "red_ab"
+    _, files_ab = redundancy.build_functional_redundancy(
+        strat_otu, strat_tax, out_ab, da_df=None, group_col="Treatment", formats=("svg",), dpi=100,
+    )
+    assert files_ab
+    svg_ab = (out_ab / "13_functional_redundancy.svg").read_text(encoding="utf-8")
+    assert "Low-abundance generalists" in svg_ab
+    assert "High-abundance generalists" in svg_ab
+    assert "High-abundance specialists" in svg_ab
+    assert "divergence" not in svg_ab.lower()
+
+
+@_SKIP_VIZ
+def test_bug_c03_alpha_emp_order_and_omnibus_subtitle(tmp_path):
+    emp_groups = [
+        "dry lake",
+        "agricultural soil",
+        "plant-associated habitat",
+        "biofilter",
+        "extreme high temperature habitat",
+    ]
+    samps = [f"S{i}" for i in range(15)]
+    alpha_df = pd.DataFrame({
+        "Sample": samps,
+        "Metric": ["shannon"] * 15,
+        "Value": np.linspace(4.1, 4.4, 15),
+    })
+    meta_df = pd.DataFrame({"env_feature": [emp_groups[i % 5] for i in range(15)]}, index=samps)
+    files = stats_plots.plot_alpha_diversity(
+        alpha_df, meta_df, "env_feature", tmp_path, stem="05_emp_test", formats=("svg",), dpi=100,
+    )
+    assert files
+    svg = (tmp_path / "05_emp_test.svg").read_text(encoding="utf-8")
+    assert "Kruskal-Wallis H =" in svg
+    assert "p =" in svg
+    assert "Dry Lake" in svg
+
+
+@_SKIP_VIZ
+def test_bug_c04_volcano_two_group_and_zero_fdr(tmp_path):
+    feats = [
+        "NITROGEN_ACQUISITION",
+        "PHOSPHATE_SOLUBILIZATION",
+        "CE-SPORE_PRODUCTION",
+        "ROOT_COLONIZATION",
+    ]
+    da_2g = pd.DataFrame({
+        "Feature": feats,
+        "cliffs_delta": [0.75, -0.65, 0.2, -0.1],
+        "p_value": [1e-4, 2e-4, 0.4, 0.6],
+        "q_value": [4e-4, 4e-4, 0.5, 0.6],
+    })
+    files_2g = stats_plots.plot_volcano(
+        da_2g, tmp_path, stem="06_2g", group_names=("Control", "Drought"), formats=("svg",), dpi=100,
+    )
+    assert files_2g
+    svg_2g = (tmp_path / "06_2g.svg").read_text(encoding="utf-8")
+    assert "Higher in Control (n=1)" in svg_2g
+    assert "Higher in Drought (n=1)" in svg_2g
+    assert "Control &gt; Drought" in svg_2g or "Control > Drought" in svg_2g
+
+    # 0-FDR tied-cluster case
+    da_0fdr = pd.DataFrame({
+        "Feature": feats,
+        "epsilon_sq": [0.10, 0.09, 0.08, 0.07],
+        "p_value": [0.05, 0.055, 0.06, 0.065],
+        "q_value": [0.22, 0.22, 0.22, 0.22],
+    })
+    files_0 = stats_plots.plot_volcano(da_0fdr, tmp_path, stem="06_0fdr", formats=("svg",), dpi=100)
+    assert files_0
+    svg_0 = (tmp_path / "06_0fdr.svg").read_text(encoding="utf-8")
+    assert "0 passed FDR q &lt; 0.05" in svg_0 or "0 passed FDR q < 0.05" in svg_0
+
+
+@_SKIP_VIZ
+def test_bug_c05_ml_lollipop_boruta_cv_and_warnings(tmp_path):
+    imp_df = pd.DataFrame({
+        "Feature": ["NITROGEN_ACQUISITION", "PHOSPHATE_SOLUBILIZATION", "CE-SPORE_PRODUCTION"],
+        "Importance": [0.08, 0.05, 0.03],
+    })
+    boruta_df = pd.DataFrame({
+        "Feature": ["NITROGEN_ACQUISITION", "PHOSPHATE_SOLUBILIZATION", "CE-SPORE_PRODUCTION"],
+        "Decision": ["Rejected", "Rejected", "Rejected"],
+    })
+    cv = {"metrics": {"balanced_accuracy": 0.42, "roc_auc": 0.51}}
+    files = stats_plots.plot_ml_lollipop(
+        imp_df, tmp_path, stem="07_warn",
+        boruta_df=boruta_df,
+        cv_metrics=cv,
+        ml_target_col="watering_regm",
+        group_col="fertilizer_regm",
+        formats=("svg",), dpi=100,
+    )
+    assert files
+    svg = (tmp_path / "07_warn.svg").read_text(encoding="utf-8")
+    assert "Target: watering_regm" in svg
+    assert "bal_acc=0.420" in svg
+    assert "ROC-AUC=0.510" in svg
+    assert "Boruta: 0/0/3" in svg
+    assert "ML target != plot group_col" in svg
+    assert "low predictive skill / no Boruta biomarkers" in svg
+
+
+@_SKIP_VIZ
+def test_bug_c09_labels_and_single_var_gradient_lollipop(tmp_path):
+    banana = [
+        "Isotianil spray on root and Inoculation FocTR4",
+        "Isotianil spray on leaves and Inoculation FocTR4",
+        "Root application Serenade and Inoculation FocTR4",
+        "Inoculation FocTR4",
+        "water",
+    ]
+    mapped = labels.format_unique_group_labels(banana, max_chars=24)
+    assert "serenade" in mapped[banana[2]].lower(), mapped
+    assert not labels.shorten_group_label("root endosphere and rhizoplane", max_chars=24).lower().endswith(" and")
+
+    rng = np.random.default_rng(7)
+    samps = [f"S{i}" for i in range(18)]
+    feats = ["NITROGEN_ACQUISITION", "PHOSPHATE_SOLUBILIZATION", "IRON_ACQUISITION", "CE-SPORE_PRODUCTION"]
+    clr_df = pd.DataFrame(rng.normal(size=(len(feats), len(samps))), index=feats, columns=samps)
+    ph_vals = np.linspace(4.5, 7.5, len(samps))
+    clr_df.loc["IRON_ACQUISITION"] = ph_vals * 0.8 + rng.normal(scale=0.1, size=len(samps))
+    meta_df = pd.DataFrame({"Group": ["A"] * 9 + ["B"] * 9, "ph": ph_vals}, index=samps)
+    out = tmp_path / "grad_1var"
+    files = gradients.build_environmental_gradients(
+        clr_df, meta_df, "Group", out, numeric_cols=["ph"], formats=("svg",), dpi=100,
+    )
+    assert files
+    svg = (out / "14b_gradient_pgpt_heatmap.svg").read_text(encoding="utf-8")
+    assert "1 numeric variable " in svg
+    assert "1 numeric variables" not in svg
+    assert "Spearman r vs pH" in svg
+
+
+@_SKIP_VIZ
+def test_bug_c08_pca_biplot_non_emp_zoom(tmp_path):
+    samps = [f"S{i}" for i in range(15)]
+    groups = ["GrpA"] * 6 + ["GrpB"] * 6 + ["Outlier"] * 3
+    pc1 = np.concatenate([
+        np.linspace(-0.3, 0.3, 6),
+        np.linspace(-0.2, 0.4, 6),
+        np.array([-10.0, -9.5, -10.5]),
+    ])
+    pc2 = np.concatenate([
+        np.linspace(-0.5, 0.5, 6),
+        np.linspace(-0.2, 0.6, 6),
+        np.array([0.0, 0.1, -0.1]),
+    ])
+    scores_df = pd.DataFrame({"Sample": samps, "PC1": pc1, "PC2": pc2})
+    meta_df = pd.DataFrame({"Group": groups}, index=samps)
+    loadings_df = pd.DataFrame({
+        "Feature": [
+            "INDUCTION_OF_SYSTEMIC_AQUIRED_RESISTANCE_SAR",
+            "INDUCTION_OF_SYSTEMIC_RESISTANCE_ISR",
+            "PLANT_SIGNAL-CARNITINE_PRODUCTION",
+        ],
+        "PC1": [0.8, 0.5, -0.4],
+        "PC2": [0.2, -0.7, 0.6],
+    })
+    var_df = pd.DataFrame({"PC": ["PC1", "PC2"], "explained_variance_ratio": [0.65, 0.18]})
+    files = ordination.build_pca_biplot(
+        scores_df, meta_df, "Group", tmp_path,
+        pca_loadings_df=loadings_df,
+        pca_variance_df=var_df,
+        stem="03_non_emp_zoom",
+        formats=("svg",),
+        dpi=100,
+    )
+    assert files
+    assert (tmp_path / "03_non_emp_zoom.svg").exists()

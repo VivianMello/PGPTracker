@@ -296,10 +296,28 @@ def build_circular_taxonomic_tree_pgpt(
     nsti_map = _load_nsti_by_family(stage1_dir)
     has_nsti = any(f in nsti_map for f in top_fams)
 
+    def _format_tree_leaf(raw_name: str, max_len: int = 22) -> str:
+        disp = clean_family_name(leaf_to_display.get(raw_name, raw_name))
+        if len(disp) <= max_len:
+            return disp
+        # Drop order/class prefix before hyphen when present (e.g. 'Burkholderiales-Burkholderiaceae')
+        if "-" in disp:
+            tail = disp.rsplit("-", 1)[-1].strip()
+            if tail and len(tail) <= max_len:
+                return tail
+            if tail:
+                disp = tail
+        if len(disp) <= max_len:
+            return disp
+        # Graceful abbreviation for long family names without mid-token chopping where possible
+        if disp.endswith("aceae") and max_len >= 10:
+            return disp[: max_len - 5] + "ac."
+        return disp[: max_len - 1].rstrip(" -_") + "."
+
     # Reserve generous radial gap between leaf labels and inner heatmap ring
-    r_tree = (12.0, 40.0) if has_lineage else (12.0, 32.0)
+    r_tree = (12.0, 38.0) if has_lineage else (12.0, 30.0)
     start_ang = 0
-    end_ang = 338  # Leave clean gap at top-left for Lv2 ring and prevalence labels
+    end_ang = 336  # Leave clean gap at top-left for Lv2 ring and prevalence labels
     circos, tv = Circos.initialize_from_tree(
         phylo_tree,
         start=start_ang,
@@ -311,7 +329,7 @@ def build_circular_taxonomic_tree_pgpt(
         leaf_label_size=max(3.9, fonts["tick_pt"] - 2.1),
         leaf_label_rmargin=1.2,
         line_kws={"color": COL_SLATE, "lw": 0.85},
-        label_formatter=lambda s: (leaf_to_display.get(s, s)[:22]),
+        label_formatter=_format_tree_leaf,
     )
 
     # Color leaves and branches by Phylum when real lineage exists
@@ -328,11 +346,11 @@ def build_circular_taxonomic_tree_pgpt(
 
     # Outer concentric heatmap rings: PLaBAse Lv2 repertoire (%)
     # Reserve vertical budget for the optional NSTI ring so all tracks stay <= 99.0.
-    r_hm_in = 70.0
+    r_hm_in = 62.0 if not has_nsti else 64.0
     if has_nsti:
-        r_hm_out = r_hm_in + min(12.5, max(7.0, 1.65 * len(active_lv2)))
+        r_hm_out = r_hm_in + min(19.0, max(10.0, 2.35 * len(active_lv2)))
     else:
-        r_hm_out = r_hm_in + min(17.5, max(9.0, 2.2 * len(active_lv2)))
+        r_hm_out = r_hm_in + min(24.0, max(12.0, 3.0 * len(active_lv2)))
     hm_data = lv2_rel.reindex(index=leaf_order, columns=active_lv2, fill_value=0.0).to_numpy(dtype=float).T
     t_hm = sector.add_track((r_hm_in, r_hm_out))
     t_hm.axis(fc=BG_WHITE, ec=RULE_HAIRLINE, lw=0.4)
@@ -353,9 +371,9 @@ def build_circular_taxonomic_tree_pgpt(
             vmin=0.0,
             vmax=float(len(active_lv2)),
             side="left",
-            tick_length=0.4,
-            label_size=max(3.6, fonts["tick_pt"] - 2.9),
-            label_margin=0.6,
+            tick_length=0.5,
+            label_size=max(3.5, fonts["tick_pt"] - 3.2),
+            label_margin=0.8,
             line_kws={"color": INK_MUTED, "lw": 0.35},
             text_kws={"color": INK_SECONDARY},
         )

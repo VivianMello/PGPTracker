@@ -152,11 +152,14 @@ def calculate_alpha_diversity(
         for sample, value in zip(sample_ids, values):
             results_list.append({
                 "Sample": str(sample),
-                "Metric": metric,
-                "Value": value
+                "Metric": str(metric),
+                "Value": None if value is None else float(value),
             })
-            
-    return pl.DataFrame(results_list)
+
+    return pl.DataFrame(
+        results_list,
+        schema={"Sample": pl.String, "Metric": pl.String, "Value": pl.Float64},
+    )
 
 @profile_memory
 def calculate_beta_diversity(

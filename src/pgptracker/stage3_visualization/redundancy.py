@@ -161,21 +161,24 @@ def build_functional_redundancy(
     fonts = preset_fonts(journal)
     plot_df = red_df.copy()
 
-    use_eff = (
-        da_df is not None
-        and not da_df.empty
-        and "Feature" in da_df.columns
-        and "epsilon_sq" in da_df.columns
-    )
-    if use_eff:
-        eff_map = dict(zip(da_df["Feature"].astype(str), pd.to_numeric(da_df["epsilon_sq"], errors="coerce")))
-        plot_df["x_val"] = plot_df["PGPT"].map(eff_map)
-        if plot_df["x_val"].notna().sum() >= 3:
-            plot_df = plot_df.dropna(subset=["x_val"]).copy()
-            x_label = "Effect size (Kruskal-Wallis epsilon²)"
-            x_med = float(plot_df["x_val"].median())
-        else:
-            use_eff = False
+    use_eff = False
+    if da_df is not None and not da_df.empty and "Feature" in da_df.columns:
+        if "epsilon_sq" in da_df.columns:
+            eff_map = dict(zip(da_df["Feature"].astype(str), pd.to_numeric(da_df["epsilon_sq"], errors="coerce")))
+            plot_df["x_val"] = plot_df["PGPT"].map(eff_map)
+            if plot_df["x_val"].notna().sum() >= 3:
+                plot_df = plot_df.dropna(subset=["x_val"]).copy()
+                x_label = "Effect size (Kruskal-Wallis epsilon²)"
+                x_med = float(plot_df["x_val"].median())
+                use_eff = True
+        elif "cliffs_delta" in da_df.columns:
+            eff_map = dict(zip(da_df["Feature"].astype(str), pd.to_numeric(da_df["cliffs_delta"], errors="coerce").abs()))
+            plot_df["x_val"] = plot_df["PGPT"].map(eff_map)
+            if plot_df["x_val"].notna().sum() >= 3:
+                plot_df = plot_df.dropna(subset=["x_val"]).copy()
+                x_label = "Effect size (|Cliff's delta|)"
+                x_med = float(plot_df["x_val"].median())
+                use_eff = True
 
     if not use_eff:
         plot_df["x_val"] = np.log10(np.clip(plot_df["Mean_Abundance"].to_numpy(dtype=float), 1e-6, None))
@@ -217,11 +220,48 @@ def build_functional_redundancy(
     ax.set_ylim(ylim[0], ylim[1] + 0.16 * (ylim[1] - ylim[0]))
     ylim = ax.get_ylim()
 
-    # Pick notable generalists (top Effective_Families) and specialists (lowest Effective_Families)
+    # Draw quadrant annotations BEFORE adjust_text so trait labels avoid colliding with them.
+    grp_label = format_group_col_label(group_col, default="Group")
+    q_fs = max(5.2, fonts["tick_pt"] - 1.3)
+    if use_eff:
+        q_tl = f"Widespread generalists\n(low {grp_label.lower()} divergence)"
+        q_tr = "Differentiated generalists"
+        q_br = f"{grp_label}-driven specialists\n(low redundancy)"
+    else:
+        q_tl = "Low-abundance generalists"
+        q_tr = "High-abundance generalists"
+        q_br = "High-abundance specialists"
+
+    quad_texts = [
+        ax.text(
+            xlim[0] + 0.02 * (xlim[1] - xlim[0]),
+            ylim[1] - 0.03 * (ylim[1] - ylim[0]),
+            q_tl,
+            fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="left", weight="medium",
+            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
+        ),
+        ax.text(
+            xlim[1] - 0.02 * (xlim[1] - xlim[0]),
+            ylim[1] - 0.03 * (ylim[1] - ylim[0]),
+            q_tr,
+            fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="right", weight="medium",
+            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
+        ),
+        ax.text(
+            xlim[1] - 0.02 * (xlim[1] - xlim[0]),
+            ylim[0] + 0.04 * (ylim[1] - ylim[0]),
+            q_br,
+            fontsize=q_fs, color=COL_AMBER, va="bottom", ha="right", weight="medium",
+            bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
+        ),
+    ]
+
+    # Pick notable generalists, specialists, and top extreme x_val hits (largest effect/abundance)
     half = max(2, n_labels // 2)
     top_gen = plot_df.nlargest(half, y_col)
     top_spec = plot_df.nsmallest(half, y_col)
-    to_label = pd.concat([top_gen, top_spec]).drop_duplicates(subset=["PGPT"])
+    top_eff = plot_df.nlargest(3, "x_val")
+    to_label = pd.concat([top_gen, top_spec, top_eff]).drop_duplicates(subset=["PGPT"])
 
     texts = []
     for row in to_label.itertuples():
@@ -242,7 +282,7 @@ def build_functional_redundancy(
                 texts,
                 x=plot_df["x_val"].to_numpy(dtype=float),
                 y=plot_df[y_col].to_numpy(dtype=float),
-                objects=[vline, hline],
+                objects=[vline, hline, *quad_texts],
                 ax=ax,
                 arrowprops={"arrowstyle": "-", "color": INK_MUTED, "lw": 0.45, "alpha": 0.75},
                 expand=(1.35, 1.50),
@@ -253,30 +293,6 @@ def build_functional_redundancy(
             )
         except Exception:
             pass
-
-    grp_label = format_group_col_label(group_col, default="Group")
-    q_fs = max(5.2, fonts["tick_pt"] - 1.3)
-    ax.text(
-        xlim[0] + 0.02 * (xlim[1] - xlim[0]),
-        ylim[1] - 0.03 * (ylim[1] - ylim[0]),
-        f"Widespread generalists\n(low {grp_label.lower()} divergence)",
-        fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="left", weight="medium",
-        bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
-    )
-    ax.text(
-        xlim[1] - 0.02 * (xlim[1] - xlim[0]),
-        ylim[1] - 0.03 * (ylim[1] - ylim[0]),
-        "Differentiated generalists",
-        fontsize=q_fs, color=COL_TURQUOISE, va="top", ha="right", weight="medium",
-        bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
-    )
-    ax.text(
-        xlim[1] - 0.02 * (xlim[1] - xlim[0]),
-        ylim[0] + 0.04 * (ylim[1] - ylim[0]),
-        f"{grp_label}-driven specialists\n(low redundancy)",
-        fontsize=q_fs, color=COL_AMBER, va="bottom", ha="right", weight="medium",
-        bbox={"boxstyle": "round,pad=0.12", "fc": BG_WHITE, "ec": "none", "alpha": 0.85},
-    )
 
     ax.set_xlabel(x_label, fontsize=fonts["label_pt"], color=INK_PRIMARY)
     ax.set_ylabel("Effective contributing families ($2^H$)", fontsize=fonts["label_pt"], color=INK_PRIMARY)

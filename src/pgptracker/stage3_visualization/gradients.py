@@ -38,7 +38,9 @@ from pgptracker.stage3_visualization.tokens import (
     BG_WHITE,
     CMAP_DIVERGING,
     COL_AMBER,
+    COL_MAGENTA,
     COL_SLATE,
+    COL_TURQUOISE,
     INK_MUTED,
     INK_PRIMARY,
     INK_SECONDARY,
@@ -516,7 +518,8 @@ def _plot_pca_envfit(
         ax_b.set_ylim(zy0 - 0.14 * y_span, zy1 + 0.14 * y_span)
         ax_b.set_xlabel(pc1_lbl, fontsize=fonts["label_pt"], color=INK_PRIMARY)
         ax_b.set_ylabel("", fontsize=fonts["label_pt"], color=INK_PRIMARY)
-        ax_b.set_title(f"b   Core zoom + envfit vectors ({len(envfit_df)} variables)", loc="left",
+        var_word = "variable" if len(envfit_df) == 1 else "variables"
+        ax_b.set_title(f"b   Core zoom + envfit vectors ({len(envfit_df)} {var_word})", loc="left",
                        fontsize=fonts["label_pt"] + 0.4, weight="bold", color=INK_PRIMARY)
         for y_box, y_axb in ((zy1, 1.0), (zy0, 0.0)):
             fig.add_artist(
@@ -617,6 +620,60 @@ def _plot_gradient_heatmap(
     display_rows = [format_pgpt_name(f) for f in r_mat.index]
     display_cols = [format_metadata_var(str(c), n=int(var_n[c]) if c in var_n else None) for c in r_mat.columns]
     n_rows, n_cols = r_mat.shape
+    n_sig = int((sub["q_value"] < 0.05).sum())
+    var_word = "variable" if n_cols == 1 else "variables"
+    pair_word = "pair" if n_sig == 1 else "pairs"
+
+    if n_cols == 1:
+        r_vals = r_mat.iloc[:, 0].to_numpy(dtype=float)
+        q_vals = q_mat.iloc[:, 0].to_numpy(dtype=float)
+        order = np.argsort(r_vals)
+        r_vals = r_vals[order]
+        q_vals = q_vals[order]
+        disp_ordered = [display_rows[i] for i in order]
+
+        aspect = min(1.02, max(0.54, 0.042 * n_rows + 0.24))
+        w_in, h_in = journal_figsize(journal, aspect=aspect)
+        fig, ax = plt.subplots(figsize=(w_in, h_in), facecolor=BG_WHITE)
+        y_pos = np.arange(n_rows, dtype=float)
+        pt_cols = [COL_TURQUOISE if v >= 0 else COL_MAGENTA for v in r_vals]
+
+        ax.axvline(0.0, color=INK_MUTED, lw=0.8, ls="--", zorder=1)
+        ax.hlines(y_pos, 0.0, r_vals, color=COL_SLATE, lw=1.1, alpha=0.75, zorder=2)
+        ax.scatter(r_vals, y_pos, s=36, c=pt_cols, edgecolors=BG_WHITE, linewidths=0.45, zorder=3)
+
+        for yi, rv, qv in zip(y_pos, r_vals, q_vals):
+            star = "*" if (np.isfinite(qv) and qv < 0.05) else ""
+            ha = "left" if rv >= 0 else "right"
+            offset = 0.035 if rv >= 0 else -0.035
+            ax.text(
+                rv + offset, yi, f"{rv:+.2f}{star}",
+                ha=ha, va="center",
+                fontsize=max(5.2, fonts["tick_pt"] - 0.8),
+                color=INK_PRIMARY if star else INK_SECONDARY,
+                weight="bold" if star else "normal",
+            )
+
+        ax.set_xlim(-1.12, 1.12)
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(disp_ordered, fontsize=max(5.6, fonts["tick_pt"] - 0.4), color=INK_PRIMARY)
+        ax.set_xlabel(f"Spearman r vs {display_cols[0]}", fontsize=fonts["label_pt"], color=INK_PRIMARY)
+        ax.tick_params(axis="x", labelsize=fonts["tick_pt"], color=INK_MUTED, labelcolor=INK_SECONDARY)
+        ax.tick_params(axis="y", length=0)
+        for sp in ("top", "right", "left"):
+            ax.spines[sp].set_visible(False)
+        ax.spines["bottom"].set_color(INK_MUTED)
+
+        fig.text(0.03, 0.98, f"Environmental gradient correlations: {display_cols[0]}",
+                 fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
+        fig.text(0.03, 0.925,
+                 f"Top {n_rows} PGPTs vs 1 numeric variable (* denotes q_FDR < 0.05; {n_sig} significant {pair_word})",
+                 fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
+        fig.subplots_adjust(top=0.86, bottom=0.14, left=0.30, right=0.96)
+        written = save_figure(fig, out_dir, stem, formats=formats, dpi=dpi)
+        plt.close(fig)
+        return written
+
     aspect = min(1.08, max(0.50, 0.044 * n_rows + 0.28))
     w_in, h_in = journal_figsize(journal, aspect=aspect)
     fig, ax = plt.subplots(figsize=(w_in, h_in), facecolor=BG_WHITE)
@@ -657,11 +714,10 @@ def _plot_gradient_heatmap(
     cb.outline.set_edgecolor(RULE_HAIRLINE)
     cb.set_label("Spearman r", fontsize=max(6.0, fonts["tick_pt"] - 0.2), color=INK_PRIMARY)
 
-    n_sig = int((sub["q_value"] < 0.05).sum())
     fig.text(0.03, 0.98, "Environmental gradient correlations with PGPTs",
              fontsize=fonts["title_pt"], weight="bold", color=INK_PRIMARY, ha="left", va="top")
     fig.text(0.03, 0.925,
-             f"Top {n_rows} PGPTs (grouped by PLaBAse Lv2) vs {n_cols} numeric variables (* denotes q_FDR < 0.05; {n_sig} significant pairs)",
+             f"Top {n_rows} PGPTs (grouped by PLaBAse Lv2) vs {n_cols} numeric {var_word} (* denotes q_FDR < 0.05; {n_sig} significant {pair_word})",
              fontsize=max(6.0, fonts["base_pt"] - 0.7), color=INK_SECONDARY, ha="left", va="top")
 
     fig.subplots_adjust(top=0.84, bottom=0.22, left=0.28, right=0.91)
