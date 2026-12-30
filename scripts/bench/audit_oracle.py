@@ -558,6 +558,112 @@ def oracle_unsupervised_prefilter(
     return [feature_names[i] for i in keep]
 
 
+def oracle_naive_bayes_predict(
+    X_counts: np.ndarray,
+    feature_log_prob: np.ndarray,
+    class_log_prior: np.ndarray,
+    classes: Sequence[str],
+    confidence: Union[float, str] = 0.7,
+    separator: str = ";",
+) -> Tuple[List[Tuple[str, float]], np.ndarray]:
+    """
+    Pure-NumPy MultinomialNB + hierarchical prefix-set confidence oracle.
+    Zero pgptracker/sklearn imports.
+    """
+    J = np.asarray(X_counts, dtype=np.float64) @ np.asarray(feature_log_prob, dtype=np.float64).T
+    J = J + np.asarray(class_log_prior, dtype=np.float64)[None, :]
+    m = np.max(J, axis=1, keepdims=True)
+    probs = np.exp(J - m)
+    probs /= np.sum(probs, axis=1, keepdims=True)
+    y_idx = np.argmax(J, axis=1)
+    max_probs = probs[np.arange(len(y_idx)), y_idx]
+
+    preds: List[Tuple[str, float]] = []
+    for i, best_i in enumerate(y_idx):
+        if confidence == "disable":
+            preds.append((classes[int(best_i)], -1.0))
+            continue
+        thr = float(confidence)
+        ranks = classes[int(best_i)].split(separator)
+        kept: List[str] = []
+        accepted = 0.0
+        last_cum = 0.0
+        for depth in range(1, len(ranks) + 1):
+            prefix = separator.join(ranks[:depth])
+            cum = float(
+                sum(
+                    probs[i, c_idx]
+                    for c_idx, cls_label in enumerate(classes)
+                    if cls_label == prefix or cls_label.startswith(prefix + separator)
+                )
+            )
+            last_cum = cum
+            if cum < thr:
+                break
+            accepted = cum
+            kept.append(ranks[depth - 1])
+        if not kept:
+            preds.append(("Unassigned", float(1.0 - last_cum)))
+        else:
+            preds.append((separator.join(kept), float(accepted)))
+    return preds, max_probs
+
+
+def oracle_jplace_select_best(
+    rows: Sequence[Sequence[Any]],
+    edge_col: int,
+    lik_col: int,
+) -> Sequence[Any]:
+    """Pure-Python jplace selector: max finite likelihood, tie-break max edge_num."""
+    def _key(r: Sequence[Any]) -> Tuple[float, int]:
+        raw = float(r[lik_col])
+        return (raw if np.isfinite(raw) else -np.inf, int(r[edge_col]))
+
+    return max(rows, key=_key)
+
+
+def oracle_project_sto_seq(
+    aligned_sto_seq: str,
+    rf_str: str,
+    alignment_columns: int,
+    ref_match_cols: Optional[np.ndarray] = None,
+) -> str:
+    """Pure-Python Stockholm #=GC RF=='x' projection onto reference MSA grid."""
+    rf_idx = [i for i, ch in enumerate(rf_str) if ch in ("x", "X")]
+    if ref_match_cols is None:
+        return "".join(aligned_sto_seq[i] for i in rf_idx)
+    grid = ["-"] * alignment_columns
+    for q_pos, col_idx in enumerate(ref_match_cols):
+        grid[int(col_idx)] = aligned_sto_seq[rf_idx[q_pos]]
+    return "".join(grid)
+
+
+def oracle_select_asv_domains(
+    all_ids: Sequence[str],
+    bac: Dict[str, Tuple[float, float]],
+    arc: Dict[str, Tuple[float, float]],
+) -> Dict[str, str]:
+    """Pure-Python dual-domain routing oracle: min NSTI, max LWR, bacteria tiebreak."""
+    out: Dict[str, str] = {}
+    for qid in sorted(all_ids):
+        b = bac.get(qid)
+        a = arc.get(qid)
+        if b is not None and a is None:
+            out[qid] = "bacteria"
+        elif a is not None and b is None:
+            out[qid] = "archaea"
+        elif b is not None and a is not None:
+            b_nsti, b_lwr = b
+            a_nsti, a_lwr = a
+            if a_nsti < b_nsti:
+                out[qid] = "archaea"
+            elif b_nsti < a_nsti:
+                out[qid] = "bacteria"
+            else:
+                out[qid] = "archaea" if a_lwr > b_lwr else "bacteria"
+    return out
+
+
 # =============================================================================
 # PART 2: COMPARISON HARNESS (INSPECTS SIGNATURES BEFORE CALLING PGPTRACKER)
 # =============================================================================
@@ -1196,6 +1302,254 @@ def _run_synthetic_suite() -> Dict[str, Dict[str, Any]]:
         "synthetic_diff": 0.0 if (prefilter_ok and align_ok and cv_ok) else float("inf"),
         "tolerance": 0.0,
         "notes": f"prefilter_ok={prefilter_ok}, align_ok={align_ok}, singleton_cv_ok={cv_ok}",
+    }
+
+    # ------------------------------------------------------------------
+    # 10. Taxonomy NativeNB: sparse vs dense, mixed-depth prefix, orientation
+    # ------------------------------------------------------------------
+    from sklearn.feature_extraction.text import HashingVectorizer
+    from pgptracker.taxonomy.native_nb import (
+        NativeNBClassifier,
+        _TaxonNode,
+        _write_native_cache_from_arrays,
+        reverse_complement_dna,
+    )
+
+    _check_sig(_write_native_cache_from_arrays, ["feature_log_prob", "class_log_prior", "classes", "cache_dir"])
+    classes_nb = [
+        "d__Archaea;p__Eury;c__Meth",
+        "d__Bacteria;p__A",
+        "d__Bacteria;p__A;c__B",
+        "d__Bacteria;p__A;c__C",
+    ]
+    tree_nb = _TaxonNode.create_tree(classes_nb, separator=";")
+    bounds_ok_nb = tree_nb.children["d__Bacteria"].children["p__A"].slice_bounds == (1, 4)
+
+    n_feats_nb = 64
+    vec_params_nb = {
+        "analyzer": "char_wb",
+        "ngram_range": (4, 4),
+        "n_features": n_feats_nb,
+        "alternate_sign": False,
+        "norm": None,
+        "lowercase": False,
+    }
+    vec_nb = HashingVectorizer(**vec_params_nb)
+    rng_nb = np.random.default_rng(77)
+    flp = np.log(rng_nb.dirichlet(np.ones(n_feats_nb) * 0.5, size=len(classes_nb)))
+    # Make class 2 strongly prefer ACGTACGTACGT and class 0 prefer TTTTTTTTGGGG
+    x_fwd = vec_nb.transform(["ACGTACGTACGTACGT"]).toarray()[0]
+    x_rc_pref = vec_nb.transform([reverse_complement_dna("CCCCCCCCAAAAAAAA")]).toarray()[0]
+    flp[2] = np.where(x_fwd > 0, -0.5, -10.0)
+    flp[2] -= np.log(np.exp(flp[2]).sum())
+    flp[0] = np.where(x_rc_pref > 0, -0.5, -10.0)
+    flp[0] -= np.log(np.exp(flp[0]).sum())
+    clp = np.zeros(len(classes_nb), dtype=np.float64)
+
+    seqs_nb = ["ACGTACGTACGTACGT", "TTTTTTTTGGGGGGGG"]
+    X_nb = vec_nb.transform(seqs_nb).toarray()
+    or_preds, _ = oracle_naive_bayes_predict(X_nb, flp, clp, classes_nb, confidence=0.7)
+
+    nb_diff = 0.0
+    orient_ok = False
+    perm_ok = False
+    with tempfile.TemporaryDirectory() as td:
+        for mode_name, thr in [("sparse", 1.0), ("dense", 0.0)]:
+            cdir = Path(td) / f"nb_{mode_name}"
+            _write_native_cache_from_arrays(
+                feature_log_prob=flp,
+                class_log_prior=clp,
+                classes=classes_nb,
+                vectorizer_params=vec_params_nb,
+                source_qza_sha256="0" * 64,
+                source_qza_bytes=1,
+                source_sklearn_version="1.5.0",
+                cache_dir=cdir,
+                sparse_threshold=thr,
+            )
+            with NativeNBClassifier(cdir) as clf:
+                pg_preds = clf.predict_sequences(seqs_nb, confidence=0.7)
+                for (pt, pc), (ot, oc) in zip(pg_preds, or_preds):
+                    if pt != ot:
+                        nb_diff = float("inf")
+                    nb_diff = max(nb_diff, abs(pc - oc))
+
+                # read_orientation="both": RC-only read should pick RC over Unassigned fwd
+                both_res = clf.classify_records(
+                    ["r1", "r2"],
+                    ["ACGTACGTACGTACGT", "CCCCCCCCAAAAAAAA"],
+                    confidence=0.7,
+                    read_orientation="both",
+                )
+                both_dis = clf.classify_records(
+                    ["r2"],
+                    ["CCCCCCCCAAAAAAAA"],
+                    confidence="disable",
+                    read_orientation="both",
+                )
+                orient_ok = (
+                    both_res[0][1] == "d__Bacteria;p__A;c__B"
+                    and both_res[1][1].startswith("d__Archaea")
+                    and both_dis[0][1] == "d__Archaea;p__Eury;c__Meth"
+                )
+                # Permutation invariance
+                p1 = clf.predict_sequences(seqs_nb, confidence=0.7)
+                p2 = clf.predict_sequences(list(reversed(seqs_nb)), confidence=0.7)
+                perm_ok = p1[0] == p2[1] and p1[1] == p2[0]
+
+    results["taxonomy_native_nb_sparse_dense_prefix_and_orientation"] = {
+        "synthetic_diff": nb_diff if (bounds_ok_nb and orient_ok and perm_ok) else float("inf"),
+        "tolerance": 1e-12,
+        "notes": f"bounds_ok={bounds_ok_nb}, orient_ok={orient_ok}, perm_ok={perm_ok}",
+    }
+
+    # ------------------------------------------------------------------
+    # 11. Inference: unary-node invariance, jplace NaN, Stockholm RF, domain routing
+    # ------------------------------------------------------------------
+    from pgptracker.inference.backend_phylo16s import DomainCandidate, select_asv_domains
+    from pgptracker.inference.epa_placement import _select_best_row
+    from pgptracker.inference.hmmalign_runner import parse_stockholm_queries_streaming
+
+    _check_sig(select_asv_domains, ["all_input_ids", "bac_candidates", "arc_candidates", "bac_aligned_ids", "arc_aligned_ids"])
+    # Unary-node split invariance on NSTI & PIC
+    t_plain = parse_newick("(A:0.3,B:0.7):0.0;")
+    t_unary = parse_newick("((A:0.1):0.2,(B:0.4):0.3):0.0;")
+    nsti_p = compute_nsti(t_plain, reference_labels=["A"], query_labels=["B"])
+    nsti_u = compute_nsti(t_unary, reference_labels=["A"], query_labels=["B"])
+    pic_p = predict_pic_chunk(
+        tree=t_plain,
+        ref_node_indices=[t_plain.tip_label_to_node["A"]],
+        ref_values=np.array([[2.0]], dtype=np.float64),
+        target_node_indices=[t_plain.tip_label_to_node["B"]],
+        min_edge_length=1e-5,
+    )
+    pic_u = predict_pic_chunk(
+        tree=t_unary,
+        ref_node_indices=[t_unary.tip_label_to_node["A"]],
+        ref_values=np.array([[2.0]], dtype=np.float64),
+        target_node_indices=[t_unary.tip_label_to_node["B"]],
+        min_edge_length=1e-5,
+    )
+    unary_diff = max(
+        float(np.max(np.abs(nsti_p.nsti - nsti_u.nsti))),
+        float(np.max(np.abs(pic_p - pic_u))),
+    )
+
+    # jplace selector with NaN first row
+    jrows = [[10, -50.0, 0.2], [5, float("nan"), 0.5], [12, -50.0, 0.8]]
+    # Put NaN at index 0 to test NaN-first trap
+    jrows_nan0 = [[5, float("nan"), 0.5], [10, -50.0, 0.2], [12, -50.0, 0.8]]
+    j_ok = _select_best_row(jrows_nan0, edge_col=0, lik_col=1) == oracle_jplace_select_best(
+        jrows_nan0, edge_col=0, lik_col=1
+    )
+
+    # Stockholm #=GC RF=='x' projection
+    with tempfile.TemporaryDirectory() as td:
+        sto_p = Path(td) / "aln.sto"
+        sto_p.write_text(
+            "# STOCKHOLM 1.0\n"
+            "ref1      AC-GT\n"
+            "q1        AaCGT\n"
+            "#=GC RF   x.xxx\n"
+            "//\n",
+            encoding="utf-8",
+        )
+        kept_sto, poor_sto, _ = parse_stockholm_queries_streaming(
+            sto_p, {"q1": 4}, alignment_columns=6, ref_match_cols=np.array([0, 2, 3, 5]), min_align=0.8
+        )
+        sto_ok = (
+            not poor_sto
+            and kept_sto["q1"] == oracle_project_sto_seq("AaCGT", "x.xxx", 6, np.array([0, 2, 3, 5]))
+        )
+
+    # Dual-domain routing
+    bac_c = {
+        "A1": DomainCandidate(sequence="A1", domain="bacteria", nsti=0.1, lwr=0.9, edge_num=1),
+        "A2": DomainCandidate(sequence="A2", domain="bacteria", nsti=0.2, lwr=0.5, edge_num=2),
+    }
+    arc_c = {
+        "A1": DomainCandidate(sequence="A1", domain="archaea", nsti=0.3, lwr=0.95, edge_num=3),
+        "A2": DomainCandidate(sequence="A2", domain="archaea", nsti=0.2, lwr=0.8, edge_num=4),
+    }
+    _, _, recs_dom = select_asv_domains(["A1", "A2"], bac_c, arc_c, {"A1", "A2"}, {"A1", "A2"})
+    or_dom = oracle_select_asv_domains(["A1", "A2"], {"A1": (0.1, 0.9), "A2": (0.2, 0.5)}, {"A1": (0.3, 0.95), "A2": (0.2, 0.8)})
+    dom_ok = all(r.domain == or_dom[r.sequence] for r in recs_dom)
+
+    results["inference_unary_jplace_hmm_and_domain_routing"] = {
+        "synthetic_diff": unary_diff if (j_ok and sto_ok and dom_ok) else float("inf"),
+        "tolerance": 1e-12,
+        "notes": f"jplace_ok={j_ok}, sto_ok={sto_ok}, domain_ok={dom_ok}",
+    }
+
+    # ------------------------------------------------------------------
+    # 12. Fetch: sizing, SINGLE _2 role, assay classification, SisGen, reserved cols, max_samples=0, local-dir dedup
+    # ------------------------------------------------------------------
+    from pgptracker.fetch.auditor import audit_bioproject, classify_run
+    from pgptracker.fetch.ena_client import _infer_fastq_role
+    from pgptracker.fetch.formatter import build_local_dir_manifest, filter_runs
+
+    _check_sig(audit_bioproject, ["accession", "ena_runs", "ncbi_metadata", "output_dir"])
+    role_ok = _infer_fastq_role("Sample_2.fastq.gz", 0, 1, "SINGLE") == "single"
+    cls_16s, _ = classify_run({"library_strategy": "AMPLICON", "experiment_title": "16S V4"}, {}, {}, ())
+    cls_wgs, _ = classify_run({"library_strategy": "WGS", "experiment_title": "shotgun"}, {}, {}, ())
+    cls_ok = (cls_16s == "16S_AMPLICON") and (cls_wgs == "WGS")
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        ena_mock = [
+            {
+                "run_accession": "ERR1",
+                "sample_accession": "SAMN1",
+                "experiment_accession": "ERX1",
+                "library_strategy": "AMPLICON",
+                "library_source": "METAGENOMIC",
+                "library_selection": "PCR",
+                "library_layout": "SINGLE",
+                "fastq_count": 1,
+                "needs_sra_tools_fallback": False,
+                "has_anomalous_fastq_count": False,
+                "fastq_files": [{"url": "https://example.org/ERR1.fastq.gz", "md5": "abc"}],
+                "scientific_name": "soil metagenome",
+                "study_title": "Rhizosphere microbiome from Brazil",
+                "total_fastq_bytes": 1024 ** 3,
+            }
+        ]
+        bs_mock = {"SAMN1": {"sample_accession": "EVIL_OVERWRITE", "#SampleID": "EVIL", "env": "soil"}}
+        audit_dir = tdp / "audit"
+        audit_res = audit_bioproject(
+            "PRJNA_TEST",
+            ena_mock,
+            {"biosamples": bs_mock, "bioproject": {"title": "Soil"}, "sra_runs": {}},
+            audit_dir,
+        )
+        rep = audit_res["report"]
+        meta_txt = (audit_dir / "metadata_clean.tsv").read_text(encoding="utf-8")
+        meta_lines = [ln.split("\t") for ln in meta_txt.strip().splitlines()]
+        hdr = meta_lines[0]
+        row1 = dict(zip(hdr, meta_lines[1]))
+        audit_ok = (
+            rep["sisgen_review_required"] is True
+            and rep["estimated_gb"] == 1.0
+            and row1["#SampleID"] == "ERR1"
+            and row1["sample_accession"] == "SAMN1"
+            and row1.get("biosample_sample_accession") == "EVIL_OVERWRITE"
+        )
+
+        filter_zero_ok = filter_runs(audit_res["enriched_runs"], max_samples=0) == []
+
+        fdir = tdp / "local_fastqs"
+        fdir.mkdir()
+        for fn in ["S1_R1.fastq.gz", "S1_R2.fastq.gz", "S1.fastq.gz"]:
+            (fdir / fn).write_bytes(b"")
+        local_out = tdp / "local_out"
+        build_local_dir_manifest(fdir, local_out)
+        m_lines = (local_out / "pgptracker_manifest.tsv").read_text(encoding="utf-8").strip().splitlines()
+        local_dedup_ok = len(m_lines) == 2  # header + 1 row for S1
+
+    results["fetch_audit_sizing_sisgen_and_manifest_invariants"] = {
+        "synthetic_diff": 0.0 if (role_ok and cls_ok and audit_ok and filter_zero_ok and local_dedup_ok) else float("inf"),
+        "tolerance": 0.0,
+        "notes": f"role={role_ok}, cls={cls_ok}, audit={audit_ok}, filter0={filter_zero_ok}, dedup={local_dedup_ok}",
     }
 
     return results
