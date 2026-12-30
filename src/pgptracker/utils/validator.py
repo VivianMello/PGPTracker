@@ -498,9 +498,26 @@ def validate_dataset(
             _check_md5_if_expected(t_path, md5_map, report)
             try:
                 table_id_candidates = [
-                    c for c in (sample_col, feature_col_name, "Sample", "#SampleID", "FeatureID", "OTU/ASV_ID", "ASV_ID")
+                    c for c in (
+                        sample_col, metadata_id_col, feature_col_name,
+                        "Sample", "#SampleID", "FeatureID", "OTU/ASV_ID", "ASV_ID",
+                    )
                     if c
                 ]
+                if input_format == "wide" and orientation == "N_D":
+                    sep_peek = _detect_separator(t_path)
+                    skip_peek = count_leading_comment_rows(t_path, separator=sep_peek)
+                    hdr_cols = pl.read_csv(
+                        t_path,
+                        separator=sep_peek,
+                        skip_rows=skip_peek,
+                        comment_prefix=None,
+                        n_rows=0,
+                    ).columns
+                    if hdr_cols:
+                        id_peek = sample_col if sample_col in hdr_cols else hdr_cols[0]
+                        if id_peek not in table_id_candidates:
+                            table_id_candidates.append(id_peek)
                 df_tbl = _read_tabular_file(t_path, string_cols=table_id_candidates)
             except Exception as exc:
                 report.errors.append(f"Failed to parse input table {t_path.name}: {exc}")

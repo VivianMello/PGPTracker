@@ -117,11 +117,29 @@ def run_stage2_pipeline(args: argparse.Namespace):
                 df_meta = df_meta.rename({'#SampleID': 'Sample'})
         if 'Sample' in df_meta.columns:
             df_meta = df_meta.with_columns(pl.col('Sample').cast(pl.String))
+            dup_meta = (
+                df_meta.drop_nulls(subset=['Sample'])
+                .group_by('Sample')
+                .len()
+                .filter(pl.col('len') > 1)
+            )
+            if dup_meta.height > 0:
+                examples = dup_meta.sort('Sample').get_column('Sample').head(5).to_list()
+                raise ValueError(
+                    f"Duplicate sample IDs detected in metadata column 'Sample' "
+                    f"({dup_meta.height} duplicated ID(s), examples: {examples})."
+                )
             
         logger.info("Normalization complete.")
     except Exception as e:
         logger.error(f"Normalization failed: {e}")
         sys.exit(1)
+
+    if args.group_col not in df_meta.columns:
+        raise ValueError(
+            f"Metadata is missing required --group-col '{args.group_col}'. "
+            f"Available columns: {list(df_meta.columns)}."
+        )
 
     # --- OPTIONAL: GROUP SIZE FILTERING (--min-group-size) ---
     min_group_size = int(getattr(args, "min_group_size", 1))
@@ -159,6 +177,12 @@ def run_stage2_pipeline(args: argparse.Namespace):
             kept_samples = set(df_meta.get_column("Sample").to_list())
             df_clr = df_clr.filter(pl.col("Sample").is_in(kept_samples))
             df_raw = df_raw.filter(pl.col("Sample").is_in(kept_samples))
+            if len(kept_grps) == 0 or df_clr.height < 2:
+                raise ValueError(
+                    f"--min-group-size {min_group_size} left {df_clr.height} sample(s) "
+                    f"across {len(kept_grps)} group(s) in '{args.group_col}'. "
+                    "Lower --min-group-size or check metadata group counts."
+                )
             logger.info(
                 "Retained %d sample(s) across %d group(s) after --min-group-size %d filtering.",
                 df_clr.height,

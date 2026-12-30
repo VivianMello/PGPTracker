@@ -473,7 +473,7 @@ def fetch_command(args: argparse.Namespace) -> int:
 # --- Registration ---
 
 parent_parser = argparse.ArgumentParser(add_help=False)
-parent_parser.add_argument('--profile', choices=['production', 'debug', 'minimal'], nargs='?', const='production', default=None)
+parent_parser.add_argument('--profile', choices=['production', 'debug', 'minimal'], nargs='?', const='production', default=argparse.SUPPRESS)
 
 def register_db_command(subparsers):
     p = subparsers.add_parser(
@@ -852,7 +852,7 @@ def register_analysis_command(subparsers):
                    help="Export R/phyloseq bundle under exports/r_phyloseq/ (no rpy2 required)")
     
     # Re-added arguments:
-    p.add_argument("--plot-formats", nargs="+", default=["png", "pdf"], choices=["png", "pdf", "svg", "html"], 
+    p.add_argument("--plot-formats", nargs="+", default=["png", "pdf"], choices=["png", "pdf", "svg"], 
                    help="List of formats to export plots (default: png pdf)")
     p.add_argument("-v", "--verbose", action="store_true", help="Enable detailed logging")
     

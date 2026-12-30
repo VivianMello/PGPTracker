@@ -334,6 +334,7 @@ def generate_stage2_html_report(
     )
     n_sig = 0
     if stats_df is not None and "q_value" in stats_df.columns:
+        stats_df = stats_df.with_columns(pl.col("q_value").cast(pl.Float64, strict=False))
         n_sig = stats_df.filter(pl.col("q_value") < 0.05).height
         stats_df = stats_df.sort("q_value", nulls_last=True)
 
@@ -567,7 +568,11 @@ def export_multiqc_tables(
     )
     if df_stats is not None:
         if "q_value" in df_stats.columns:
-            df_stats = df_stats.sort("q_value", nulls_last=True).head(100)
+            df_stats = (
+                df_stats.with_columns(pl.col("q_value").cast(pl.Float64, strict=False))
+                .sort("q_value", nulls_last=True)
+                .head(100)
+            )
         exported.append(
             _write_mqc_tsv(
                 df_stats,

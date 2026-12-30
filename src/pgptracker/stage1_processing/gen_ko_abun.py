@@ -759,6 +759,13 @@ def run_metagenome_pipeline(
     del df_norm
     gc.collect()
 
+    if df_unstrat.height == 0:
+        raise ValueError(
+            f"Zero non-zero KO abundances produced across all samples from "
+            f"'{table_path_to_load}' and '{ko_predicted_path}'. "
+            "Verify that the feature table contains positive abundances."
+        )
+
     with gzip.open(pred_unstrat_path, "wb") as f:
         df_unstrat.write_csv(f, separator="\t")
 

@@ -793,6 +793,7 @@ def _prompt_fetch() -> argparse.Namespace:
         args.api_key = None
 
     args.output = _ask_path("Output directory (press Enter for default)", must_exist=False, optional=True)
+    args.workers = 4
     return args
 
 

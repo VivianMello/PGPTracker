@@ -157,19 +157,35 @@ def generate_unstratified_pgpt(
     
     # 4. Join (KO x Sample) with (KO -> PGPT)
     joined = ko_long.join(df_pathways, on='KO', how='inner')
+    if joined.is_empty():
+        raise ValueError(
+            f"Zero matching KO entries with positive abundance found between "
+            f"'{unstrat_ko_path}' and pathways database at level '{pgpt_level}'. "
+            "Verify that KO IDs use the 'ko:' prefix (e.g., 'ko:K02584') and that "
+            "samples contain positive abundances."
+        )
     
     # 5. Aggregate (PGPT x Sample)
     pgpt_abun = joined.group_by([pgpt_level, 'Sample']).agg(
         pl.col('Abundance').sum().alias('Total_Abundance')
     )
+    if pgpt_abun.is_empty():
+        raise ValueError(
+            f"Zero PGPT rows produced from '{unstrat_ko_path}' at level '{pgpt_level}'."
+        )
     
-    # 6. Pivot (Long -> Wide) for final table
+    # 6. Pivot (Long -> Wide) for final table and preserve all-zero sample columns
     pgpt_wide = pgpt_abun.pivot(
         values='Total_Abundance',
         index=pgpt_level,
         on='Sample',
         aggregate_function='sum'
     ).fill_null(0.0)
+
+    missing_samples = [s for s in sample_cols if s not in pgpt_wide.columns]
+    if missing_samples:
+        pgpt_wide = pgpt_wide.with_columns([pl.lit(0.0).alias(s) for s in missing_samples])
+    pgpt_wide = pgpt_wide.select([pgpt_level] + sample_cols)
     
     # Sort by pgpt_level before saving
     pgpt_wide = pgpt_wide.sort(pgpt_level)

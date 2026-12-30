@@ -236,11 +236,26 @@ def apply_clr(
             if "Sample" in df_wide_N_D.columns:
                 df_wide_N_D = df_wide_N_D.with_columns(pl.col("Sample").cast(pl.String))
             if keep_feature_cols_separate:
-                rename_feats = {
-                    c: c.replace("|", "_")
-                    for c in df_wide_N_D.columns
-                    if c != "Sample" and "|" in c
-                }
+                existing_cols = set(df_wide_N_D.columns)
+                used_names = set(existing_cols)
+                rename_feats: Dict[str, str] = {}
+                for c in df_wide_N_D.columns:
+                    if c != "Sample" and "|" in c:
+                        base_new = c.replace("|", "_")
+                        candidate = base_new
+                        suffix_idx = 1
+                        while candidate in used_names:
+                            candidate = f"{base_new}_dup{suffix_idx}"
+                            suffix_idx += 1
+                        if candidate != base_new:
+                            logger.warning(
+                                "Sanitized header collision '%s' -> '%s' (target '%s' already exists).",
+                                c,
+                                candidate,
+                                base_new,
+                            )
+                        rename_feats[c] = candidate
+                        used_names.add(candidate)
                 if rename_feats:
                     logger.warning(
                         "Replaced literal '|' in %d wide N_D feature header(s) before split export.",

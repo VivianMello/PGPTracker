@@ -68,11 +68,29 @@ def calculate_alpha_diversity(
     Returns:
         A long-format Polars DataFrame with [Sample, Metric, Value].
     """
+    if df_wide_N_D_raw.height == 0:
+        return pl.DataFrame(
+            schema={"Sample": pl.String, "Metric": pl.String, "Value": pl.Float64}
+        )
+
     counts_matrix, sample_ids = _prepare_skbio_counts(
         df_wide_N_D_raw, sample_id_col
     )
+    finite_row_mask = (
+        np.all(np.isfinite(counts_matrix), axis=1)
+        if counts_matrix.size
+        else np.array([], dtype=bool)
+    )
     row_totals = np.sum(counts_matrix, axis=1) if counts_matrix.size else np.array([], dtype=np.float64)
-    zero_mask = row_totals <= 0
+    zero_mask = finite_row_mask & (row_totals <= 0)
+    if np.any(~finite_row_mask):
+        nf_samples = [str(sid) for sid, is_fin in zip(sample_ids, finite_row_mask) if not is_fin]
+        logger.warning(
+            "Detected %d sample(s) with non-finite (NaN/inf) counts in alpha diversity (examples: %s); "
+            "shannon, simpson, and pielou_e will be recorded as None.",
+            len(nf_samples),
+            nf_samples[:5],
+        )
     if np.any(zero_mask):
         zero_samples = [str(sid) for sid, is_zero in zip(sample_ids, zero_mask) if is_zero]
         preview = zero_samples[:5]
@@ -92,9 +110,12 @@ def calculate_alpha_diversity(
             def shannon_log2(counts):
                 freqs = counts / np.sum(counts)
                 non_zero_freqs = freqs[freqs > 0]
-                return -np.sum(non_zero_freqs * np.log2(non_zero_freqs))
+                return float(-np.sum(non_zero_freqs * np.log2(non_zero_freqs)))
             
-            values = [shannon_log2(row) if np.sum(row) > 0 else 0.0 for row in counts_matrix]
+            values = [
+                None if not is_fin else (shannon_log2(row) if np.sum(row) > 0 else 0.0)
+                for row, is_fin in zip(counts_matrix, finite_row_mask)
+            ]
         
         elif metric == 'pielou_e':
             # Pielou's Evenness J = H' / H_max = H_shannon / log2(S)
@@ -110,8 +131,8 @@ def calculate_alpha_diversity(
                 return float(H / H_max)
                 
             values = [
-                None if (is_zero or (val := pielou(row)) is None or not np.isfinite(val)) else float(val)
-                for row, is_zero in zip(counts_matrix, zero_mask)
+                None if (not is_fin or is_zero or (val := pielou(row)) is None or not np.isfinite(val)) else float(val)
+                for row, is_fin, is_zero in zip(counts_matrix, finite_row_mask, zero_mask)
             ]
         
         else:
@@ -122,15 +143,15 @@ def calculate_alpha_diversity(
             ).to_list()
             if metric == 'simpson':
                 values = [
-                    None if (is_zero or v is None or (isinstance(v, float) and np.isnan(v))) else float(v)
-                    for v, is_zero in zip(raw_values, zero_mask)
+                    None if (not is_fin or is_zero or v is None or (isinstance(v, float) and np.isnan(v))) else float(v)
+                    for v, is_fin, is_zero in zip(raw_values, finite_row_mask, zero_mask)
                 ]
             else:
                 values = raw_values
         
         for sample, value in zip(sample_ids, values):
             results_list.append({
-                "Sample": sample,
+                "Sample": str(sample),
                 "Metric": metric,
                 "Value": value
             })
@@ -202,9 +223,10 @@ def permanova_test(
     Returns:
         A dictionary of PERMANOVA results.
     """
-    # Ensure metadata IDs match the distance matrix IDs
+    # Ensure metadata IDs match the distance matrix IDs and contain no duplicates
+    metadata_cast = metadata.with_columns(pl.col(sample_id_col).cast(pl.String))
     dm_ids = set(distance_matrix.ids)
-    md_ids = set(metadata.get_column(sample_id_col).to_list())
+    md_ids = set(metadata_cast.get_column(sample_id_col).to_list())
     
     if not dm_ids.issubset(md_ids):
         missing_ids = dm_ids - md_ids
@@ -212,11 +234,24 @@ def permanova_test(
             f"Metadata is missing SampleIDs that are in the "
             f"distance matrix: {missing_ids}"
         )
+
+    md_matched = metadata_cast.filter(pl.col(sample_id_col).is_in(dm_ids))
+    dup_meta = (
+        md_matched.drop_nulls(subset=[sample_id_col])
+        .group_by(sample_id_col)
+        .len()
+        .filter(pl.col("len") > 1)
+    )
+    if dup_meta.height > 0:
+        examples = dup_meta.sort(sample_id_col).get_column(sample_id_col).head(5).to_list()
+        raise ValueError(
+            f"Duplicate sample IDs detected in metadata column '{sample_id_col}' "
+            f"({dup_meta.height} duplicated ID(s), examples: {examples})."
+        )
     
     # Filter and reorder metadata to match the distance matrix
     metadata_pd = (
-        metadata
-        .filter(pl.col(sample_id_col).is_in(dm_ids))
+        md_matched
         .to_pandas()
         .set_index(sample_id_col)
         # --- BUG FIX START ---

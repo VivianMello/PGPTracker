@@ -332,16 +332,12 @@ def test_generate_unstratified_pgpt_no_matching_kos(mock_load_pathways, tmp_path
     
     output_dir = tmp_path / "output"
     
-    result_path = generate_unstratified_pgpt(
-        unstrat_ko_path=input_path,
-        output_dir=output_dir,
-        pgpt_level="Lv3"
-    )
-    
-    # Output should exist but be empty (only headers)
-    df = pl.read_csv(result_path, separator='\t')
-    assert len(df) == 0
-    assert 'Lv3' in df.columns
+    with pytest.raises(ValueError, match="Zero matching KO entries"):
+        generate_unstratified_pgpt(
+            unstrat_ko_path=input_path,
+            output_dir=output_dir,
+            pgpt_level="Lv3"
+        )
 
 # --- Integration Test (NO mocks) ---
 

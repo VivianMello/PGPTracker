@@ -115,7 +115,7 @@ def _build_tax_table(features: List[str]) -> pl.DataFrame:
         pgpts: List[str] = []
         for f in features:
             if "|" in f:
-                taxon, pgpt = f.split("|", 1)
+                taxon, pgpt = f.rsplit("|", 1)
             else:
                 taxon, pgpt = "Unassigned", f
             taxons.append(taxon)
