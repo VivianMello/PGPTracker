@@ -210,6 +210,11 @@ def _prompt_process() -> argparse.Namespace:
         must_exist=True,
         optional=True,
     )
+    args.classifier_backend = _ask_choice(
+        "Taxonomy classifier backend (--classifier-backend):",
+        choices=["native", "qiime2"],
+        default="native",
+    )
 
     print("\n[2/4] Parameters")
     print("-" * 50)
@@ -457,6 +462,14 @@ def _prompt_classify() -> argparse.Namespace:
         must_exist=True,
         optional=True,
     )
+    args.classifier_backend = _ask_choice(
+        "Taxonomy classifier backend (--classifier-backend):",
+        choices=["native", "qiime2"],
+        default="native",
+    )
+    args.confidence = 0.7
+    args.read_orientation = "auto"
+    args.tmp_dir = None
     return args
 
 

@@ -27,8 +27,8 @@ def export_command(args: argparse.Namespace) -> int:
         inputs = {
             'sequences': Path(args.rep_seqs),
             'table': Path(args.feature_table),
-            'seq_format': 'qza' if args.rep_seqs.endswith('.qza') else 'fasta',
-            'table_format': 'qza' if args.feature_table.endswith('.qza') else 'biom',
+            'seq_format': 'qza' if args.rep_seqs.lower().endswith('.qza') else 'fasta',
+            'table_format': 'qza' if args.feature_table.lower().endswith('.qza') else 'biom',
             'output': output_dir
         }
         export_qza_files(inputs, output_dir)
@@ -251,6 +251,24 @@ def metagenome_command(args: argparse.Namespace) -> int:
         print(f"\n[ERROR] Normalization failed: {e}", file=sys.stderr)
         return 1
 
+def _parse_confidence(raw: str):
+    """Parse --confidence CLI value as 'disable' or float in [0, 1]."""
+    val = str(raw).strip()
+    if val.lower() == "disable":
+        return "disable"
+    try:
+        parsed = float(val)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Expected float in [0, 1] or 'disable', got '{raw}'."
+        ) from exc
+    if not (0.0 <= parsed <= 1.0):
+        raise argparse.ArgumentTypeError(
+            f"--confidence must be in [0, 1] or 'disable', got {parsed}."
+        )
+    return parsed
+
+
 def classify_command(args: argparse.Namespace) -> int:
     from pgptracker.wrappers.qiime.classify import classify_taxonomy
     try:
@@ -258,7 +276,8 @@ def classify_command(args: argparse.Namespace) -> int:
         threads = get_threads(args.threads)
         seq_path = Path(args.rep_seqs)
 
-        seq_format = 'qza' if seq_path.suffix == '.qza' else 'fasta'
+        seq_format = 'qza' if seq_path.suffix.lower() == '.qza' else 'fasta'
+        tmp_dir_arg = getattr(args, "tmp_dir", None)
 
         classify_taxonomy(
             rep_seqs_path=seq_path,
@@ -267,6 +286,10 @@ def classify_command(args: argparse.Namespace) -> int:
             output_dir=output_dir,
             threads=threads,
             classifier_preset=getattr(args, "classifier_preset", "v4"),
+            classifier_backend=getattr(args, "classifier_backend", "native"),
+            confidence=getattr(args, "confidence", 0.7),
+            read_orientation=getattr(args, "read_orientation", "auto"),
+            tmp_dir=Path(tmp_dir_arg) if tmp_dir_arg else None,
         )
         return 0
     except Exception as e:
@@ -698,6 +721,29 @@ def register_classify_command(subparsers):
         default="v4",
         choices=["v4", "full-length", "v3-v4", "v1-v3"],
         help="Greengenes2 2024.09 classifier preset (default: v4)",
+    )
+    p.add_argument(
+        "--classifier-backend",
+        default="native",
+        choices=["native", "qiime2"],
+        help="Taxonomy classification backend: native QIIME2-free (default) or legacy qiime2",
+    )
+    p.add_argument(
+        "--confidence",
+        type=_parse_confidence,
+        default=0.7,
+        help="Confidence threshold in [0, 1] or 'disable' (default: 0.7)",
+    )
+    p.add_argument(
+        "--read-orientation",
+        default="auto",
+        choices=["auto", "same", "reverse-complement", "both"],
+        help="Read orientation handling (default: auto)",
+    )
+    p.add_argument(
+        "--tmp-dir",
+        default=None,
+        help="Disk-backed temporary directory for classifier conversion (overrides TMPDIR)",
     )
     p.set_defaults(func=classify_command)
 

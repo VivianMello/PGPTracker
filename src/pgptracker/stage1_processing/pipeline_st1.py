@@ -67,7 +67,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     print("\nStep 2/9: Exporting files to standard formats...")
     try:
         exported = export_qza_files(inputs, inputs['output'])
-    except (RuntimeError, subprocess.CalledProcessError) as e:
+    except (FileNotFoundError, ValueError, RuntimeError, subprocess.CalledProcessError) as e:
         print(f"\n[EXPORT ERROR] {e}", file=sys.stderr)
         return 1
 
@@ -133,15 +133,20 @@ def run_pipeline(args: argparse.Namespace) -> int:
     # 6. Taxonomy Classification (runs before normalization so organelle filtering applies to both unstratified and stratified outputs)
     keep_organelles = bool(getattr(args, "keep_organelles", False))
     keep_unclassified = bool(getattr(args, "keep_unclassified", False))
-    print("\nStep 5/9: Classifying taxonomy...")
+    classifier_backend = getattr(args, "classifier_backend", "native") or "native"
+    print(f"\nStep 5/9: Classifying taxonomy ({classifier_backend})...")
     try:
+        cls_rep_seqs = exported['sequences'] if classifier_backend == "native" else inputs['sequences']
+        cls_seq_format = 'fasta' if classifier_backend == "native" else inputs['seq_format']
         taxonomy_path = classify_taxonomy(
-            rep_seqs_path=inputs['sequences'],
-            seq_format=inputs['seq_format'],
+            rep_seqs_path=cls_rep_seqs,
+            seq_format=cls_seq_format,
             classifier_qza_path=Path(args.classifier_qza) if args.classifier_qza else None,
             output_dir=inputs['output'],
             threads=threads,
             classifier_preset=getattr(args, "classifier_preset", "v4"),
+            classifier_backend=classifier_backend,
+            tmp_dir=Path(tmp_dir) if tmp_dir else None,
         )
     except (FileNotFoundError, ValueError, RuntimeError, subprocess.CalledProcessError) as e:
         print(f"\n[TAXONOMY ERROR] Classification failed: {e}", file=sys.stderr)

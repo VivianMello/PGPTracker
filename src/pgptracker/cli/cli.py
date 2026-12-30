@@ -146,6 +146,12 @@ def _add_process_arguments(parser: argparse.ArgumentParser) -> None:
         choices=["v4", "full-length", "v3-v4", "v1-v3"],
         help="Greengenes2 2024.09 classifier preset (default: v4)",
     )
+    input_group.add_argument(
+        "--classifier-backend",
+        default="native",
+        choices=["native", "qiime2"],
+        help="Taxonomy classification backend: native QIIME2-free (default) or legacy qiime2",
+    )
 
     params_group = parser.add_argument_group("parameters")
     params_group.add_argument(

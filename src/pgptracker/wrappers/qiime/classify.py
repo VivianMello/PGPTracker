@@ -6,6 +6,7 @@ to assign taxonomy to representative sequences.
 """
 
 import json
+import os
 import subprocess
 import warnings
 from pathlib import Path
@@ -13,7 +14,7 @@ import requests
 import appdirs
 import sys
 import shutil
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Union
 from tqdm import tqdm
 from pgptracker.utils.env_manager import run_command
 from pgptracker.utils.validator import ValidationError
@@ -169,31 +170,96 @@ def _resolve_preset_classifier(preset: str = "v4") -> Path:
 
     print(f"  -> Classifier preset '{preset_key}' not found in cache. Downloading:\n     {classifier_path}")
 
-    with requests.get(url, stream=True) as r:
-        r.raise_for_status()
-        total_size = int(r.headers.get('content-length', 0))
+    part_path = classifier_path.with_name(f".{classifier_path.name}.{os.getpid()}.part")
+    try:
+        with requests.get(url, stream=True) as r:
+            r.raise_for_status()
+            total_size = int(r.headers.get('content-length', 0))
 
-        progress_bar = tqdm(
-            total=total_size,
-            unit='iB',
-            unit_scale=True,
-            desc=f"Downloading Greengenes2 ({preset_key})")
+            progress_bar = tqdm(
+                total=total_size,
+                unit='iB',
+                unit_scale=True,
+                desc=f"Downloading Greengenes2 ({preset_key})")
 
-        with open(classifier_path, 'wb') as f:
-            for chunk in r.iter_content(chunk_size=8192):
-                progress_bar.update(len(chunk))
-                f.write(chunk)
-        progress_bar.close()
+            with open(part_path, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    progress_bar.update(len(chunk))
+                    f.write(chunk)
+            progress_bar.close()
 
-    # Basic integrity check
-    if total_size > 0 and classifier_path.stat().st_size != total_size:
-        classifier_path.unlink(missing_ok=True) # Clean up incomplete file
-        raise IOError(f"Download incomplete. Expected {total_size} bytes, got {classifier_path.stat().st_size}.")
+        # Basic integrity check (capture size before unlinking)
+        actual_size = part_path.stat().st_size
+        if total_size > 0 and actual_size != total_size:
+            part_path.unlink(missing_ok=True)
+            raise IOError(f"Download incomplete. Expected {total_size} bytes, got {actual_size}.")
+        os.replace(part_path, classifier_path)
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
 
     print("  -> Download complete.")
     return classifier_path
 
 # --- Main Function ---
+
+def _classify_taxonomy_qiime2(
+    rep_seqs_path: Path,
+    seq_format: str,
+    classifier_to_use: Path,
+    classify_dir: Path,
+    threads: int,
+    tmp_dir: Optional[Path] = None,
+) -> Path:
+    """Legacy QIIME 2 classify-sklearn fallback (requires qiime2 conda env)."""
+    classified_qza = classify_dir / "taxonomy.qza"
+    export_dir = classify_dir / "exported_taxonomy"
+    final_taxonomy_tsv = classify_dir / "taxonomy.tsv"
+
+    # 3. Import sequences to .qza if needed
+    rep_seqs_qza_to_use = rep_seqs_path
+    if seq_format.lower() != 'qza':
+        imported_qza = classify_dir / "imported_rep_seqs.qza"
+        cmd_import = [
+            "qiime", "tools", "import",
+            "--type", "FeatureData[Sequence]",
+            "--input-path", str(rep_seqs_path),
+            "--output-path", str(imported_qza)]
+        run_command("qiime", cmd_import, check=True, capture_output=True, tmp_dir=tmp_dir)
+        rep_seqs_qza_to_use = imported_qza
+        print(f" -> Successfully imported to {imported_qza}")
+
+    # 4. Run classify-sklearn
+    print(" -> Running QIIME2 classify-sklearn (Bokulich et al., 2018)...")
+    cmd_classify = [
+        "qiime", "feature-classifier", "classify-sklearn",
+        "--i-reads", str(rep_seqs_qza_to_use),
+        "--i-classifier", str(classifier_to_use),
+        "--o-classification", str(classified_qza),
+        "--p-n-jobs", str(threads)
+    ]
+    run_command("qiime", cmd_classify, check=True, capture_output=True, tmp_dir=tmp_dir)
+
+    # 5. Export .qza to .tsv
+    cmd_export = [
+        "qiime", "tools", "export",
+        "--input-path", str(classified_qza),
+        "--output-path", str(export_dir)
+    ]
+    try:
+        run_command("qiime", cmd_export, check=True, capture_output=True, tmp_dir=tmp_dir)
+    except subprocess.CalledProcessError as e:
+        print(f" [ERROR] QIIME2 tools export failed: {e.stderr}", file=sys.stderr)
+        raise RuntimeError("Taxonomy export failed.") from e
+
+    exported_tsv = export_dir / "taxonomy.tsv"
+    if not exported_tsv.exists():
+        raise ValidationError(f"QIIME2 export failed to create {exported_tsv}")
+
+    # 6. Fix the header of the exported taxonomy file
+    _fix_qiime_header(exported_tsv, final_taxonomy_tsv)
+    return final_taxonomy_tsv
+
 
 def classify_taxonomy(
     rep_seqs_path: Path,
@@ -203,26 +269,24 @@ def classify_taxonomy(
     threads: int,
     classifier_preset: str = "v4",
     region_hints: Optional[Sequence[str]] = None,
+    classifier_backend: str = "native",
+    confidence: Union[float, str] = 0.7,
+    read_orientation: str = "auto",
+    tmp_dir: Optional[Path] = None,
 ) -> Path:
     """
-    Runs QIIME2 'classify-sklearn', exports, and fixes the header.
+    Classify representative sequences and write ``taxonomy/taxonomy.tsv``.
 
-    Args:
-        rep_seqs_path: Path to representative sequences (.qza or .fasta).
-        seq_format: The format of the sequences ('qza' or 'fasta').
-        classifier_qza_path: Path to a custom classifier. Overrides ``classifier_preset``.
-        output_dir: The main output directory for this run.
-        threads: Number of threads to use.
-        classifier_preset: Greengenes2 preset ('v4', 'full-length', 'v3-v4', 'v1-v3').
-        region_hints: Optional dataset region/marker metadata hints for mismatch warning.
-
-    Returns:
-        Path: The path to the final, header-fixed 'taxonomy.tsv' file.
-        
-    Raises:
-        ValidationError: If any step fails to produce the expected output.
-        ValueError: If an unverified preset is requested without ``classifier_qza_path``.
+    Defaults to ``classifier_backend="native"`` (pure-Python QIIME2-free
+    memmap MultinomialNB matching ``q2-feature-classifier@2025.10.0``).
+    Pass ``classifier_backend="qiime2"`` to invoke legacy QIIME 2 fallback.
     """
+    if classifier_backend not in ("native", "qiime2"):
+        raise ValueError(
+            f"Unsupported classifier_backend '{classifier_backend}'. "
+            "Expected 'native' or 'qiime2'."
+        )
+
     effective_hints = (
         region_hints
         if region_hints is not None
@@ -235,72 +299,54 @@ def classify_taxonomy(
     )
 
     # 1. Resolve classifier path
-    classifier_to_use = None
-
     if classifier_qza_path:
-        # User provided a custom classifier (Path)
+        classifier_qza_path = Path(classifier_qza_path)
         print(f"  -> Using custom classifier from: {classifier_qza_path}")
         if not classifier_qza_path.exists():
             raise FileNotFoundError(f"Custom classifier not found: {classifier_qza_path}")
         classifier_to_use = classifier_qza_path
     else:
-        # Get preset (download or cache)
         classifier_to_use = _resolve_preset_classifier(classifier_preset)
 
     # 2. Define pathways and ensure output directory exists
-    classify_dir = output_dir / "taxonomy"
+    classify_dir = Path(output_dir) / "taxonomy"
     classify_dir.mkdir(parents=True, exist_ok=True)
-    classified_qza = classify_dir / "taxonomy.qza"
-    export_dir = classify_dir / "exported_taxonomy"
     final_taxonomy_tsv = classify_dir / "taxonomy.tsv"
 
-    # 3. Import sequences to .qza if needed
-    rep_seqs_qza_to_use = rep_seqs_path
-    if seq_format != 'qza':
-        # seq_format is 'fasta', needs to import
-        imported_qza = classify_dir / "imported_rep_seqs.qza"
+    if classifier_backend == "qiime2":
+        return _classify_taxonomy_qiime2(
+            rep_seqs_path=Path(rep_seqs_path),
+            seq_format=seq_format,
+            classifier_to_use=classifier_to_use,
+            classify_dir=classify_dir,
+            threads=threads,
+            tmp_dir=tmp_dir,
+        )
 
-        cmd_import = [
-            "qiime", "tools", "import",
-            "--type", "FeatureData[Sequence]",
-            "--input-path", str(rep_seqs_path),
-            "--output-path", str(imported_qza)]
+    # Native QIIME2-free backend
+    from pgptracker.taxonomy.native_nb import classify_fasta_native
+    from pgptracker.utils.qza_io import extract_qza_member
 
-        run_command("qiime", cmd_import, check=True, capture_output=True)
-        rep_seqs_qza_to_use = imported_qza
-        print(f" -> Successfully imported to {imported_qza}")
+    rep_seqs_path = Path(rep_seqs_path)
+    is_qza = seq_format.lower() == "qza" or rep_seqs_path.suffix.lower() == ".qza"
+    if is_qza:
+        fasta_to_classify = extract_qza_member(
+            qza_path=rep_seqs_path,
+            member_relpath="dna-sequences.fasta",
+            dest_path=classify_dir / "extracted_rep_seqs.fna",
+            expected_type_prefix="FeatureData[Sequence]",
+        )
+    else:
+        fasta_to_classify = rep_seqs_path
 
-    # 4. Run classify-sklearn
-    print(" -> Running QIIME2 classify-sklearn (Bokulich et al., 2018)...")
-
-    cmd_classify = [
-        "qiime", "feature-classifier", "classify-sklearn",
-        "--i-reads", str(rep_seqs_qza_to_use),
-        "--i-classifier", str(classifier_to_use),
-        "--o-classification", str(classified_qza),
-        "--p-n-jobs", str(threads)
-    ]
-
-    run_command("qiime", cmd_classify, check=True, capture_output=True)
-
-    # 5. Export .qza to .tsv
-    cmd_export = [
-        "qiime", "tools", "export",
-        "--input-path", str(classified_qza),
-        "--output-path", str(export_dir)
-    ]
-
-    try:
-        run_command("qiime", cmd_export, check=True, capture_output=True)
-    except subprocess.CalledProcessError as e:
-        print(f" [ERROR] QIIME2 tools export failed: {e.stderr}", file=sys.stderr)
-        raise RuntimeError("Taxonomy export failed.") from e
-
-    exported_tsv = export_dir / "taxonomy.tsv"
-    if not exported_tsv.exists():
-        raise ValidationError(f"QIIME2 export failed to create {exported_tsv}")
-
-    # 6. Fix the header of the exported taxonomy file
-    _fix_qiime_header(exported_tsv, final_taxonomy_tsv)
-
-    return final_taxonomy_tsv
+    print(" -> Running native QIIME2-free MultinomialNB taxonomy classifier...")
+    return classify_fasta_native(
+        fasta_path=fasta_to_classify,
+        classifier_path=classifier_to_use,
+        output_tsv=final_taxonomy_tsv,
+        confidence=confidence,
+        read_orientation=read_orientation,
+        tmp_dir=tmp_dir,
+        header=("#OTU/ASV_ID", "taxonomy", "confidence"),
+        threads=threads,
+    )
