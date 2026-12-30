@@ -9,7 +9,8 @@ import polars as pl
 import logging
 
 # Import internal modules (Assuming installed via package)
-from pgptracker.stage2_analysis.clr_normalize import apply_clr
+from pgptracker.stage2_analysis.clr_normalize import apply_clr, read_wide_numeric_tsv
+from pgptracker.utils.validator import count_leading_comment_rows
 from pgptracker.stage2_analysis.diversity import (
 calculate_alpha_diversity, calculate_beta_diversity, permanova_test)
 from pgptracker.stage2_analysis.ordination import run_pca, run_tsne
@@ -75,14 +76,21 @@ def run_stage2_pipeline(args: argparse.Namespace):
             clr_method=clr_method,
         )
         raw_path = clr_outputs['raw_wide_N_D']
-        df_raw = pl.read_csv(raw_path, separator="\t", schema_overrides={"Sample": pl.String})
+        df_raw = read_wide_numeric_tsv(raw_path, id_col="Sample")
         clr_path = clr_outputs['clr_wide_N_D']
-        df_clr = pl.read_csv(clr_path, separator="\t", schema_overrides={"Sample": pl.String})
+        df_clr = read_wide_numeric_tsv(clr_path, id_col="Sample")
         
         # --- FIX: Robust Metadata Reading ---
         # Force String dtype for sample ID columns so leading-zero numeric IDs survive joins.
         meta_id_col = getattr(args, 'metadata_id_col', '#SampleID')
-        meta_header = pl.read_csv(input_metadata, separator="\t", n_rows=0).columns
+        meta_skip_rows = count_leading_comment_rows(input_metadata)
+        meta_header = pl.read_csv(
+            input_metadata,
+            separator="\t",
+            skip_rows=meta_skip_rows,
+            comment_prefix=None,
+            n_rows=0,
+        ).columns
         meta_overrides = {
             col: pl.String
             for col in (meta_id_col, "Sample", "#SampleID")
@@ -91,8 +99,11 @@ def run_stage2_pipeline(args: argparse.Namespace):
         df_meta = pl.read_csv(
             input_metadata,
             separator="\t",
-            infer_schema_length=10000,
+            skip_rows=meta_skip_rows,
+            comment_prefix=None,
+            infer_schema_length=None,
             null_values=["NA", "nan", "NaN", "null", ""],
+            try_parse_dates=False,
             schema_overrides=meta_overrides or None,
         )
         

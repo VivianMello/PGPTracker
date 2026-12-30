@@ -620,3 +620,55 @@ def test_stage2_min_group_size_2_drops_singletons_upfront(tmp_path, capsys, monk
     assert ml_meta["singleton_classes_detected"] == {}
 
 
+def test_stage2_pipeline_sparse_wide_over_100_rows_and_leading_zeros(tmp_path):
+    """Regression test for BUG-ST2-005: sparse wide N x D table with >100 zero rows + float + leading-zero Sample IDs."""
+    from pgptracker.cli.cli import create_parser
+
+    n_rows = 106
+    sample_ids = [f"{i:03d}" for i in range(1, n_rows + 1)]
+    rng = np.random.default_rng(7)
+
+    tbl_lines = ["Sample\tF_sparse\tF_a\tF_b\tF_c"]
+    meta_lines = ["#SampleID\tTreatment\tpH"]
+    for i, sid in enumerate(sample_ids):
+        sparse_val = "33.76" if i == n_rows - 1 else "0"
+        grp = "G1" if i % 2 == 0 else "G2"
+        fa = 10.0 + (20.0 if grp == "G1" else 1.0) + float(rng.normal(0.0, 0.5))
+        fb = 10.0 + (1.0 if grp == "G1" else 20.0) + float(rng.normal(0.0, 0.5))
+        fc = 5.0 + float(rng.uniform(0.0, 2.0))
+        tbl_lines.append(f"{sid}\t{sparse_val}\t{fa:.3f}\t{fb:.3f}\t{fc:.3f}")
+        meta_lines.append(f"{sid}\t{grp}\t{5.5 + 0.01 * i:.2f}")
+
+    table_path = tmp_path / "sparse_wide_nd.tsv"
+    meta_path = tmp_path / "meta.tsv"
+    out_dir = tmp_path / "out_sparse_st2"
+    table_path.write_text("\n".join(tbl_lines) + "\n", encoding="utf-8")
+    meta_path.write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
+
+    parser = create_parser()
+    args = parser.parse_args([
+        "analysis",
+        "-i", str(table_path),
+        "-m", str(meta_path),
+        "-o", str(out_dir),
+        "--input-format", "wide",
+        "--orientation", "N_D",
+        "--feature-col-name", "Sample",
+        "--group-col", "Treatment",
+        "--metadata-id-col", "#SampleID",
+        "--seed", "42",
+        "--no-plots",
+    ])
+    run_stage2_pipeline(args)
+
+    df_alpha = pl.read_csv(
+        out_dir / "diversity" / "alpha_diversity.tsv",
+        separator="\t",
+        schema_overrides={"Sample": pl.String},
+    )
+    assert df_alpha["Sample"].n_unique() == n_rows
+    assert "001" in df_alpha["Sample"].to_list()
+    assert "106" in df_alpha["Sample"].to_list()
+    assert (out_dir / "stage2_report.html").exists()
+
+

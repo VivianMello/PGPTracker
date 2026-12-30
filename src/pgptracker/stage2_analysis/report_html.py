@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import polars as pl
 
 from pgptracker.utils.profiling_tools.profiler import profile_memory
+from pgptracker.utils.validator import count_leading_comment_rows
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +98,33 @@ _REPORT_CSS = """
 """.strip()
 
 
+_STRING_ID_COLS: Tuple[str, ...] = ("Sample", "#SampleID", "Feature", "FeatureID", "OTU/ASV_ID")
+
+
 def _safe_read_tsv(path: Path, label: str) -> Optional[pl.DataFrame]:
     """Read a TSV file if present, logging a warning and returning None on failure."""
     if not path.exists():
         return None
     try:
-        return pl.read_csv(path, separator="\t")
+        skip_rows = count_leading_comment_rows(path)
+        header_cols = pl.read_csv(
+            path,
+            separator="\t",
+            skip_rows=skip_rows,
+            comment_prefix=None,
+            n_rows=0,
+        ).columns
+        overrides = {c: pl.String for c in _STRING_ID_COLS if c in header_cols}
+        return pl.read_csv(
+            path,
+            separator="\t",
+            skip_rows=skip_rows,
+            comment_prefix=None,
+            infer_schema_length=None,
+            null_values=["NA", "nan", "NaN", "null", ""],
+            try_parse_dates=False,
+            schema_overrides=overrides or None,
+        )
     except Exception as exc:
         logger.warning("Could not read %s (%s): %s", label, path, exc)
         return None
@@ -272,12 +294,32 @@ def generate_stage2_html_report(
     if n_samples is None or n_features is None:
         clr_candidates = sorted(norm_dir.glob("clr_wide_N_D*.tsv")) if norm_dir.exists() else []
         if clr_candidates:
-            df_clr_head = _safe_read_tsv(clr_candidates[0], "CLR table")
-            if df_clr_head is not None:
-                if n_samples is None:
-                    n_samples = df_clr_head.height
-                if n_features is None:
-                    n_features = max(0, len(df_clr_head.columns) - 1)
+            clr_path = clr_candidates[0]
+            try:
+                clr_skip = count_leading_comment_rows(clr_path)
+                clr_cols = pl.read_csv(
+                    clr_path,
+                    separator="\t",
+                    skip_rows=clr_skip,
+                    comment_prefix=None,
+                    n_rows=0,
+                ).columns
+                if clr_cols:
+                    if n_features is None:
+                        n_features = max(0, len(clr_cols) - 1)
+                    if n_samples is None:
+                        df_col0 = pl.read_csv(
+                            clr_path,
+                            separator="\t",
+                            skip_rows=clr_skip,
+                            comment_prefix=None,
+                            columns=[clr_cols[0]],
+                            schema_overrides={clr_cols[0]: pl.String},
+                            try_parse_dates=False,
+                        )
+                        n_samples = df_col0.height
+            except Exception as exc:
+                logger.warning("Could not read %s (%s): %s", "CLR table", clr_path, exc)
 
     alpha_df = _safe_read_tsv(div_dir / "alpha_diversity.tsv", "alpha diversity table")
 

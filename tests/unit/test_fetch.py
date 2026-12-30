@@ -1030,4 +1030,198 @@ def test_ncbi_region_hint_patterns_match_underscore_tokens():
     assert "V4" not in hints_v3v4
 
 
+def test_classify_run_prjna369551_conflict_and_prjna720816_primers():
+    """Regression test for BUG-GEN-009: PRJNA369551 ITS/16S conflict and PRJNA720816 799F/1175R primers."""
+    from pgptracker.fetch.auditor import classify_run
+
+    run_its = {
+        "run_accession": "SRR5459327",
+        "library_strategy": "AMPLICON",
+        "library_source": "METAGENOMIC",
+        "library_selection": "PCR",
+        "scientific_name": "plant metagenome",
+    }
+    sra_its = {
+        "library_name": "6_9_D_TaGH_RZ_ITS2",
+        "experiment_title": "ITS rRNA Amplicon Sequencing of Plant Associated microbiomes",
+        "design_description": "PE 300 16s rRNA libraries created through PCR with dual-indexed v4-v5 specific primers",
+    }
+    cls_its, _ = classify_run(run_its, sra_meta=sra_its)
+    assert cls_its == ASSAY_ITS
+
+    run_799 = {
+        "run_accession": "SRR14308110",
+        "library_strategy": "AMPLICON",
+        "library_source": "METAGENOMIC",
+        "library_selection": "PCR",
+        "scientific_name": "root metagenome",
+    }
+    sra_799 = {
+        "library_name": "combinedstress_root_Cara_5_bacteria",
+        "experiment_title": "High throughput amplicon sequencing of potato associated microbial metagenomes",
+        "design_description": "799f-illumina 5-AACMGGATTAGATACCCKG-3; 1175r-illumina 5-ACGTCATCCCCACCTTCC-3",
+    }
+    cls_799, hints_799 = classify_run(run_799, sra_meta=sra_799)
+    assert cls_799 == ASSAY_16S
+    assert "16S" in hints_799
+
+
+def test_auditor_tsvs_use_unix_lf_line_endings(tmp_path):
+    """Regression test for BUG-GEN-011: auditor TSV outputs contain zero CRLF bytes."""
+    runs = [{
+        "run_accession": "SRR000001",
+        "sample_accession": "SAMN000001",
+        "experiment_accession": "SRX000001",
+        "library_strategy": "AMPLICON",
+        "library_source": "METAGENOMIC",
+        "library_selection": "PCR",
+        "library_layout": "PAIRED",
+        "scientific_name": "soil metagenome",
+        "fastq_count": 2,
+        "total_fastq_bytes": 1024,
+        "fastq_files": [
+            {"url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR000/SRR000001/SRR000001_1.fastq.gz", "md5": "abc", "bytes": 512},
+            {"url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR000/SRR000001/SRR000001_2.fastq.gz", "md5": "def", "bytes": 512},
+        ],
+        "needs_sra_tools_fallback": False,
+        "has_anomalous_fastq_count": False,
+    }]
+    audit_bioproject("PRJNA000001", runs, {"bioproject": {"title": "Test"}, "biosamples": {}}, tmp_path)
+    for name in ("fetch_plan.tsv", "metadata_raw.tsv", "metadata_clean.tsv"):
+        raw = (tmp_path / name).read_bytes()
+        assert b"\r\n" not in raw, f"CRLF found in {name}"
+        assert b"\n" in raw
+
+
+def test_run_fetch_sticky_http_fallback_and_parallel_order(tmp_path):
+    """Regression test for BUG-GEN-010: sticky ENA HTTP fallback and deterministic parallel worker order."""
+    import requests as req_lib
+
+    payload1 = b"file-one-data"
+    payload2 = b"file-two-data"
+    md5_1 = hashlib.md5(payload1).hexdigest()
+    md5_2 = hashlib.md5(payload2).hexdigest()
+
+    fake_ena = [
+        {
+            "run_accession": "SRR100001",
+            "sample_accession": "SAMN100001",
+            "experiment_accession": "SRX100001",
+            "library_strategy": "AMPLICON",
+            "library_source": "METAGENOMIC",
+            "library_selection": "PCR",
+            "library_layout": "PAIRED",
+            "scientific_name": "soil metagenome",
+            "fastq_count": 2,
+            "total_fastq_bytes": len(payload1) + len(payload2),
+            "fastq_files": [
+                {
+                    "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR100/SRR100001/SRR100001_1.fastq.gz",
+                    "filename": "SRR100001_1.fastq.gz",
+                    "md5": md5_1,
+                    "bytes": len(payload1),
+                    "role": "R1",
+                },
+                {
+                    "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR100/SRR100001/SRR100001_2.fastq.gz",
+                    "filename": "SRR100001_2.fastq.gz",
+                    "md5": md5_2,
+                    "bytes": len(payload2),
+                    "role": "R2",
+                },
+            ],
+            "r1": {"filename": "SRR100001_1.fastq.gz"},
+            "r2": {"filename": "SRR100001_2.fastq.gz"},
+            "needs_sra_tools_fallback": False,
+            "has_anomalous_fastq_count": False,
+        }
+    ]
+    fake_ncbi = {
+        "bioproject": {"title": "16S test"},
+        "project_region_hints": ["16S"],
+        "sra_runs": {},
+        "biosamples": {},
+    }
+
+    requested_urls: List[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self.status_code = 200
+            self.headers = {"content-length": str(len(body))}
+            self._body = body
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=65536):
+            yield self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_session = MagicMock()
+
+    def _fake_get(url, stream=True, headers=None, timeout=60.0):
+        requested_urls.append(url)
+        if url.startswith("https://"):
+            raise req_lib.exceptions.ConnectionError("port 443 refused")
+        if url.endswith("_1.fastq.gz"):
+            return _FakeResp(payload1)
+        return _FakeResp(payload2)
+
+    fake_session.get.side_effect = _fake_get
+
+    with patch("pgptracker.fetch.fetch_ena_runs", return_value=fake_ena), \
+         patch("pgptracker.fetch.NCBIClient") as mock_ncbi:
+        mock_ncbi.return_value.fetch_project_metadata.return_value = fake_ncbi
+        res = run_fetch(
+            bioproject="PRJNA100001",
+            output_dir=tmp_path / "sticky",
+            download=True,
+            session=fake_session,
+            workers=1,
+        )
+
+    assert len(res["downloaded_files"]) == 2
+    assert [r["protocol"] for r in res["downloaded_files"]] == ["http", "http"]
+    # File 1 tries HTTPS then falls back to HTTP; file 2 goes straight to HTTP (only 3 total requests)
+    assert requested_urls == [
+        "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR100/SRR100001/SRR100001_1.fastq.gz",
+        "http://ftp.sra.ebi.ac.uk/vol1/fastq/SRR100/SRR100001/SRR100001_1.fastq.gz",
+        "http://ftp.sra.ebi.ac.uk/vol1/fastq/SRR100/SRR100001/SRR100001_2.fastq.gz",
+    ]
+
+    # Parallel workers=4 preserves deterministic (run_idx, fq_idx) order
+    class _ParallelSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, stream=True, headers=None, timeout=60.0):
+            return _FakeResp(payload1 if url.endswith("_1.fastq.gz") else payload2)
+
+    with patch("pgptracker.fetch.fetch_ena_runs", return_value=fake_ena), \
+         patch("pgptracker.fetch.NCBIClient") as mock_ncbi, \
+         patch("pgptracker.fetch.requests.Session", side_effect=lambda: _ParallelSession()):
+        mock_ncbi.return_value.fetch_project_metadata.return_value = fake_ncbi
+        res_par = run_fetch(
+            bioproject="PRJNA100001",
+            output_dir=tmp_path / "parallel",
+            download=True,
+            session=None,
+            workers=4,
+        )
+
+    assert [Path(r["path"]).name for r in res_par["downloaded_files"]] == [
+        "SRR100001_1.fastq.gz",
+        "SRR100001_2.fastq.gz",
+    ]
+
+
 

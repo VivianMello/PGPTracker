@@ -541,22 +541,60 @@ def run_metagenome_pipeline(
 
     print("     -> Loading tables with Polars (Lazy)...")
     table_skip_rows = _count_leading_comment_rows(table_path_to_load)
+    table_opener = gzip.open if table_path_to_load.suffix.lower() == ".gz" else open
+    with table_opener(table_path_to_load, "rt", encoding="utf-8", errors="replace") as fh:
+        for _ in range(table_skip_rows):
+            fh.readline()
+        table_header_line = fh.readline().rstrip("\r\n")
+    table_col_names = table_header_line.split("\t") if table_header_line else []
+    table_id_col = next((c for c in ASV_ID_CANDIDATES if c in table_col_names), None)
+    table_overrides = (
+        {
+            c: (pl.String if c == table_id_col else pl.Float64)
+            for c in table_col_names
+        }
+        if table_id_col is not None
+        else None
+    )
     lf_table = pl.scan_csv(
         table_path_to_load,
         separator="\t",
         skip_rows=table_skip_rows,
         comment_prefix=None,
-        null_values=["NA"],
+        infer_schema_length=None,
+        null_values=["NA", "nan", "NaN"],
         try_parse_dates=False,
+        schema_overrides=table_overrides,
     )
     marker_skip_rows = _count_leading_comment_rows(marker_path)
+    marker_opener = gzip.open if marker_path.suffix.lower() == ".gz" else open
+    with marker_opener(marker_path, "rt", encoding="utf-8", errors="replace") as fh:
+        for _ in range(marker_skip_rows):
+            fh.readline()
+        marker_header_line = fh.readline().rstrip("\r\n")
+    marker_col_names = marker_header_line.split("\t") if marker_header_line else []
+    marker_id_col = next((c for c in ASV_ID_CANDIDATES if c in marker_col_names), None)
+    marker_overrides = (
+        {
+            c: (
+                pl.String
+                if c == marker_id_col or c == "closest_reference_genome"
+                else pl.Float64
+            )
+            for c in marker_col_names
+        }
+        if marker_id_col is not None
+        else None
+    )
     lf_marker = pl.scan_csv(
         marker_path,
         separator="\t",
         skip_rows=marker_skip_rows,
         comment_prefix=None,
-        null_values=["NA"],
+        infer_schema_length=None,
+        null_values=["NA", "nan", "NaN"],
         try_parse_dates=False,
+        schema_overrides=marker_overrides,
     )
     func_skip_rows = _count_leading_comment_rows(ko_predicted_path)
     func_opener = gzip.open if ko_predicted_path.suffix.lower() == ".gz" else open

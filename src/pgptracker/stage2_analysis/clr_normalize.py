@@ -10,17 +10,67 @@ import logging
 import shutil
 import gc
 from pgptracker.utils.profiling_tools.profiler import profile_memory
+from pgptracker.utils.validator import count_leading_comment_rows
 
 logger = logging.getLogger(__name__)
 
 VALID_CLR_METHODS = ("multiplicative", "rclr")
+_DEFAULT_NULL_VALUES = ["NA", "nan", "NaN", "null", ""]
 
 
-def _read_csv_with_string_cols(path: Path, string_cols: List[str]) -> pl.DataFrame:
-    """Read a TSV while forcing ``pl.String`` dtype on matching ID columns."""
-    header_cols = pl.read_csv(path, separator="\t", n_rows=0).columns
-    overrides = {c: pl.String for c in string_cols if c in header_cols}
-    return pl.read_csv(path, separator="\t", schema_overrides=overrides or None)
+def _read_csv_with_string_cols(
+    path: Path,
+    string_cols: List[str],
+    float_cols: Optional[List[str]] = None,
+) -> pl.DataFrame:
+    """Read a TSV while forcing ``pl.String`` dtype on matching ID columns (and optional ``pl.Float64`` cols)."""
+    skip_rows = count_leading_comment_rows(path)
+    header_cols = pl.read_csv(
+        path,
+        separator="\t",
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        n_rows=0,
+    ).columns
+    overrides: Dict[str, pl.DataType] = {c: pl.String for c in string_cols if c in header_cols}
+    if float_cols:
+        for c in float_cols:
+            if c in header_cols and c not in overrides:
+                overrides[c] = pl.Float64
+    return pl.read_csv(
+        path,
+        separator="\t",
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        infer_schema_length=None,
+        null_values=_DEFAULT_NULL_VALUES,
+        try_parse_dates=False,
+        schema_overrides=overrides or None,
+    )
+
+
+def read_wide_numeric_tsv(path: Path, id_col: str = "Sample") -> pl.DataFrame:
+    """Read a wide numeric TSV with ``id_col`` as ``pl.String`` and all other columns as ``pl.Float64``."""
+    skip_rows = count_leading_comment_rows(path)
+    header_cols = pl.read_csv(
+        path,
+        separator="\t",
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        n_rows=0,
+    ).columns
+    overrides: Dict[str, pl.DataType] = {
+        c: (pl.String if c == id_col else pl.Float64) for c in header_cols
+    }
+    return pl.read_csv(
+        path,
+        separator="\t",
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        null_values=_DEFAULT_NULL_VALUES,
+        try_parse_dates=False,
+        schema_overrides=overrides or None,
+    )
 
 
 def _validate_clr_method(clr_method: str) -> str:
@@ -108,7 +158,21 @@ def apply_clr(
         shutil.copyfile(input_path, raw_long_path)
         output_paths['raw_long'] = raw_long_path
         
-        df_long = _read_csv_with_string_cols(input_path, [long_sample_col, "Sample"])
+        skip_rows_long = count_leading_comment_rows(input_path)
+        long_header = pl.read_csv(
+            input_path,
+            separator="\t",
+            skip_rows=skip_rows_long,
+            comment_prefix=None,
+            n_rows=0,
+        ).columns
+        long_str_cols = [c for c in long_header if c != long_value_col]
+        long_float_cols = [long_value_col] if long_value_col in long_header else None
+        df_long = _read_csv_with_string_cols(
+            input_path,
+            long_str_cols,
+            float_cols=long_float_cols,
+        )
         
         # Combine feature columns (e.g., Family, Lv3) into 'FeatureID'
         df_long_combined = _combine_feature_columns(

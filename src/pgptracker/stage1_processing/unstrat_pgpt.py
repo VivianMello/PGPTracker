@@ -116,12 +116,28 @@ def generate_unstratified_pgpt(
 
     # 1. Load KOs (KO x Sample) without swallowing '#OTU ID' headers
     skip_rows = count_leading_comment_rows(unstrat_ko_path)
+    ko_header = pl.read_csv(
+        unstrat_ko_path,
+        separator='\t',
+        has_header=True,
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        n_rows=0,
+    ).columns
+    ko_overrides = (
+        {ko_header[0]: pl.String, **{c: pl.Float64 for c in ko_header[1:]}}
+        if ko_header
+        else None
+    )
     df_ko = pl.read_csv(
         unstrat_ko_path,
         separator='\t',
         has_header=True,
         skip_rows=skip_rows,
         comment_prefix=None,
+        null_values=["NA", "nan", "NaN"],
+        try_parse_dates=False,
+        schema_overrides=ko_overrides,
     )
     # Rename ID column (usually 'function' or '#OTU ID')
     df_ko = df_ko.rename({df_ko.columns[0]: 'KO'})

@@ -478,3 +478,68 @@ def test_rclr_dense_and_sparse_preserve_zeros_and_center_positive_entries(tmp_pa
 
     with pytest.raises(ValueError, match="Invalid 'clr_method'"):
         _clr_wide_N_D(df_nd, clr_method="invalid_method")
+
+
+def test_apply_clr_sparse_wide_over_100_rows_and_leading_zero_ids(tmp_path):
+    """Regression test for BUG-ST2-005/006: >100 leading integer zeros before float + leading-zero IDs."""
+    from pgptracker.stage2_analysis.clr_normalize import read_wide_numeric_tsv
+
+    n_rows = 106
+    sample_ids = [f"{i:03d}" for i in range(1, n_rows + 1)]
+    lines = ["Sample\tF_sparse\tF_dense"]
+    for i, sid in enumerate(sample_ids):
+        sparse_val = "33.76" if i == n_rows - 1 else "0"
+        lines.append(f"{sid}\t{sparse_val}\t{i + 1}")
+    wide_nd = tmp_path / "sparse_nd.tsv"
+    wide_nd.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    paths = apply_clr(
+        input_path=wide_nd,
+        input_format="wide",
+        output_dir=tmp_path / "out_sparse_nd",
+        base_name="sparse_nd",
+        wide_orientation="N_D",
+        wide_id_col="Sample",
+    )
+    df_raw = read_wide_numeric_tsv(paths["raw_wide_N_D"], id_col="Sample")
+    df_clr = read_wide_numeric_tsv(paths["clr_wide_N_D"], id_col="Sample")
+    assert df_raw.height == n_rows
+    assert df_raw["Sample"][0] == "001"
+    assert df_raw["Sample"][-1] == "106"
+    assert df_raw["F_sparse"].dtype == pl.Float64
+    assert df_raw["F_sparse"][-1] == pytest.approx(33.76)
+    assert df_clr["Sample"][0] == "001"
+    assert df_clr["F_sparse"].dtype == pl.Float64
+
+    # Wide D_N with 105 zero rows before float and leading-zero feature IDs
+    dn_lines = ["Lv3\tS1\tS2"]
+    for i in range(1, n_rows + 1):
+        val = "19.9" if i == n_rows else "0"
+        dn_lines.append(f"{i:04d}\t{val}\t1")
+    wide_dn = tmp_path / "sparse_dn.tsv"
+    wide_dn.write_text("\n".join(dn_lines) + "\n", encoding="utf-8")
+    paths_dn = apply_clr(
+        input_path=wide_dn,
+        input_format="wide",
+        output_dir=tmp_path / "out_sparse_dn",
+        base_name="sparse_dn",
+        wide_orientation="D_N",
+        wide_id_col="Lv3",
+    )
+    df_dn_raw = read_wide_numeric_tsv(paths_dn["raw_wide_N_D"], id_col="Sample")
+    assert "0001" in df_dn_raw.columns
+    assert "0106" in df_dn_raw.columns
+    assert df_dn_raw["0106"][0] == pytest.approx(19.9)
+
+    # Wide D_N with accidental non-numeric metadata column must still raise ValueError
+    bad_dn = tmp_path / "bad_dn.tsv"
+    bad_dn.write_text("Lv3\tS1\tNote\nF1\t10\tabc\nF2\t20\tdef\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-numeric metadata columns"):
+        apply_clr(
+            input_path=bad_dn,
+            input_format="wide",
+            output_dir=tmp_path / "out_bad_dn",
+            base_name="bad_dn",
+            wide_orientation="D_N",
+            wide_id_col="Lv3",
+        )

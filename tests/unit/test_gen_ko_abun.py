@@ -455,3 +455,41 @@ def test_run_metagenome_pipeline_parses_literal_na_in_marker_file(tmp_path):
     assert df_norm["normalized"].to_list() == ["ASV1"]
     assert df_norm["S1"].item() == pytest.approx(5.0)
 
+
+def test_run_metagenome_pipeline_sparse_table_and_leading_zero_asv_ids(tmp_path):
+    """Regression test for BUG-ST1-011: >100 leading zeros before float + leading-zero ASV IDs."""
+    table_path = tmp_path / "sparse_table.tsv"
+    marker_path = tmp_path / "sparse_marker.tsv.gz"
+    ko_path = tmp_path / "sparse_ko.tsv.gz"
+    out_dir = tmp_path / "out_sparse_ko"
+
+    n_rows = 106
+    t_lines = ["ASV_ID\tS_sparse\tS_dense"]
+    m_lines = ["sequence\tmetadata_NSTI\t16S_rRNA_Count"]
+    k_lines = ["sequence\tko:K00001"]
+    for i in range(1, n_rows + 1):
+        asv_id = f"{i:04d}"
+        s_val = "12.5" if i == n_rows else "0"
+        t_lines.append(f"{asv_id}\t{s_val}\t2")
+        m_lines.append(f"{asv_id}\t{'0.25' if i == n_rows else '0'}\t2")
+        k_lines.append(f"{asv_id}\t{'3.5' if i == n_rows else '0'}")
+
+    table_path.write_text("\n".join(t_lines) + "\n", encoding="utf-8")
+    with gzip.open(marker_path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(m_lines) + "\n")
+    with gzip.open(ko_path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(k_lines) + "\n")
+
+    res = run_metagenome_pipeline(
+        table_path=table_path,
+        marker_path=marker_path,
+        ko_predicted_path=ko_path,
+        output_dir=out_dir,
+        max_nsti=1.7,
+    )
+    df_norm = pl.read_csv(res["seqtab_norm"], separator="\t", schema_overrides={"normalized": pl.String})
+    assert df_norm.height == n_rows
+    assert df_norm["normalized"][0] == "0001"
+    assert df_norm["normalized"][-1] == "0106"
+    assert df_norm.filter(pl.col("normalized") == "0106")["S_sparse"].item() == pytest.approx(6.25)
+

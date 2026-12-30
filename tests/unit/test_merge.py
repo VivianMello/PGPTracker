@@ -289,3 +289,28 @@ def test_merge_taxonomy_preserves_hash_comment_handling_on_seqtab(tmp_path):
     assert merged["S1"].item() == pytest.approx(42.0)
     assert merged["Family"].item() == "Bacillaceae"
 
+
+def test_merge_taxonomy_sparse_over_100_rows_and_leading_zero_ids(tmp_path):
+    """Regression test for BUG-ST1-014: >100 zero rows before float, leading-zero IDs, and '#' comment in taxonomy."""
+    n_rows = 106
+    seqtab_norm_gz = tmp_path / "seqtab_sparse.tsv.gz"
+    taxonomy_tsv = tmp_path / "taxonomy_comment.tsv"
+    out_dir = tmp_path / "out_sparse_merge"
+
+    with gzip.open(seqtab_norm_gz, "wt", encoding="utf-8") as f:
+        f.write("normalized\tS_sparse\n")
+        for i in range(1, n_rows + 1):
+            val = "12.5" if i == n_rows else "0"
+            f.write(f"{i:04d}\t{val}\n")
+
+    tax_lines = ["# QIIME2 taxonomy header comment", "Feature ID\tTaxon\tConfidence"]
+    for i in range(1, n_rows + 1):
+        tax_lines.append(f"{i:04d}\td__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;g__Bacillus;s__\t0.99")
+    taxonomy_tsv.write_text("\n".join(tax_lines) + "\n", encoding="utf-8")
+
+    result_path = merge_taxonomy_to_table(seqtab_norm_gz, taxonomy_tsv, out_dir)
+    merged = pl.read_csv(result_path, separator="\t", schema_overrides={"OTU/ASV_ID": pl.String})
+    assert merged.height == n_rows
+    assert merged["OTU/ASV_ID"][0] == "0001"
+    assert merged.filter(pl.col("OTU/ASV_ID") == "0106")["S_sparse"].item() == pytest.approx(12.5)
+

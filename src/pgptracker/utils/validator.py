@@ -107,8 +107,9 @@ def _read_tabular_file(
         separator=sep,
         skip_rows=skip_rows,
         comment_prefix=None,
-        infer_schema_length=10000,
+        infer_schema_length=None,
         null_values=["NA", "nan", "NaN", "null", ""],
+        try_parse_dates=False,
         schema_overrides=schema_overrides,
     )
 
@@ -679,7 +680,7 @@ def validate_dataset(
         if _check_file_exists_nonempty(n_path, "Marker NSTI", report):
             _check_md5_if_expected(n_path, md5_map, report)
             try:
-                df_nsti = _read_tabular_file(n_path)
+                df_nsti = _read_tabular_file(n_path, string_cols=ASV_ID_CANDIDATES)
                 nsti_col = next(
                     (c for c in df_nsti.columns if "nsti" in c.lower()), None
                 )

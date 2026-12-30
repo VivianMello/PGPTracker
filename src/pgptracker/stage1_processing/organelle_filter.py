@@ -53,12 +53,26 @@ def load_organelle_map(taxonomy_tsv: Path) -> Dict[str, str]:
         raise FileNotFoundError(f"Taxonomy file not found: {taxonomy_tsv}")
 
     skip_rows = count_leading_comment_rows(taxonomy_tsv)
+    header_cols = pl.read_csv(
+        taxonomy_tsv,
+        separator="\t",
+        has_header=True,
+        skip_rows=skip_rows,
+        comment_prefix=None,
+        n_rows=0,
+    ).columns
+    str_candidates = set(ASV_ID_CANDIDATES) | {"Taxon", "taxonomy"}
+    overrides = {c: pl.String for c in header_cols if c in str_candidates}
     lf = pl.scan_csv(
         taxonomy_tsv,
         separator="\t",
         has_header=True,
         skip_rows=skip_rows,
         comment_prefix=None,
+        infer_schema_length=None,
+        null_values=["NA", "nan", "NaN", ""],
+        try_parse_dates=False,
+        schema_overrides=overrides or None,
     )
     cols = lf.collect_schema().names()
     id_col = next((c for c in ASV_ID_CANDIDATES if c in cols), None)

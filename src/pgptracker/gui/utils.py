@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Optional, Tuple, List
 
 
+_ID_STRING_COLS = ("Sample", "#SampleID", "OTU/ASV_ID", "#OTU ID", "Feature", "FeatureID", "Lv3")
+_GUI_NULL_VALUES = ["NA", "nan", "NaN", "null", ""]
+
+
 @st.cache_data
 def load_tsv_file(file_path: Path) -> pl.DataFrame:
     """
@@ -20,11 +24,19 @@ def load_tsv_file(file_path: Path) -> pl.DataFrame:
     Returns:
         Polars DataFrame
     """
+    header_cols = pl.read_csv(
+        file_path,
+        separator="\t",
+        n_rows=0,
+    ).columns
+    overrides = {c: pl.String for c in _ID_STRING_COLS if c in header_cols}
     return pl.read_csv(
         file_path,
         separator="\t",
         infer_schema_length=None,  # Scan entire file for correct types
-        null_values=["NA", "nan", "null", ""]
+        null_values=_GUI_NULL_VALUES,
+        try_parse_dates=False,
+        schema_overrides=overrides or None,
     )
 
 
@@ -44,11 +56,21 @@ def load_uploaded_file(uploaded_file) -> pl.DataFrame:
     filename = uploaded_file.name.lower()
     separator = "," if filename.endswith(".csv") else "\t"
 
+    header_cols = pl.read_csv(
+        uploaded_file,
+        separator=separator,
+        n_rows=0,
+    ).columns
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
+    overrides = {c: pl.String for c in _ID_STRING_COLS if c in header_cols}
     return pl.read_csv(
         uploaded_file,
         separator=separator,
         infer_schema_length=None,
-        null_values=["NA", "nan", "null", ""]
+        null_values=_GUI_NULL_VALUES,
+        try_parse_dates=False,
+        schema_overrides=overrides or None,
     )
 
 

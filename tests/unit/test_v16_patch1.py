@@ -625,3 +625,24 @@ def test_cli_setup_and_flag_choices():
         assert rc2 == 0
         ymls2 = [Path(c.args[0][-1]).name for c in mock_run.call_args_list]
         assert ymls2 == ["qiime2-amplicon-2025.10.yml", "pgptracker-phylo.yml", "picrust2.yml"]
+
+
+def test_load_organelle_map_preserves_leading_zero_asv_ids(tmp_path):
+    """Regression test for BUG-ST1-015: leading-zero ASV IDs survive organelle_filter scan."""
+    from pgptracker.stage1_processing.organelle_filter import load_organelle_map
+
+    tax_path = tmp_path / "tax_leading_zero.tsv"
+    lines = ["Feature ID\tTaxon\tConfidence"]
+    for i in range(1, 106):
+        taxon = "d__Bacteria;p__Bacillota"
+        if i == 1:
+            taxon = "d__Bacteria;o__Chloroplast"
+        elif i == 105:
+            taxon = "d__Bacteria;f__Mitochondria"
+        lines.append(f"{i:04d}\t{taxon}\t0.99")
+    tax_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    omap = load_organelle_map(tax_path)
+    assert omap["0001"] == "Chloroplast"
+    assert omap["0105"] == "Mitochondria"
+    assert "1" not in omap

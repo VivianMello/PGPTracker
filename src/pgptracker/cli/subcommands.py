@@ -440,6 +440,7 @@ def fetch_command(args: argparse.Namespace) -> int:
             api_key=getattr(args, "api_key", None),
             skip_md5=bool(getattr(args, "skip_md5", False)),
             no_cache=bool(getattr(args, "no_cache", False)),
+            workers=int(getattr(args, "workers", 4)),
         )
 
         if getattr(args, "local_dir", None):
@@ -907,6 +908,7 @@ def register_fetch_command(subparsers):
     p.add_argument("--api-key", default=None, help="Optional NCBI API key (or set NCBI_API_KEY env var; never logged)")
     p.add_argument("--skip-md5", action="store_true", default=False, help="Skip MD5 verification during download")
     p.add_argument("--no-cache", action="store_true", default=False, help="Bypass local JSON cache under <output>/.fetch_cache/")
+    p.add_argument("--workers", type=int, default=4, help="Number of parallel download workers (default: 4)")
     p.set_defaults(func=fetch_command)
 
 

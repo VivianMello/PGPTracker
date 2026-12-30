@@ -139,12 +139,35 @@ def merge_taxonomy_to_table(
 
     # Step 1: Scan the normalized feature table (from PICRUSt2)
     seqtab_skip_rows = count_leading_comment_rows(seqtab_norm_gz)
+    seqtab_header = pl.read_csv(
+        seqtab_norm_gz,
+        separator='\t',
+        skip_rows=seqtab_skip_rows,
+        comment_prefix=None,
+        n_rows=0,
+    ).columns
+    seqtab_id_col = (
+        "normalized"
+        if "normalized" in seqtab_header
+        else next((c for c in ASV_ID_CANDIDATES if c in seqtab_header), None)
+    )
+    seqtab_overrides = (
+        {
+            c: (pl.String if c == seqtab_id_col else pl.Float64)
+            for c in seqtab_header
+        }
+        if seqtab_id_col is not None
+        else None
+    )
     df_norm = (
         pl.scan_csv(
             seqtab_norm_gz,
             separator='\t',
             skip_rows=seqtab_skip_rows,
             comment_prefix=None,
+            null_values=["NA", "nan", "NaN"],
+            try_parse_dates=False,
+            schema_overrides=seqtab_overrides,
         )
         .rename({"normalized": "OTU/ASV_ID"})
         .with_columns(pl.col("OTU/ASV_ID").cast(pl.String))
@@ -152,11 +175,35 @@ def merge_taxonomy_to_table(
     
     # Step 2: Scan the taxonomy table (from QIIME2)
     # FIX: Removed comment_prefix="#". The header starts with #, so we must read it as a header, not a comment.
+    tax_skip_rows = count_leading_comment_rows(taxonomy_tsv)
+    tax_header = pl.read_csv(
+        taxonomy_tsv,
+        separator='\t',
+        has_header=True,
+        skip_rows=tax_skip_rows,
+        comment_prefix=None,
+        n_rows=0,
+    ).columns
+    tax_id_override = next((c for c in ASV_ID_CANDIDATES if c in tax_header), None)
+    tax_overrides = {}
+    if tax_id_override is not None:
+        tax_overrides[tax_id_override] = pl.String
+    for c in ("Taxon", "taxonomy"):
+        if c in tax_header:
+            tax_overrides[c] = pl.String
+    for c in ("Confidence", "confidence"):
+        if c in tax_header:
+            tax_overrides[c] = pl.Float64
     df_tax = pl.scan_csv(
         taxonomy_tsv,
         separator='\t',
         has_header=True,
-        skip_rows=0
+        skip_rows=tax_skip_rows,
+        comment_prefix=None,
+        infer_schema_length=None,
+        null_values=["NA", "nan", "NaN", ""],
+        try_parse_dates=False,
+        schema_overrides=tax_overrides or None,
     )
     tax_cols = df_tax.collect_schema().names()
     tax_id_col = next((c for c in ASV_ID_CANDIDATES if c in tax_cols), None)

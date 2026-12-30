@@ -8,8 +8,10 @@ nf-core samplesheet generation, and local FASTQ directory scanning (``--local-di
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -41,10 +43,13 @@ def run_fetch(
     skip_md5: bool = False,
     no_cache: bool = False,
     session: Optional[requests.Session] = None,
+    workers: int = 4,
 ) -> Dict[str, Any]:
     """
     Orchestrate ``pgptracker fetch`` for either a public BioProject or a local FASTQ directory.
     """
+    if workers < 1:
+        raise ValueError(f"--workers must be >= 1, got {workers}.")
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -91,20 +96,48 @@ def run_fetch(
     downloaded_records: List[Dict[str, Any]] = []
 
     if download:
-        for run in selected_runs:
+        tasks: List[Tuple[int, int, Dict[str, Any], Dict[str, Any]]] = []
+        for run_idx, run in enumerate(selected_runs):
             if run.get("needs_sra_tools_fallback"):
                 continue
-            for fq in run.get("fastq_files") or []:
-                dest = fastq_dir / fq["filename"]
-                rec = download_fastq_file(
-                    url=fq["url"],
-                    dest_path=dest,
-                    expected_md5=fq.get("md5", ""),
-                    skip_md5=skip_md5,
-                    session=session,
-                )
-                rec["run_accession"] = run["run_accession"]
-                downloaded_records.append(rec)
+            for fq_idx, fq in enumerate(run.get("fastq_files") or []):
+                tasks.append((run_idx, fq_idx, run, fq))
+
+        ena_http_fallback = threading.Event()
+
+        def _download_one(
+            item: Tuple[int, int, Dict[str, Any], Dict[str, Any]],
+            worker_session: Optional[requests.Session],
+        ) -> Tuple[int, int, Dict[str, Any]]:
+            run_idx, fq_idx, run, fq = item
+            dest = fastq_dir / fq["filename"]
+            rec = download_fastq_file(
+                url=fq["url"],
+                dest_path=dest,
+                expected_md5=fq.get("md5", ""),
+                skip_md5=skip_md5,
+                session=worker_session,
+                prefer_http_fallback=ena_http_fallback.is_set(),
+            )
+            if rec.get("fallback_used"):
+                ena_http_fallback.set()
+            rec["run_accession"] = run["run_accession"]
+            return run_idx, fq_idx, rec
+
+        ordered_results: List[Tuple[int, int, Dict[str, Any]]] = []
+        if workers > 1 and session is None and len(tasks) > 1:
+            def _worker(item: Tuple[int, int, Dict[str, Any], Dict[str, Any]]) -> Tuple[int, int, Dict[str, Any]]:
+                with requests.Session() as w_session:
+                    return _download_one(item, w_session)
+
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                ordered_results = list(executor.map(_worker, tasks))
+        else:
+            for item in tasks:
+                ordered_results.append(_download_one(item, session))
+
+        ordered_results.sort(key=lambda t: (t[0], t[1]))
+        downloaded_records = [rec for _, _, rec in ordered_results]
 
     sheets = write_manifests_and_samplesheets(selected_runs, output_dir, fastq_dir)
 
@@ -122,6 +155,7 @@ def run_fetch(
         "exclude_regex": exclude_regex,
         "skip_md5": skip_md5,
         "no_cache": no_cache,
+        "workers": workers,
         "api_key": resolved_key,
     }
     prov_path = write_provenance(

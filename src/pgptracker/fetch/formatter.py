@@ -142,6 +142,7 @@ def download_fastq_file(
     base_backoff: float = 1.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     allow_http_fallback: bool = True,
+    prefer_http_fallback: bool = False,
 ) -> Dict[str, Any]:
     """
     Stream-download a single FASTQ file with resume/skip of verified files.
@@ -205,6 +206,12 @@ def download_fastq_file(
     current_url = url
     fallback_used = False
     fallback_reason: Optional[str] = None
+    if prefer_http_fallback and allow_http_fallback:
+        fb_url = _ena_http_fallback_url(url)
+        if fb_url is not None:
+            current_url = fb_url
+            fallback_used = True
+            fallback_reason = "sticky_ena_http_fallback"
     last_exc: Optional[Exception] = None
     total_attempts = max(1, int(max_retries))
     attempts_used = 0

@@ -812,3 +812,48 @@ def test_stratify_cli_keep_unclassified_flag_default_and_forwarding(tmp_path, mo
     assert args_keep.keep_unclassified is True
     assert args_keep.func(args_keep) == 0
     assert mock_gen.call_args.kwargs["keep_unclassified"] is True
+
+
+def test_stratify_sparse_over_100_rows_and_leading_zero_asv_ids(tmp_path):
+    """Regression test for BUG-ST1-013: sparse >100-row tables and leading-zero ASV IDs."""
+    import gzip
+    from pgptracker.stage1_processing.strat_pgpt import collapse_ko_to_pgpt_by_asv, generate_stratified_analysis
+
+    n_rows = 106
+    ko_lines = ["sequence\tko:K00001\tmetadata_NSTI"]
+    ft_lines = ["OTU/ASV_ID\tKingdom\tPhylum\tClass\tOrder\tFamily\tGenus\tSpecies\tS_sparse"]
+    for i in range(1, n_rows + 1):
+        asv = f"{i:04d}"
+        ko_val = "0.5" if i == n_rows else "0"
+        ft_val = "12.5" if i == n_rows else "0"
+        ko_lines.append(f"{asv}\t{ko_val}\t0.1")
+        ft_lines.append(f"{asv}\tBacteria\tFirmicutes\tBacilli\tBacillales\tBacillaceae\tBacillus\tSubtilis\t{ft_val}")
+
+    ko_path = tmp_path / "sparse_ko.tsv.gz"
+    ft_path = tmp_path / "sparse_ft.tsv"
+    with gzip.open(ko_path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(ko_lines) + "\n")
+    ft_path.write_text("\n".join(ft_lines) + "\n", encoding="utf-8")
+
+    tax_map = pl.DataFrame({
+        "OTU/ASV_ID": [f"{i:04d}" for i in range(1, n_rows + 1)],
+        "Family": ["Bacillaceae"] * n_rows,
+    })
+    pathways = pl.DataFrame({"KO": ["ko:K00001"], "Lv3": ["NITROGEN_FIXATION"]})
+    collapsed = collapse_ko_to_pgpt_by_asv(ko_path, tax_map, pathways, "Family", "Lv3")
+    assert collapsed.height == 1
+    assert collapsed["OTU/ASV_ID"][0] == "0106"
+    assert collapsed["PGPT_Copies"][0] == pytest.approx(0.5)
+
+    with patch("pgptracker.stage1_processing.strat_pgpt.load_pathways_db", return_value=pathways):
+        out_path = generate_stratified_analysis(
+            merged_table_path=ft_path,
+            ko_predicted_path=ko_path,
+            output_dir=tmp_path / "out_sparse_strat",
+            taxonomic_level="Family",
+            pgpt_level="Lv3",
+        )
+    df_out = pl.read_csv(out_path, separator="\t")
+    assert df_out.height == 1
+    assert df_out["Sample"][0] == "S_sparse"
+    assert df_out["Total_PGPT_Abundance"][0] == pytest.approx(6.25)

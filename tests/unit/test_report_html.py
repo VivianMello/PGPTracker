@@ -234,3 +234,28 @@ def test_report_html_q_value_nulls_last_alpha_stems_and_int_cpu_cores(tmp_path):
     assert "host_cpu_cores\t8" in prof_lines
     assert "host_cpu_cores\t8.0" not in prof_lines
     assert "total_functions\t3" in prof_lines
+
+
+def test_safe_read_tsv_and_report_html_sparse_clr_over_100_rows(tmp_path):
+    """Regression test for BUG-ST2-007: sparse CLR table (>100 zeros + float) and leading-zero IDs."""
+    from pgptracker.stage2_analysis.report_html import _safe_read_tsv
+
+    _populate_mock_stage2_dir(tmp_path)
+    n_rows = 106
+    lines = ["Sample\tF_sparse\tF_other"]
+    for i in range(1, n_rows + 1):
+        val = "19.9" if i == n_rows else "0"
+        lines.append(f"{i:03d}\t{val}\t{i}")
+    clr_path = tmp_path / "normalization" / "clr_wide_N_D_data.tsv"
+    clr_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    df = _safe_read_tsv(clr_path, "CLR table")
+    assert df is not None
+    assert df.height == n_rows
+    assert df["Sample"][0] == "001"
+    assert df["F_sparse"].dtype == pl.Float64
+    assert df["F_sparse"][-1] == 19.9
+
+    report_path = generate_stage2_html_report(tmp_path, group_col="Treatment")
+    html_text = report_path.read_text(encoding="utf-8")
+    assert "106" in html_text
