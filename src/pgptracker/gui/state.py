@@ -48,3 +48,19 @@ def init_session_state():
     # Data format type (wide or long)
     if 'format_type' not in st.session_state:
         st.session_state.format_type = 'wide'
+
+    # Auto-discovery & example loading state
+    if 'loaded_dataset_label' not in st.session_state:
+        st.session_state.loaded_dataset_label = None
+
+    if 'loaded_recommended_group' not in st.session_state:
+        st.session_state.loaded_recommended_group = None
+
+    if 'discovered_datasets' not in st.session_state:
+        st.session_state.discovered_datasets = []
+
+    if 'discovered_archive_bytes' not in st.session_state:
+        st.session_state.discovered_archive_bytes = None
+
+    if 'active_dataset_index' not in st.session_state:
+        st.session_state.active_dataset_index = 0

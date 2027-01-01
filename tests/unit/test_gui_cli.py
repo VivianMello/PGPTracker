@@ -621,3 +621,159 @@ def test_interactive_optional_positive_int_rejects_invalid(monkeypatch, capsys):
     assert ">= 1" in out
 
 
+# ---------------------------------------------------------------------------
+# Automated GUI discovery: built-in examples, parent folders, and .tar.gz
+# ---------------------------------------------------------------------------
+
+def _write_stage2_run(run_dir: Path, stratified: bool = False) -> None:
+    norm_dir = run_dir / "normalization"
+    phylo_dir = run_dir / "exports" / "r_phyloseq"
+    norm_dir.mkdir(parents=True, exist_ok=True)
+    phylo_dir.mkdir(parents=True, exist_ok=True)
+
+    phylo_dir.joinpath("sample_data.tsv").write_text(
+        "Sample\tTreatment\n001\tControl\n002\tDrought\n",
+        encoding="utf-8",
+    )
+    if stratified:
+        norm_dir.joinpath("clr_wide_N_D_data.tsv").write_text(
+            "Sample\tBacillaceae|NITROGEN_ACQUISITION\tRhizobiaceae|IAA\n"
+            "001\t-0.5\t0.5\n002\t0.5\t-0.5\n",
+            encoding="utf-8",
+        )
+        norm_dir.joinpath("raw_long_data.tsv").write_text(
+            "Sample\tFamily\tPGPT_Lv3\tTotal_PGPT_Abundance\n"
+            "001\tBacillaceae\tNITROGEN_ACQUISITION\t10.0\n"
+            "002\tRhizobiaceae\tIAA\t25.0\n",
+            encoding="utf-8",
+        )
+    else:
+        norm_dir.joinpath("clr_wide_N_D_data.tsv").write_text(
+            "Sample\tNITROGEN_ACQUISITION\tPHOSPHATE_SOLUBILIZATION\n"
+            "001\t-0.4\t0.4\n002\t0.4\t-0.4\n",
+            encoding="utf-8",
+        )
+
+
+def test_builtin_examples_discoverable_and_loadable_in_one_click():
+    from pgptracker.gui import discovery
+
+    examples = discovery.list_builtin_examples()
+    assert len(examples) >= 2
+    slugs = [ex.source_path.name for ex in examples if ex.source_path is not None]
+    assert "prjna435634_sorghum_drought" in slugs
+    assert "emp_non_saline_soil" in slugs
+
+    # Verify one-click load inside Streamlit AppTest
+    upload_script = "from pgptracker.gui.views import upload\nupload.render()\n"
+    at = AppTest.from_string(upload_script, default_timeout=60)
+    at.run()
+    assert not _exception_messages(at), _exception_messages(at)
+
+    load_btns = [b for b in at.button if b.label == "Load Example Dataset"]
+    assert load_btns
+    load_btns[0].click().run()
+    assert not _exception_messages(at), _exception_messages(at)
+    assert at.session_state["data_loaded"] is True
+    assert at.session_state["n_samples"] == 51
+    assert at.session_state["n_features"] == 43
+    assert at.session_state["is_clr"] is True
+
+
+def test_parent_folder_and_flat_folder_discovery_and_switcher(tmp_path):
+    from pgptracker.gui import discovery
+
+    stage2_root = tmp_path / "stage2"
+    _write_stage2_run(stage2_root / "unstratified", stratified=False)
+    _write_stage2_run(stage2_root / "stratified_family", stratified=True)
+
+    found = discovery.discover_directory_datasets(stage2_root)
+    assert len(found) == 3
+    # Unstratified CLR must be sorted first
+    assert "unstratified" in found[0].label
+    assert found[0].table_kind == "clr"
+    assert any("stratified_family" in d.label and d.table_kind == "clr" for d in found)
+    assert any("stratified_family" in d.label and d.table_kind == "raw_long" for d in found)
+
+    # Flat GUI-ready folder (clr_wide_N_D_data.tsv + sample_data.tsv side by side)
+    flat_dir = tmp_path / "flat_example"
+    flat_dir.mkdir()
+    flat_dir.joinpath("clr_wide_N_D_data.tsv").write_text("Sample\tF1\tF2\n001\t-0.5\t0.5\n", encoding="utf-8")
+    flat_dir.joinpath("sample_data.tsv").write_text("Sample\tTreatment\n001\tA\n", encoding="utf-8")
+    flat_found = discovery.discover_directory_datasets(flat_dir)
+    assert len(flat_found) == 1
+
+    # Auto-load parent folder via upload.auto_load_from_path and switch to stratified_family in UI
+    script = (
+        "from pathlib import Path\n"
+        "from pgptracker.gui.views import upload\n"
+        f"upload.auto_load_from_path(Path({str(stage2_root)!r}))\n"
+        "upload.render()\n"
+    )
+    at = AppTest.from_string(script, default_timeout=60)
+    at.run()
+    assert not _exception_messages(at), _exception_messages(at)
+    assert at.session_state["data_loaded"] is True
+    assert at.session_state["format_type"] == "wide"
+    assert at.session_state["df_merged"]["Sample"].to_list() == ["001", "002"]
+
+    switch_sb = next(sb for sb in at.selectbox if "Available Stage 2 tables" in sb.label)
+    strat_opt = next(opt for opt in switch_sb.options if "stratified_family" in opt and "CLR" in opt)
+    switch_sb.select(strat_opt).run()
+    switch_btn = next(b for b in at.button if b.label == "Switch Dataset")
+    switch_btn.click().run()
+    assert not _exception_messages(at), _exception_messages(at)
+    assert at.session_state["format_type"] == "wide-stratified"
+
+
+def test_archive_discovery_autoload_and_traversal_guard(tmp_path):
+    import io
+    import tarfile
+    from pgptracker.gui import discovery
+
+    stage2_root = tmp_path / "stage2"
+    _write_stage2_run(stage2_root / "unstratified", stratified=False)
+    _write_stage2_run(stage2_root / "stratified_family", stratified=True)
+
+    archive_path = tmp_path / "stage2_final.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tf:
+        tf.add(stage2_root, arcname="stage2")
+        # Inject unsafe traversal & symlink members that must be ignored
+        bad_info = tarfile.TarInfo(name="../evil/normalization/clr_wide_N_D_data.tsv")
+        bad_payload = b"Sample\tF1\nS1\t0.0\n"
+        bad_info.size = len(bad_payload)
+        tf.addfile(bad_info, io.BytesIO(bad_payload))
+
+        link_info = tarfile.TarInfo(name="stage2/symlink/normalization/clr_wide_N_D_data.tsv")
+        link_info.type = tarfile.SYMTYPE
+        link_info.linkname = "/etc/passwd"
+        tf.addfile(link_info)
+
+    found = discovery.discover_archive_datasets(archive_path)
+    assert len(found) == 3
+    assert all("evil" not in d.clr_ref and "symlink" not in d.clr_ref for d in found)
+    assert "unstratified" in found[0].label
+
+    # Verify loading directly from archive path (preserves leading-zero IDs)
+    df_clr, df_meta, clr_name, meta_name = discovery.load_discovered_dataset(found[0])
+    assert clr_name == "clr_wide_N_D_data.tsv"
+    assert meta_name == "sample_data.tsv"
+    assert df_clr["Sample"].to_list() == ["001", "002"]
+    assert df_meta["Sample"].to_list() == ["001", "002"]
+
+    # Verify upload.auto_load_from_path accepts archive path directly
+    script = (
+        "from pathlib import Path\n"
+        "from pgptracker.gui.views import upload\n"
+        f"upload.auto_load_from_path(Path({str(archive_path)!r}))\n"
+        "upload.render()\n"
+    )
+    at = AppTest.from_string(script, default_timeout=60)
+    at.run()
+    assert not _exception_messages(at), _exception_messages(at)
+    assert at.session_state["data_loaded"] is True
+    assert at.session_state["n_samples"] == 2
+    assert at.session_state["format_type"] == "wide"
+
+
+

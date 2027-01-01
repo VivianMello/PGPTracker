@@ -2,6 +2,7 @@
 Utility functions for data loading and processing.
 """
 
+import io
 import logging
 import streamlit as st
 import polars as pl
@@ -39,6 +40,37 @@ def load_tsv_file(file_path: Path) -> pl.DataFrame:
         file_path,
         separator="\t",
         infer_schema_length=None,  # Scan entire file for correct types
+        null_values=_GUI_NULL_VALUES,
+        try_parse_dates=False,
+        schema_overrides=overrides or None,
+    )
+
+
+@st.cache_data
+def load_tsv_bytes(raw_bytes: bytes, filename: str = "data.tsv") -> pl.DataFrame:
+    """
+    Load a TSV/CSV payload from raw bytes with caching.
+    Preserves leading-zero string IDs and Stage 2 null tokens.
+
+    Args:
+        raw_bytes: File contents as bytes
+        filename: Original filename used to detect delimiter
+
+    Returns:
+        Polars DataFrame
+    """
+    lower = filename.lower()
+    separator = "," if (lower.endswith(".csv") or lower.endswith(".csv.gz")) else "\t"
+    header_cols = pl.read_csv(
+        io.BytesIO(raw_bytes),
+        separator=separator,
+        n_rows=0,
+    ).columns
+    overrides = {c: pl.String for c in _ID_STRING_COLS if c in header_cols}
+    return pl.read_csv(
+        io.BytesIO(raw_bytes),
+        separator=separator,
+        infer_schema_length=None,
         null_values=_GUI_NULL_VALUES,
         try_parse_dates=False,
         schema_overrides=overrides or None,

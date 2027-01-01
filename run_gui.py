@@ -61,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--results-dir",
         default=None,
         metavar="PATH",
-        help="Optional Stage 2 results directory to auto-load",
+        help="Optional Stage 2 directory (single run or parent folder) or stage2_final.tar.gz archive to auto-load",
     )
     parser.add_argument(
         "-v", "--verbose",

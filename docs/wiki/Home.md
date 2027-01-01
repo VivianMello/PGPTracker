@@ -41,7 +41,7 @@ FASTQ (optional) -> [denoise: QIIME 2 DADA2/Deblur] -> rep-seqs (.fna/.qza) + fe
 ## Documentation Map
 
 - **Getting Started:** [Installation and Environments](Installation-and-Environments) | [Quick Start](Quick-Start)
-- **Usage & Schemas:** [CLI Reference](CLI-Reference) | [Input Formats and Validation](Input-Formats-and-Validation)
+- **Usage & Schemas:** [CLI Reference](CLI-Reference) | [Input Formats and Validation](Input-Formats-and-Validation) | [Examples and Drive Guide](Examples-and-Drive-Guide)
 - **Science & Outputs:** [Methodology and Architecture](Methodology-and-Architecture) | [Stage 3 Visualization and GUI](Stage3-Visualization-and-GUI) | [Benchmarks and Validation](Benchmarks-and-Validation)
 - **Operations & Governance:** [Troubleshooting and FAQ](Troubleshooting-and-FAQ) | [Roadmap v2.0 and Citing](Roadmap-v2.0-and-Citing)
 
@@ -57,4 +57,5 @@ FASTQ (optional) -> [denoise: QIIME 2 DADA2/Deblur] -> rep-seqs (.fna/.qza) + fe
 - [Repository](https://github.com/VivianMello/PGPTracker)
 - [Bachelor's Thesis PDF (PT-BR, UFPR)](https://acervodigital.ufpr.br/xmlui/bitstream/handle/1884/101377/R_G_VIVIAN_MELLO_MASCARENHAS.pdf?sequence=1&isAllowed=y)
 - [Public Examples and Validation Drive](https://drive.google.com/drive/folders/1WjeMhvXvHmz8Vc3jQtuyfnHEMVQSjCVz?usp=drive_link)
+- [GUI-Ready Examples Folder (Drive)](https://drive.google.com/drive/folders/14ggom7-fbXKjoI4EgSGLOYFI8Olqk7qn?usp=drive_link)
 - [Profiler Validation Folder](https://drive.google.com/drive/folders/1TNR0pnHJR1ou5JVNR4t8hTn1KFgpAz8h?usp=drive_link)

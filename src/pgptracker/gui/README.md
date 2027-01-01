@@ -6,7 +6,9 @@ feature tables produced by the PGPTracker pipeline.
 ## Overview
 
 The GUI allows researchers to:
-- Upload (or auto-load from a results directory) Stage 2 feature tables and sample metadata
+- Load built-in public v1.6.0 example datasets in one click (no downloads or manual upload needed)
+- Auto-load a Stage 2 results directory (single run or parent folder) or a `stage2_final.tar.gz` archive without manual extraction
+- Upload custom Stage 2 feature tables and sample metadata manually
 - Explore WIDE, WIDE-STRATIFIED (`Taxon|PGPT` columns) and LONG tables
 - Generate interactive Plotly charts (boxplots, scatter plots, side-by-side comparisons)
 - Compute summary statistics, group tests (Kruskal-Wallis / Mann-Whitney U + FDR) and
@@ -19,11 +21,13 @@ The GUI allows researchers to:
 gui/
 ├── __init__.py          # run_app(): launches `streamlit run app.py` (default port 8501)
 ├── app.py               # Streamlit entry point (page config, header, sidebar navigation)
+├── discovery.py         # Auto-discovery for built-in examples, local Stage 2 folders, and .tar.gz archives
+├── example_data/        # Bundled lightweight public v1.6.0 unstratified CLR examples
 ├── state.py             # Session state initialization (st.session_state)
 ├── utils.py             # Polars I/O, format detection (wide/long), CLR detection, merging
 └── views/
     ├── __init__.py
-    ├── upload.py        # Upload / auto-load view
+    ├── upload.py        # Quick examples, auto-load folder/.tar.gz, switcher, and manual upload
     └── exploration.py   # Interactive exploration view (Plotly charts, stats, filters)
 ```
 
@@ -45,30 +49,33 @@ pip install -r requirements.txt
 ### Via the CLI (recommended)
 
 ```bash
-pgptracker gui                               # http://localhost:8501
-pgptracker gui --port 8502                   # custom port
-pgptracker gui --results-dir results_stage2  # auto-load Stage 2 directory
+pgptracker gui                                         # http://localhost:8501 (includes 1-click examples)
+pgptracker gui --port 8502                             # custom port
+pgptracker gui --results-dir results_s2/unstratified   # auto-load a single Stage 2 run
+pgptracker gui --results-dir results_s2                # auto-load parent folder (switch unstrat/strat in UI)
+pgptracker gui --results-dir stage2_final.tar.gz       # auto-load directly from a Drive archive
 ```
 
 ### From the repository root (development)
 
 ```bash
-python run_gui.py                                # http://localhost:8501
+python run_gui.py                                      # http://localhost:8501
 python run_gui.py --port 8502 --verbose
-python run_gui.py --results-dir results_stage2
+python run_gui.py --results-dir results_s2
+python run_gui.py --results-dir stage2_final.tar.gz
 ```
 
-### Directly with Streamlit (optional results directory for auto-loading)
+### Directly with Streamlit (optional results directory or archive for auto-loading)
 
 ```bash
-streamlit run src/pgptracker/gui/app.py --server.port 8501 -- path/to/results_dir
+streamlit run src/pgptracker/gui/app.py --server.port 8501 -- path/to/results_s2
 ```
 
 ## Input Files
 
-When auto-loading a Stage 2 results directory, the GUI checks:
-- Feature table: `normalization/clr_wide_N_D_data.tsv`, `clr_wide_N_D.tsv`, or `normalization/clr_wide_N_D_*.tsv`
-- Metadata: `exports/r_phyloseq/sample_data.tsv` (fallback: `metadata.tsv`)
+When auto-loading a Stage 2 results directory (single run or parent folder) or a `.tar.gz` archive, the GUI checks:
+- Feature table: `normalization/clr_wide_N_D_data.tsv`, `clr_wide_N_D.tsv`, `clr_wide_N_D_data.tsv`, `normalization/clr_wide_N_D_*.tsv`, or `normalization/raw_long_data.tsv`
+- Metadata: `exports/r_phyloseq/sample_data.tsv` (fallback: `sample_data.tsv`, `metadata.tsv`)
 
 ### 1. Feature table
 
@@ -99,8 +106,10 @@ S2        Treated      B       7.2
 ## Features
 
 ### Upload Data
-- File upload or auto-load from a results directory
-- Automatic detection of table format (WIDE / WIDE-STRATIFIED / LONG) and CLR scale
+- One-click built-in public v1.6.0 examples (`PRJNA435634` Sorghum Drought and `EMP` Non-Saline Soil)
+- Direct `.tar.gz` archive upload (`stage2_final.tar.gz`) without manual extraction
+- Local folder auto-discovery (single Stage 2 run or parent folder with instant dataset switcher)
+- Manual two-file upload with automatic detection of table format (WIDE / WIDE-STRATIFIED / LONG) and CLR scale
 
 ### Data Exploration
 - **Boxplot**: feature (or aggregated Taxon/PGPT) distribution by a metadata group

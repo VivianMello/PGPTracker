@@ -111,8 +111,12 @@ def create_parser() -> argparse.ArgumentParser:
     gui_parser = subparsers.add_parser("gui", help="Launch Data Explorer")
     gui_parser.add_argument("--port", type=int, default=8501,
                             help="Port for the Streamlit server (default: 8501)")
-    gui_parser.add_argument("--results-dir", default=None, metavar="PATH",
-                            help="Optional Stage 2 results directory to auto-load")
+    gui_parser.add_argument(
+        "--results-dir",
+        default=None,
+        metavar="PATH",
+        help="Optional Stage 2 directory (single run or parent folder) or stage2_final.tar.gz archive to auto-load",
+    )
     gui_parser.set_defaults(func=gui_command)
 
     # Subcommands registration
