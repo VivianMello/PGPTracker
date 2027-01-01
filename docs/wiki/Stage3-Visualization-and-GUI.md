@@ -60,21 +60,51 @@ pgptracker plot \
 
 ## 2. Streamlit + Plotly Data Explorer (`pgptracker gui`)
 
-Launch the browser dashboard from any Stage 2 results directory:
+The browser dashboard supports three data loading paths without changing any Stage 2 or Stage 3 output paths:
+
+### Path A: Built-in 1-Click Examples (Zero Downloads or Uploads)
 
 ```bash
+pgptracker gui --port 8501
+```
+
+Open `http://localhost:8501`, stay on the **Quick Load Example** tab, choose **Sorghum Drought (`PRJNA435634`, `n=51`, 43 PGPTs)** or **EMP Non-Saline Soil (`n=66`, 43 PGPTs)**, and click **Load Example Dataset**. Then switch to **Data Exploration** in the sidebar (`Treatment` for Sorghum, `env_feature` for EMP).
+
+### Path B: Auto-Load a Stage 2 Folder or `stage2_final.tar.gz` Archive (Recommended)
+
+Point `--results-dir` (or the **Auto-Load Folder or .tar.gz** tab inside the GUI) to:
+
+```bash
+# 1. A parent folder containing unstratified/ and stratified_family/ (switch in UI with 1 click)
+pgptracker gui --results-dir results_s2 --port 8501
+
+# 2. A single Stage 2 run folder
 pgptracker gui --results-dir results_s2/unstratified --port 8501
+
+# 3. A Google Drive stage2_final.tar.gz archive directly (no manual extraction required)
+pgptracker gui --results-dir path/to/stage2_final.tar.gz --port 8501
 ```
 
-Or run manually without auto-loading:
+When multiple Stage 2 runs are found (for example `unstratified` CLR, `stratified_family` CLR, and `stratified_family` raw long), the GUI loads `unstratified` (CLR) automatically and shows a **Switch Dataset** selector in the Upload view so you can switch between tables in one click.
 
-```bash
-pgptracker gui --port 8502
-```
+### Path C: Manual Two-File Upload (Custom or Extracted Tables)
+
+If you prefer to upload files manually in the **Manual TSV Upload** tab, pick **one** Stage 2 run folder (`unstratified/` or `stratified_family/`) and select these exact two files:
+
+| GUI Slot | Path Inside Stage 2 Folder | Alternative / Notes |
+| :--- | :--- | :--- |
+| **1. Metadata** | `exports/r_phyloseq/sample_data.tsv` | Fallback: `sample_data.tsv` or `metadata.tsv`. |
+| **2. CLR / Feature Data** | `normalization/clr_wide_N_D_data.tsv` | Use `normalization/raw_long_data.tsv` in `stratified_family/` for raw counts in LONG mode. |
+
+Do not rename or move Stage 2 subfolders (`normalization/`, `exports/r_phyloseq/`, `diversity/`, `statistics/`, `machine_learning/`), as `pgptracker plot` (Stage 3) reads those exact relative paths.
+
+### Ready-Made Examples on Google Drive
+
+For ready-to-explore public datasets without running Stage 1 or Stage 2, open the [GUI-Ready Examples Drive folder](https://drive.google.com/drive/folders/14ggom7-fbXKjoI4EgSGLOYFI8Olqk7qn?usp=drive_link) or read [Examples and Drive Guide](Examples-and-Drive-Guide) for the full 10-dataset map (`02_v1.6_Validation/`) and local folder tree.
 
 ### Features
 
-- **Auto-discovery:** Looks for `normalization/clr_wide_N_D_data.tsv` (or `clr_wide_N_D*.tsv`) and `exports/r_phyloseq/sample_data.tsv` (falling back to root `metadata.tsv`). Offers a manual sample ID selector if auto-detection misses.
+- **Auto-discovery:** Scans single Stage 2 run folders, parent folders (up to depth 3), flat GUI-ready folders, and `.tar.gz`/`.tgz`/`.tar` archives (with symlink and path-traversal guards). Looks for `normalization/clr_wide_N_D_data.tsv` (or `clr_wide_N_D*.tsv` / `raw_long_data.tsv`) paired with `exports/r_phyloseq/sample_data.tsv` (falling back to `sample_data.tsv` or `metadata.tsv`). Offers a manual sample ID selector if auto-detection misses.
 - **Format support:** Detects WIDE, WIDE-STRATIFIED (`Taxon|PGPT`, parsed via `rsplit("|", 1)`), and LONG tables. Preserves leading-zero string IDs and handles `.tsv`, `.csv`, `.tsv.gz`, and `.csv.gz`.
 - **Exploration views:** Interactive Plotly boxplots, scatter plots, side-by-side feature comparison, summary tables (N, mean, std, min, median, max, and `CV%` hidden automatically when `is_clr=True`), Kruskal-Wallis / Mann-Whitney U tests, Spearman / Pearson correlations with BH-FDR, and downloadable filtered CSVs / PNGs.
 - **Scale-aware aggregation:** Uses the **mean** for CLR-transformed tables and the **sum** for raw count tables.

@@ -37,15 +37,19 @@ def main():
         unsafe_allow_html=True,
     )
 
-    # Check for auto-load directory from command line
+    # Check for auto-load directory or Stage 2 .tar.gz archive from command line
     if len(sys.argv) > 1 and not st.session_state.get("auto_load_cleared", False):
         results_dir_str = sys.argv[1]
-        results_dir = Path(results_dir_str)
-        if results_dir.exists() and results_dir.is_dir():
-            st.session_state.results_dir = results_dir
-            upload.auto_load_from_directory(results_dir)
+        results_path = Path(results_dir_str)
+        if results_path.exists() and (
+            results_path.is_dir() or upload.discovery.is_supported_archive(results_path)
+        ):
+            st.session_state.results_dir = results_path
+            upload.auto_load_from_path(results_path)
         else:
-            st.warning(f"Provided path does not exist or is not a directory: {results_dir_str}")
+            st.warning(
+                f"Provided path does not exist or is not a directory or Stage 2 archive: {results_dir_str}"
+            )
 
     # Sidebar navigation
     with st.sidebar:

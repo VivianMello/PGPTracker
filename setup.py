@@ -82,7 +82,8 @@ setup(
     package_data={
         "pgptracker": [
             "databases/**/*",
-            "environments/*.yml"
+            "environments/*.yml",
+            "gui/example_data/**/*",
         ],
     },
 )

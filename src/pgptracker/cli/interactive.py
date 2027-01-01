@@ -848,7 +848,7 @@ def _prompt_gui() -> argparse.Namespace:
     args = argparse.Namespace()
     args.port = _ask_int("Streamlit server port (--port)", default=8501, min_value=1)
     args.results_dir = _ask_path(
-        "Optional Stage 2 results directory to auto-load (--results-dir; press Enter to skip)",
+        "Optional Stage 2 directory or stage2_final.tar.gz archive to auto-load (--results-dir; press Enter to skip)",
         must_exist=True,
         optional=True,
     )

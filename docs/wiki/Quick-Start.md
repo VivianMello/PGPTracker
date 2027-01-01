@@ -15,6 +15,20 @@ export TMPDIR="$HOME/tmp_work" TEMP="$HOME/tmp_work" TMP="$HOME/tmp_work"
 mkdir -p "$HOME/tmp_work"
 ```
 
+## Option 0: Try the Interactive GUI Immediately (No Stage 1/2 Run Needed)
+
+Want to explore real v1.6.0 outputs right away without running Stage 1 or downloading large files?
+
+```bash
+# 1. Built-in 1-click public examples (Sorghum Drought PRJNA435634 and EMP Soil, offline)
+pgptracker gui
+
+# 2. Or load any Google Drive stage2_final.tar.gz directly (no manual extraction)
+pgptracker gui --results-dir path/to/stage2_final.tar.gz
+```
+
+See [Examples and Drive Guide](Examples-and-Drive-Guide) for the full local folder map (`results_s1/`, `results_s2/`, `results_s3_plots/`) and the [GUI-Ready Examples Drive folder](https://drive.google.com/drive/folders/14ggom7-fbXKjoI4EgSGLOYFI8Olqk7qn?usp=drive_link).
+
 ## Option A: Guided Interactive Menu
 
 PGPTracker includes a menu-driven CLI covering all 20 commands:
@@ -140,8 +154,15 @@ Outputs include `01a` through `14b` figures (where applicable to the dataset), 2
 ### 5. Explore Interactively (`gui`)
 
 ```bash
+# Auto-load the entire results_s2 parent folder (switch unstratified/stratified in UI)
+pgptracker gui --results-dir results_s2 --port 8501
+
+# Or load a single Stage 2 run folder or a Google Drive stage2_final.tar.gz archive
 pgptracker gui --results-dir results_s2/unstratified --port 8501
+pgptracker gui --results-dir path/to/stage2_final.tar.gz --port 8501
 ```
+
+For the full local folder structure (`results_s1/`, `results_s2/`, `results_s3_plots/`) and Google Drive dataset guide, see [Examples and Drive Guide](Examples-and-Drive-Guide).
 
 ## Optional: Starting from Public BioProjects or Raw FASTQs
 
